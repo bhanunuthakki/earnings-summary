@@ -14,7 +14,7 @@ from typing import Any, cast
 import pytest
 
 from kernel import __main__ as cli
-from kernel import dcf, dcf_judge, lens_cli, llm, loop, modeleval, reader, reader_v4
+from kernel import dcf, dcf_assume, dcf_judge, lens_cli, llm, loop, modeleval, reader, reader_v4
 from kernel.store import KernelStore
 from kernel.tests import dcf_sheet_kit as kit
 from kernel.tests import dcf_synthetic as synthetic
@@ -482,6 +482,36 @@ def test_verified_ref_line_cell_is_accepted_and_review_reasons_emitted(own: Kern
     hold_taut = _grade(own, _reply(tautology), _reply(tautology))
     assert hold_taut["result"] == "hold" and hold_taut["reason_code"] == "judge_degraded"
     assert any("evidence for itself" in f for f in hold_taut["retried"])
+
+
+def test_packet_shows_the_computed_facts_summary_in_one_compact_cell(own: KernelStore) -> None:
+    row = dcf.latest(own, "NOW")
+    assert row is not None
+    assert "run:assumption:facts_summary" not in dcf_judge.packet_run(own, row, on=DAY).run_fields
+    summary = dcf_assume.build_factual_summary(
+        {
+            **dcf.run("driver:acv", INPUTS),
+            "live_price": 35.237,
+            "diagnostics": {
+                "largest_judgments_per_share": [
+                    {"rank": 1, "label": "Expansion", "effect_per_share": 4.123456}
+                ]
+            },
+        },
+        prior_run=row,
+    )
+    row = _saved(own, source={"assumption_pass": {"model": WRITER, "facts_summary": summary}})
+    p = dcf_judge.packet_run(own, row, on=DAY)
+    cell = p.run_fields["run:assumption:facts_summary"]
+    assert f"run:assumption:facts_summary: {cell}" in p.text.splitlines()
+    shown = json.loads(cell)
+    assert shown["headline"] == {k: round(v, 4) for k, v in summary["headline"].items()}
+    assert shown["ranked_sensitivities"] == [[1, "Expansion", 4.1235]]
+    for case in ("bear", "base", "bull"):
+        check, floor = summary["cross_check"][case], summary["cash_floors"][case]
+        assert shown["cross_check"][case]["value_per_share"] == round(check["value_per_share"], 4)
+        assert shown["cash_floors"][case] == floor | {"cash_m": round(floor["cash_m"], 4)}
+    assert shown["prior_bridge"]["run_id"] == summary["prior_bridge"]["run_id"]
 
 
 def test_authors_unions_audit_passes_and_breaks_inside_inputs_from(tmp_path: Path) -> None:

@@ -19,6 +19,8 @@ from typing import Any, cast
 from urllib.parse import quote
 
 from kernel import dcf_check, dcf_drivers, dcf_exit, dcf_history, dcf_judge
+from kernel.reader_v4 import column
+from kernel.reader_v4 import grid as table
 from kernel.store import KernelStore
 
 
@@ -300,6 +302,86 @@ def _key_editable_inputs(engine: str, inputs: Mapping[str, Any]) -> list[tuple[s
         and isinstance(inputs[key], (int, float))
         and not isinstance(inputs[key], bool)
     ][:10]
+
+
+def _signed_pct(val: Any) -> str:
+    return f"{val:+.1%}" if isinstance(val, (int, float)) else "—"
+
+
+def facts_summary_html(summary: Mapping[str, Any], quote_sym: str, sym: str) -> str:
+    """What the code computed for a proposal or the run it became, beside the writer's text:
+    the values, the other terminal method, the lowest cash by case, the largest judgments and
+    the change from the prior run. ``sym`` is the reporting currency, which the cash is in."""
+    if not summary:
+        return ""
+    head = cast(dict[str, Any], summary.get("headline") or {})
+    checks = cast(dict[str, Any], summary.get("cross_check") or {})
+    floors = cast(dict[str, Any], summary.get("cash_floors") or {})
+    rows: list[str] = []
+    for case in ("bear", "base", "bull", "expected"):
+        check = cast(dict[str, Any], checks.get(case) or {})
+        floor = cast(dict[str, Any], floors.get(case) or {})
+        method = str(check.get("method") or "").replace("_", " ")
+        cells = (
+            _fmt_money(head.get(case), quote_sym),
+            f"{_fmt_money(check['value_per_share'], quote_sym)} ({method})" if check else "—",
+            _signed_pct(check.get("gap_pct")),
+            f"{_fmt_cell(floor['cash_m'], 'currency', sym)}m in {floor['year']} ({floor['basis']})"
+            if floor
+            else "—",
+        )
+        rows.append(
+            f"<tr><td>{case.capitalize()}</td>"
+            + "".join(f"<td class='num'>{escape(c)}</td>" for c in cells)
+            + "</tr>"
+        )
+    heads = ("Fair value", "Cross-check", "Gap to fair value", "Lowest year-end cash")
+    price = head.get("price")
+    lines = [
+        f"Live price {_fmt_money(price, quote_sym)}: base {_signed_pct(head.get('base_upside_pct'))}"
+        f", expected {_signed_pct(head.get('expected_upside_pct'))}."
+        if price is not None
+        else "No live price in the model's currency, so no upside is shown."
+    ]
+    if bridge := cast(dict[str, Any], summary.get("prior_bridge") or {}):
+        lines.append(
+            f"Prior run {bridge['run_id']}: base {_fmt_money(bridge['base_value'], quote_sym)}, "
+            f"changed by {_fmt_money(bridge['delta_per_share'], quote_sym)} "
+            f"({_signed_pct(bridge['delta_pct'])})."
+        )
+    ranked = [
+        f"<tr><td class='num'>{rank}</td><td>{escape(str(label))}</td>"
+        f"<td class='num'>{escape(_fmt_money(effect, quote_sym))}</td></tr>"
+        for rank, label, effect in summary.get("ranked_sensitivities") or ()
+    ]
+    return (
+        "<section class='dcf-facts'><h2 class='k-section-title'>Computed by the model</h2>"
+        + table([column("Case"), *(column(h, num=True) for h in heads)], rows, cls="text")
+        + "".join(f"<p class='k-label'>{escape(line)}</p>" for line in lines)
+        + (
+            table(
+                [column("Rank", num=True), column("Judgment"), column("Per share", num=True)],
+                ranked,
+                cls="text slim",
+            )
+            if ranked
+            else ""
+        )
+        + "</section>"
+    )
+
+
+def proposal_facts_html(
+    store: KernelStore,
+    ticker: str,
+    row: sqlite3.Row,
+    detail: Mapping[str, Any],
+    summary: Mapping[str, Any],
+) -> str:
+    """The computed facts of a proposal made from the run ``row``."""
+    quoted = str(row["currency"] or "USD")
+    reported = str(_ensure_history(store, ticker, row, detail).get("currency") or quoted)
+    return facts_summary_html(summary, _currency_symbol(quoted), _currency_symbol(reported))
 
 
 def workspace_html(
@@ -886,4 +968,8 @@ def workspace_html(
             "</div></form>"
         )
 
-    return kpi_strip + grid_html + quick_html
+    source = cast(dict[str, Any], detail.get("source") or {})
+    pass_note = cast(dict[str, Any], source.get("assumption_pass") or {})
+    summary = cast(dict[str, Any], pass_note.get("facts_summary") or {})
+    facts_html = facts_summary_html(summary, quote_sym, sym) if preview is None else ""
+    return kpi_strip + grid_html + facts_html + quick_html

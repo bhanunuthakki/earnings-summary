@@ -150,6 +150,11 @@ def sector_names(sector: str) -> frozenset[str]:
     return frozenset(held.get(sector, ()))
 
 
+def peer_name(ticker: str) -> str | None:
+    """What prose calls a peer of a curated set ("Salesforce"), where that is not its ticker."""
+    return cast(dict[str, str], _peer_file().get("_names") or {}).get(ticker)
+
+
 def peer_set(ticker: str) -> PeerSet:
     """The curated comparison set of ``ticker``. An entry is a plain list (the median names) or
     an object with a basis, the names left beside the median and the reason for each."""

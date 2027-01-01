@@ -124,6 +124,17 @@ def _text(value: Any) -> str:
     return " ".join(str(value).split())
 
 
+def _rounded(value: Any) -> Any:
+    """Computed figures to four decimals, at any depth, so that a packet cell stays short."""
+    if isinstance(value, float):
+        return round(value, 4)
+    if isinstance(value, (list, tuple)):
+        return [_rounded(item) for item in cast(Sequence[Any], value)]
+    if isinstance(value, dict):
+        return {k: _rounded(v) for k, v in cast(dict[str, Any], value).items()}
+    return value
+
+
 def _sanitize_meta(value: Any) -> Any:
     """Recursively strip any model names from carried metadata (source.reasons / missing_facts)."""
     if isinstance(value, str):
@@ -353,6 +364,8 @@ def packet_run(store: KernelStore, row: sqlite3.Row, *, on: str, gate: bool = Tr
             emit("run:assumption:review_reasons", ap["review_reasons"])
         if isinstance(ap.get("diagnostics"), dict) and ap["diagnostics"]:
             emit("run:assumption:diagnostics", ap["diagnostics"])
+        if isinstance(ap.get("facts_summary"), dict) and ap["facts_summary"]:
+            emit("run:assumption:facts_summary", _rounded(ap["facts_summary"]))
         if isinstance(ap.get("owner_conflicts"), dict) and ap["owner_conflicts"]:
             emit("run:assumption:owner_conflicts", ap["owner_conflicts"])
         audit = cast(dict[str, Any], ap.get("audit") or {})
