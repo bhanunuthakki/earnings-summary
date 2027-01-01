@@ -171,7 +171,7 @@ def short_book(evidence: Mapping[str, Any]) -> dict[str, Any]:
             if any(key in row for row in given)
         }
 
-    def line(name: str, row: Mapping[str, Any]) -> str:
+    def line(name: str, row: Mapping[str, Any], usual: Mapping[str, Any]) -> str:
         own = dict(row)
         value, cite = own.pop("value"), own.pop("cite")
         peers = {
@@ -179,7 +179,7 @@ def short_book(evidence: Mapping[str, Any]) -> dict[str, Any]:
             for key in ("peers", "beside_the_median")
             if key in own
         }
-        rest = {k: v for k, v in own.items() if usual[name].get(k) != v} | peers
+        rest = {k: v for k, v in own.items() if usual.get(k) != v} | peers
         shown = "unavailable" if value is None else f"{value:.6g}"
         more = "".join(
             f", {k} {v if isinstance(v, str) else json.dumps(v)}" for k, v in rest.items()
@@ -188,10 +188,11 @@ def short_book(evidence: Mapping[str, Any]) -> dict[str, Any]:
 
     return dict(evidence) | {
         "figures": usual,
+        "posture": [line(name, row, {}) for name, row in evidence.get("posture", {}).items()],
         "zones": dict(h["zone"] for h in holdings),
         "holdings": [
             {k: v for k, v in h.items() if k not in {"weight", "valuation"}}
-            | {"zone": h["zone"][0], "rows": [line(name, row) for name, row in held.items()]}
+            | {"zone": h["zone"][0], "rows": [line(n, row, usual[n]) for n, row in held.items()]}
             for h, held in zip(holdings, rows, strict=True)
         ],
     }

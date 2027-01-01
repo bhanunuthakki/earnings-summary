@@ -63,6 +63,7 @@ def test_the_book_says_what_holdings_share_once_and_keeps_every_figure() -> None
     peers = [{"ticker": "PEER", "forward_pe": 12.345678, "cite": "[s:9]"}]
     given = {
         "as_of": "2026-11-30",
+        "posture": {"top1_weight": row(7, 0.25)},
         "holdings": [
             {"ticker": "AAA", "zone": ("ordinary", "no concern"), "weight": row(1, 0.25),
              "valuation": {"forward_pe": row(2, 20.5, formula=formula),
@@ -85,5 +86,8 @@ def test_the_book_says_what_holdings_share_once_and_keeps_every_figure() -> None
         ],
         ["weight 0.125 [s:4]", "forward_pe 30 [s:5], review stale"],
         ['weight unavailable [s:6], observed_on 2026-11-29, unavailable {"reason": "no_price"}'],
+    ]
+    assert short["posture"] == [
+        "top1_weight 0.25 [s:7], unit x, observed_on 2026-11-30, publisher kernel.valuation"
     ]
     assert short["holdings"][0]["valuation_gaps"] == ["DCF: withheld"]

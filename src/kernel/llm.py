@@ -93,7 +93,8 @@ OLLAMA_DEFAULT_NUM_CTX = 32_768
 OLLAMA_CHARS_PER_TOKEN = 2.5  # measured on lines full of figures; prose is nearer 4
 _TAILNET = ipaddress.ip_network("100.64.0.0/10")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_THINK_BLOCK = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+# Ollama may drop the opening tag of the thinking it lets through: all before the last end is it.
+_THINKING = re.compile(r".*</think>", re.DOTALL | re.IGNORECASE)
 _QUOTA = ("usage limit", "limit will reset", "weekly limit", "5-hour limit", "out of extra usage")
 _QUOTA += ("session limit", "resets ")
 # A plan without the model. The CLI's exact words are not verified, so the pattern is loose.
@@ -1301,7 +1302,7 @@ def ollama_complete(
     )
     if not isinstance(raw_content, str):
         raise fail("bad_output")
-    cleaned = _THINK_BLOCK.sub("", raw_content).strip()
+    cleaned = _THINKING.sub("", raw_content, count=1).strip()
     if not cleaned:
         raise fail("empty_answer")
     return Completion(
