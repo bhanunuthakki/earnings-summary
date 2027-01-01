@@ -62,18 +62,14 @@ def prompt(
     period_end: str,
     wanted: Sequence[Mapping[str, Any]],
     texts: Sequence[passages.Passage],
+    *,
+    template: str | None = None,
 ) -> str:
     asks = [{"metric": s["metric"], "what": s["ask"]} for s in wanted]
     shown = [{"passage_id": p.passage_id, "speaker": p.speaker, "text": p.text} for p in texts]
+    body = loop.skill_body("call-kpis", {"ticker": ticker, "period_end": period_end}, text=template)
     return (
-        f"From {ticker}'s earnings call for the quarter ended {period_end}, find each figure "
-        "below as management stated it for that quarter. Skip analysts' words, earlier "
-        "quarters, forecasts and targets. Return only a JSON array, at most one item per "
-        'metric: {"metric": key, "passage_id": int, "quote": exact words copied from that '
-        'passage, "value_text": the exact words in the quote that state the figure, such as '
-        '"over 119%", "value": the number, "kind": "reported" for a figure stated outright or '
-        '"management_claim" for a bound or an approximation (over, more than, about)}. A '
-        "figure that is not stated is left out; [] when none is.\n\n"
+        f"{body}\n\n"
         f"<metrics>\n{json.dumps(asks, indent=1)}\n</metrics>\n\n"
         f"<passages>\n{json.dumps(shown, indent=1)}\n</passages>"
     )
@@ -142,65 +138,87 @@ def _record(store: KernelStore, status: str, stamp: str, detail: Mapping[str, An
     )  # fmt: skip
 
 
-def extract(
-    store: KernelStore, ticker: str, document: Any, writer: Writer, *, model: str | None
-) -> dict[str, Any]:
-    """The configured KPIs from one transcript, once per transcript, prompt version and KPI
-    set: a transcript already read is never sent again, and an unreadable answer is asked again
-    up to ``commitments.MAX_PARSE_TRIES`` times. The figures are dated at the issuer's own
-    quarter end, not the calendar one a transcript is filed under."""
-    issuer_id = int(document["issuer_id"])
-    end = facts.fact_end(store, issuer_id, str(document["period_end"])[:10])
-    wanted = specs(ticker)
-    metrics = sorted(str(s["metric"]) for s in wanted)
-    head = {"ticker": ticker, "period_end": end, "document_id": int(document["id"]),
-            "prompt": PROMPT_VERSION, "metrics": metrics}  # fmt: skip
-    tried = _tried(store, head)
-    if "ok" in tried:
-        return head | {"status": "reused"}
-    if tried.count("parse_failed") >= commitments.MAX_PARSE_TRIES:
-        return head | {"status": "parse_failed_unchanged"}
-    texts = [
-        p
-        for p in passages.document(store, int(document["id"]))
-        if any(term.lower() in p.text.lower() for s in wanted for term in s["terms"])
-    ]
-    if not texts:
-        return head | {"status": "no_passage"}
-    asked = prompt(ticker, end, wanted, texts)
-    key = artifacts.input_hash([PROMPT_VERSION, ticker, end, asked])
-    head |= {"input_sha256": key}
+def read(
+    ticker: str,
+    period_end: str,
+    wanted: Sequence[Mapping[str, Any]],
+    texts: Sequence[passages.Passage],
+    writer: Writer,
+    *,
+    model: str | None = None,
+    template: str | None = None,
+    head: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Run one call-KPI read and admission check with no database access."""
+    asked = prompt(ticker, period_end, wanted, texts, template=template)
+    key = artifacts.input_hash([PROMPT_VERSION, ticker, period_end, asked])
+    base: dict[str, Any] = dict(head or {"ticker": ticker, "period_end": period_end}) | {
+        "input_sha256": key
+    }
     answer = writer(asked)
-    model = artifacts.answered_by(answer, model)
-    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
-    own = not store.in_transaction
+    answered_model = artifacts.answered_by(answer, model)
     try:
         returned = commitments.parse(answer)
     except commitments.UnreadableAnswerError as error:
-        failed = head | {"reason": str(error), "answer": answer[:500], "model": model}
-        if own:
-            store.begin()
-        _record(store, "parse_failed", stamp, failed)
-        if own:
-            store.commit()
-        return failed | {"status": "parse_failed"}
+        return {}, base | {
+            "status": "parse_failed",
+            "reason": str(error),
+            "answer": answer[:500],
+            "model": answered_model,
+        }
     by_id = {p.passage_id: p for p in texts}
     admitted: dict[str, dict[str, Any]] = {}
     rejected: dict[str, int] = {}
     refused: list[dict[str, Any]] = []  # kept whole, so a pattern in them can be seen
+    metrics_set = {str(s["metric"]) for s in wanted}
     for raw in returned:
-        found, reason = admit(raw, by_id, {str(s["metric"]) for s in wanted})
+        found, reason = admit(raw, by_id, metrics_set)
         if found is None or found["metric"] in admitted:
             why = reason or "duplicate"
             rejected[why] = rejected.get(why, 0) + 1
             refused.append({"reason": why, "claim": raw})
         else:
             admitted[found["metric"]] = found
-    kind = release.period_type(3, end, store.fiscal_year_end_month(issuer_id))
+    detail: dict[str, Any] = base | {
+        "status": "extracted",
+        "returned": len(returned),
+        "admitted": len(admitted),
+        "rejected": rejected,
+        "refused": refused,
+        "model": answered_model,
+    }
+    if not returned:
+        detail["answer"] = answer[:500]  # the proof ``commitments.was_read`` looks for
+    return admitted, detail
+
+
+def store(
+    store_db: KernelStore,
+    issuer_id: int,
+    document_id: int,
+    end: str,
+    wanted: Sequence[Mapping[str, Any]],
+    admitted: Mapping[str, dict[str, Any]],
+    detail: Mapping[str, Any],
+    *,
+    stamp: str | None = None,
+) -> dict[str, Any]:
+    """Persist admitted call-KPI facts and the run row."""
+    stamp = stamp or dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    own = not store_db.in_transaction
+    if detail.get("status") == "parse_failed":
+        failed = {k: v for k, v in detail.items() if k != "status"}
+        if own:
+            store_db.begin()
+        _record(store_db, "parse_failed", stamp, failed)
+        if own:
+            store_db.commit()
+        return failed | {"status": "parse_failed"}
+    kind = release.period_type(3, end, store_db.fiscal_year_end_month(issuer_id))
     labels = {str(s["metric"]): s for s in wanted}
     if own:
-        store.begin()
-    store.ensure_metrics(
+        store_db.begin()
+    store_db.ensure_metrics(
         [
             {"key": m, "issuer_id": issuer_id, "family": "kpi", "label": labels[m]["label"],
              "unit": labels[m]["unit"], "cadence": "quarterly", "origin": EXTRACTOR}
@@ -222,7 +240,7 @@ def extract(
             "excerpt": f["quote"],
             "speaker": f["passage"].speaker,
             "kind": f["kind"],
-            "document_id": int(document["id"]),
+            "document_id": document_id,
             "passage_id": f["passage"].passage_id,
             "locator_json": json.dumps({"passage": f["passage"].passage_id}),
             "extractor": EXTRACTOR,
@@ -233,20 +251,41 @@ def extract(
         for m, f in sorted(admitted.items())
     ]
     if rows:
-        store.insert_rows("facts", rows)
-    detail = head | {
-        "returned": len(returned),
-        "admitted": len(rows),
-        "rejected": rejected,
-        "refused": refused,
-        "model": model,
-    }
-    if not returned:
-        detail["answer"] = answer[:500]  # the proof ``commitments.was_read`` looks for
-    _record(store, "ok", stamp, detail)
+        store_db.insert_rows("facts", rows)
+    saved = {k: v for k, v in detail.items() if k != "status"} | {"admitted": len(rows)}
+    _record(store_db, "ok", stamp, saved)
     if own:
-        store.commit()
-    return detail | {"status": "extracted"}
+        store_db.commit()
+    return saved | {"status": "extracted"}
+
+
+def extract(
+    store_db: KernelStore, ticker: str, document: Any, writer: Writer, *, model: str | None
+) -> dict[str, Any]:
+    """The configured KPIs from one transcript, once per transcript, prompt version and KPI
+    set: a transcript already read is never sent again, and an unreadable answer is asked again
+    up to ``commitments.MAX_PARSE_TRIES`` times. The figures are dated at the issuer's own
+    quarter end, not the calendar one a transcript is filed under."""
+    issuer_id = int(document["issuer_id"])
+    end = facts.fact_end(store_db, issuer_id, str(document["period_end"])[:10])
+    wanted = specs(ticker)
+    metrics = sorted(str(s["metric"]) for s in wanted)
+    head = {"ticker": ticker, "period_end": end, "document_id": int(document["id"]),
+            "prompt": PROMPT_VERSION, "metrics": metrics}  # fmt: skip
+    tried = _tried(store_db, head)
+    if "ok" in tried:
+        return head | {"status": "reused"}
+    if tried.count("parse_failed") >= commitments.MAX_PARSE_TRIES:
+        return head | {"status": "parse_failed_unchanged"}
+    texts = [
+        p
+        for p in passages.document(store_db, int(document["id"]))
+        if any(term.lower() in p.text.lower() for s in wanted for term in s["terms"])
+    ]
+    if not texts:
+        return head | {"status": "no_passage"}
+    admitted, detail = read(ticker, end, wanted, texts, writer, model=model, head=head)
+    return store(store_db, issuer_id, int(document["id"]), end, wanted, admitted, detail)
 
 
 def run(

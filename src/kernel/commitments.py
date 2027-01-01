@@ -264,6 +264,8 @@ def prompt(
     texts: Sequence[passages.Passage],
     ends: Sequence[str] = (),
     year_end_month: int = 12,
+    *,
+    template: str | None = None,
 ) -> str:
     shown = [
         {"passage_id": p.passage_id, "source": "call" if _spoken(p) else "written",
@@ -280,25 +282,11 @@ def prompt(
     quarters = sorted(known | {coming(months) for months in range(step, 13, step)})
     offset = (year_end_month - facts.effective_month_end(period_end).month) % 12 or 12
     years = [coming(offset), coming(offset + 12)]
+    body = loop.skill_body(
+        "commitments", {"ticker": ticker, "period_end": period_end}, text=template
+    )
     return (
-        f"List every forward-looking numeric guidance statement and commitment {ticker}'s management gave "
-        f"in the quarter ended {period_end}: revenue or growth ranges, margin targets, unit or "
-        "user goals, capital return amounts. Skip anything without a number, anything about a "
-        "quarter already reported, and analysts' words. Return only a JSON array ([] when there "
-        "is none), one item for each metric, period, basis and figure. When a written passage and "
-        "the call both state it, give the written one, and the call's too if its figure differs: "
-        '{"passage_id": int, "quote": exact words copied from that passage containing every '
-        'number, "measure": exact words naming what the figure measures, including any segment, '
-        'product or other qualifier, "metric": one key from the list, '
-        '"comparator": one of ge gt le lt eq range, '
-        '"low": number, "high": number or null (range only), "unit": "percent" or a currency '
-        'code or "count", "span": "quarter" or "year" (a full fiscal-year figure or growth), '
-        '"target_period_end": YYYY-MM-DD of the quarter or fiscal-year end it is about, '
-        '"basis": "gaap" or "non_gaap" when that passage says which one this figure is on '
-        "(adjusted, or before a charge or stock compensation, is non_gaap), else null}. "
-        "Write money in units (1.3 billion = 1300000000) and percents as 12.5. "
-        "A metric that fits no key is left out. Use a company-level key only for the whole company. "
-        "Use the exact fiscal end when known; dates below without an exact end are month ends.\n\n"
+        f"{body}\n\n"
         f"Coming fiscal {'half' if step == 6 else 'quarter'} ends: {', '.join(quarters)}.\n"
         f"Coming fiscal year ends: {', '.join(years)}.\n\n"
         f"<metrics>\n{json.dumps(list(keys))}\n</metrics>\n\n"
@@ -638,53 +626,43 @@ def _earlier(store: KernelStore, issuer_id: int, made: str) -> list[dict[str, An
     return [said for _, said in found if figure(said) not in refused]
 
 
-def extract(
-    store: KernelStore, ticker: str, period_end: str, writer: Writer, *, model: str | None
-) -> dict[str, Any]:
-    """Claims made in one quarter. Idempotent on the quarter's passages and prompt version: a read
-    answer is reused, an unreadable one is asked again up to ``MAX_PARSE_TRIES`` times. An ``ok``
-    run that does not prove its answer was readable (``was_read``) is asked once more."""
-    issuer_id = store.issuer_id(ticker)
-    if issuer_id is None:
-        return {"ticker": ticker, "period_end": period_end, "status": "unknown_issuer"}
-    texts = _texts(store, issuer_id, period_end)
-    if not texts:
-        return {"ticker": ticker, "period_end": period_end, "status": "no_source"}
-    keys = _material(store, issuer_id, thesis.DEFAULT_ROOT)
-    ends, year_end_month = _calendar(store, issuer_id)
-    asked = prompt(ticker, period_end, sorted(keys), texts, ends, year_end_month)
-    key = artifacts.input_hash([PROMPT_VERSION, ticker, period_end, asked])
-    head = {"ticker": ticker, "period_end": period_end, "input_sha256": key}
-    runs = [
-        (str(r["status"]), json.loads(r["detail_json"] or "{}")) for r in store.runs("commitments")
-    ]
-    tried = [
-        status
-        for status, detail in runs
-        if detail.get("input_sha256") == key and (status != "ok" or was_read(detail))
-    ]
-    if "ok" in tried:
-        return head | {"status": "reused"}
-    if tried.count("parse_failed") >= MAX_PARSE_TRIES:
-        return head | {"status": "parse_failed_unchanged"}
-    answer = writer(asked)
-    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="microseconds")
-    own = not store.in_transaction
+def read(
+    ticker: str,
+    period_end: str,
+    texts: Sequence[passages.Passage],
+    keys: Mapping[str, str | None],
+    writer: Writer,
+    *,
+    ends: Sequence[str] = (),
+    year_end_month: int = 12,
+    members: Collection[str] = (),
+    model: str | None = None,
+    template: str | None = None,
+    asked: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Run one commitments read and admission check with no database access."""
+    prompt_text = (
+        prompt(ticker, period_end, sorted(keys), texts, ends, year_end_month, template=template)
+        if asked is None
+        else asked
+    )
+    key = artifacts.input_hash([PROMPT_VERSION, ticker, period_end, prompt_text])
+    head: dict[str, Any] = {"ticker": ticker, "period_end": period_end, "input_sha256": key}
+    answer = writer(prompt_text)
+    answered_model = artifacts.answered_by(answer, model)
     try:
         returned = parse(answer)
     except UnreadableAnswerError as error:
-        failed = head | {"reason": str(error), "answer": answer[:500], "model": model}
-        if own:
-            store.begin()
-        _record(store, "parse_failed", stamp, failed)
-        if own:
-            store.commit()
-        return failed | {"status": "parse_failed"}
+        return [], head | {
+            "status": "parse_failed",
+            "reason": str(error),
+            "answer": answer[:500],
+            "model": answered_model,
+        }
     by_id = {p.passage_id: p for p in texts}
     supported: list[dict[str, Any]] = []
     rejected: dict[str, int] = {}
     refused: list[dict[str, Any]] = []  # kept whole, so a pattern in them can be seen
-    members = parts(store, issuer_id)
     allowed = set(keys)
     for raw in returned:
         claim, reason = admit(raw, by_id, allowed, period_end, ends=ends, members=members)
@@ -696,17 +674,56 @@ def extract(
     admitted = _distinct(supported)
     if len(supported) > len(admitted):
         rejected["duplicate"] = len(supported) - len(admitted)
+    detail: dict[str, Any] = head | {
+        "status": "extracted",
+        "returned": len(returned),
+        "admitted": len(admitted),
+        "rejected": rejected,
+        "refused": refused,
+        "model": answered_model,
+    }
+    if not returned:
+        detail["answer"] = answer[:500]  # the proof ``was_read`` looks for
+    return admitted, detail
+
+
+def store(
+    store_db: KernelStore,
+    issuer_id: int,
+    period_end: str,
+    admitted: Sequence[dict[str, Any]],
+    detail: Mapping[str, Any],
+    *,
+    texts: Sequence[passages.Passage],
+    keys: Mapping[str, str | None],
+    ends: Sequence[str] = (),
+    members: Collection[str] = (),
+    stamp: str | None = None,
+) -> dict[str, Any]:
+    """Persist admitted claims (carrying forward append-only earlier ones) and the run row."""
+    stamp = stamp or dt.datetime.now(dt.UTC).isoformat(timespec="microseconds")
+    own = not store_db.in_transaction
+    if detail.get("status") == "parse_failed":
+        failed = {k: v for k, v in detail.items() if k != "status"}
+        if own:
+            store_db.begin()
+        _record(store_db, "parse_failed", stamp, failed)
+        if own:
+            store_db.commit()
+        return failed | {"status": "parse_failed"}
+    by_id = {p.passage_id: p for p in texts}
+    allowed = set(keys)
     told = {_slot(c["metric"], c["target"], c["span"]) for c in admitted}
     still: list[dict[str, Any]] = []
-    for raw in _earlier(store, issuer_id, period_end):
+    for raw in _earlier(store_db, issuer_id, period_end):
         claim, _ = admit(raw, by_id, allowed, period_end, ends=ends, members=members)
         if claim and _slot(claim["metric"], claim["target"], claim["span"]) not in told:
             still.append(claim | {"formula": keys[str(claim["metric"])]})
     kept = _distinct(still)
-    admitted += kept
+    combined = list(admitted) + kept
     if own:
-        store.begin()
-    store.ensure_metrics(
+        store_db.begin()
+    store_db.ensure_metrics(
         [
             {
                 "key": CLAIM + m,
@@ -714,26 +731,76 @@ def extract(
                 "label": f"guidance: {m}",
                 "origin": EXTRACTOR,
             }
-            for m in sorted({str(c["metric"]) for c in admitted})
+            for m in sorted({str(c["metric"]) for c in combined})
         ]
     )
-    rows = [_row(issuer_id, period_end, c, stamp) for c in admitted]
+    rows = [_row(issuer_id, period_end, c, stamp) for c in combined]
     if rows:
-        store.insert_rows("facts", rows)
-    detail = head | {
-        "returned": len(returned),
+        store_db.insert_rows("facts", rows)
+    saved = {k: v for k, v in detail.items() if k != "status"} | {
         "admitted": len(rows),
         "kept": len(kept),
-        "rejected": rejected,
-        "refused": refused,
-        "model": model,
     }
-    if not returned:
-        detail["answer"] = answer[:500]  # the proof ``was_read`` looks for
-    _record(store, "ok", stamp, detail)
+    _record(store_db, "ok", stamp, saved)
     if own:
-        store.commit()
-    return detail | {"status": "extracted"}
+        store_db.commit()
+    return saved | {"status": "extracted"}
+
+
+def extract(
+    store_db: KernelStore, ticker: str, period_end: str, writer: Writer, *, model: str | None
+) -> dict[str, Any]:
+    """Claims made in one quarter. Idempotent on the quarter's passages and prompt version: a read
+    answer is reused, an unreadable one is asked again up to ``MAX_PARSE_TRIES`` times. An ``ok``
+    run that does not prove its answer was readable (``was_read``) is asked once more."""
+    issuer_id = store_db.issuer_id(ticker)
+    if issuer_id is None:
+        return {"ticker": ticker, "period_end": period_end, "status": "unknown_issuer"}
+    texts = _texts(store_db, issuer_id, period_end)
+    if not texts:
+        return {"ticker": ticker, "period_end": period_end, "status": "no_source"}
+    keys = _material(store_db, issuer_id, thesis.DEFAULT_ROOT)
+    ends, year_end_month = _calendar(store_db, issuer_id)
+    asked = prompt(ticker, period_end, sorted(keys), texts, ends, year_end_month)
+    key = artifacts.input_hash([PROMPT_VERSION, ticker, period_end, asked])
+    head = {"ticker": ticker, "period_end": period_end, "input_sha256": key}
+    runs = [
+        (str(r["status"]), json.loads(r["detail_json"] or "{}"))
+        for r in store_db.runs("commitments")
+    ]
+    tried = [
+        status
+        for status, detail in runs
+        if detail.get("input_sha256") == key and (status != "ok" or was_read(detail))
+    ]
+    if "ok" in tried:
+        return head | {"status": "reused"}
+    if tried.count("parse_failed") >= MAX_PARSE_TRIES:
+        return head | {"status": "parse_failed_unchanged"}
+    members = parts(store_db, issuer_id)
+    admitted, detail = read(
+        ticker,
+        period_end,
+        texts,
+        keys,
+        writer,
+        ends=ends,
+        year_end_month=year_end_month,
+        members=members,
+        model=model,
+        asked=asked,
+    )
+    return store(
+        store_db,
+        issuer_id,
+        period_end,
+        admitted,
+        detail,
+        texts=texts,
+        keys=keys,
+        ends=ends,
+        members=members,
+    )
 
 
 def _source_rank(row: Any) -> int:

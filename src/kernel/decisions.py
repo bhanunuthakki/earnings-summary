@@ -124,8 +124,8 @@ def thesis_at(store: KernelStore, issuer_id: int | None, day: str) -> str | None
 # --- LLM clarity rubric grader & golden calibration eval --------------------------------------
 
 
-def _parse_rubric() -> tuple[str, float, list[str]]:
-    text = RUBRIC.read_text(encoding="utf-8")
+def _parse_rubric(rubric_text: str | None = None) -> tuple[str, float, list[str]]:
+    text = RUBRIC.read_text(encoding="utf-8") if rubric_text is None else rubric_text
     found = re.search(r"Pass threshold:\s*([0-9.]+)", text)
     threshold = float(found.group(1)) if found else 0.67
     facets = re.findall(r"^## Facet:\s*(\w+)", text, re.MULTILINE)
@@ -160,9 +160,10 @@ def grade_text(
     size_usd: float | None = None,
     target_weight_pct: float | None = None,
     grader: Grader | None = None,
+    rubric_text: str | None = None,
 ) -> dict[str, Any]:
     """Grade one decision's collated ``notes`` against ``decision_clarity.md``."""
-    rubric, threshold, facets = _parse_rubric()
+    rubric, threshold, facets = _parse_rubric(rubric_text)
     sha = _notes_sha(notes)
     clean = _clean_text(notes)
     if not clean:
@@ -343,10 +344,12 @@ def _check_expect(res: Mapping[str, Any], expect: Mapping[str, Any]) -> bool:
     return True
 
 
-def run_eval_cases(grader: Grader | None = None) -> dict[str, Any]:
+def run_eval_cases(
+    grader: Grader | None = None, *, rubric_text: str | None = None
+) -> dict[str, Any]:
     """Run deterministic rubric checks (always) and live golden calibration (when ``grader``
     is supplied)."""
-    _, threshold, facets = _parse_rubric()
+    _, threshold, facets = _parse_rubric(rubric_text)
     loaded: object = json.loads(GOLDEN.read_text(encoding="utf-8"))
     spec = cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
     cases = cast(list[dict[str, Any]], spec.get("cases") or [])

@@ -7,6 +7,7 @@ import argparse
 import datetime as dt
 import json
 import sys
+from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
@@ -96,6 +97,11 @@ def register(commands: Any) -> None:
         "subscription, or the metered API with --spend-cap)",
     )
     trial.add_argument(
+        "--prompt",
+        type=Path,
+        help="run: candidate skill/instruction/rubric Markdown file for prompt A/B comparison",
+    )
+    trial.add_argument(
         "--spend-cap",
         type=float,
         help="run: permission to call a gemini-* candidate on the metered API, up to this many USD",
@@ -147,6 +153,35 @@ def recorded(
     return complete
 
 
+def recorded_pdf(
+    store: KernelStore,
+    purpose: str,
+    *,
+    spend_cap_usd: float | None = None,
+    fallback: bool = False,
+    allow_eval_evening: bool = False,
+) -> modeleval.PdfComplete:
+    """Recorded LLM call helper that forwards attached PDF ``documents`` to ``llm.call()``."""
+    budget = llm.SpendBudget(spend_cap_usd) if spend_cap_usd is not None else None
+
+    def complete(
+        prompt: str, model: str, ticker: str, documents: Sequence[bytes]
+    ) -> llm.Completion:
+        return llm.call(
+            store,
+            prompt,
+            ticker=ticker,
+            purpose=purpose,
+            model=model,
+            fallback=fallback,
+            documents=documents,
+            spend_budget=budget,
+            allow_eval_evening=allow_eval_evening,
+        )
+
+    return complete
+
+
 def _blocked(args: argparse.Namespace) -> bool:
     """LLM work stays out of the protected windows (PT); the eval run owns the day-1 evening one."""
     verbs = _LLM.get(args.command, set())
@@ -165,6 +200,13 @@ def _blocked(args: argparse.Namespace) -> bool:
     if args.command == "eval" and args.verb == "dcf" and args.accept_p1 is not None:
         return False
     if args.command == "eval" and args.verb == "cohesion" and args.deterministic_only:
+        return False
+    if (
+        args.command == "eval"
+        and args.verb == "run"
+        and args.purpose
+        and all(p in modeleval.PRIVATE_PURPOSES for p in args.purpose)
+    ):
         return False
     allow_evening = args.command == "eval" and args.verb not in {"dcf", "cohesion"}
     return loop.in_protected_window(allow_eval_evening=allow_evening)
@@ -356,13 +398,17 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
             store, args.cases, purposes, per_purpose=args.per_purpose, ask_items=items
         )
         return {"cases": made}, bool(made)
-    if not args.candidate:
-        raise ValueError("pass --candidate")
+    if not args.candidate and args.prompt is None:
+        raise ValueError("pass --candidate and/or --prompt")
     cases = modeleval.load(args.cases, args.purpose or ())
-    candidate, note = str(args.candidate), dict[str, Any]()
-    if llm.is_gemini(candidate) and args.spend_cap is None:
+    candidate: str | None = str(args.candidate) if args.candidate else None
+    candidate_prompt = args.prompt.read_text("utf-8") if args.prompt is not None else None
+    note = dict[str, Any]()
+    if candidate is not None and llm.is_gemini(candidate) and args.spend_cap is None:
         candidate = llm.agy_model(candidate)
-    elif llm.is_gemini(candidate) and candidate != llm.agy_model(candidate):
+    elif (
+        candidate is not None and llm.is_gemini(candidate) and candidate != llm.agy_model(candidate)
+    ):
         note = {
             "candidate_spend_cap_usd": args.spend_cap,
             "candidate_usd_per_million": list(llm.GEMINI_USD_PER_MILLION),
@@ -371,7 +417,11 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
         store,
         cases,
         candidate=candidate,
+        candidate_prompt=candidate_prompt,
         complete=recorded(
+            store, "model_eval", spend_cap_usd=args.spend_cap, allow_eval_evening=True
+        ),
+        complete_pdf=recorded_pdf(
             store, "model_eval", spend_cap_usd=args.spend_cap, allow_eval_evening=True
         ),
         incumbent=args.incumbent,

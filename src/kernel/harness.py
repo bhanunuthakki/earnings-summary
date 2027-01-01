@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import sys
 from collections.abc import Mapping
+from importlib import resources
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -83,6 +85,45 @@ ROUTES: dict[str, Route] = {
     "decision_clarity_eval": _cloud(JUDGE, _PICKED),
     "model_eval": _cloud(JUDGE, _PICKED),
 }
+PURPOSE_SKILL: dict[str, str] = {
+    "commitments": "commitments",
+    "call_kpis": "call-kpis",
+    "deck_notes": "deck-notes",
+    "transcript_qa_judgment": "tone",
+    "post_earnings_readout": "readout",
+    "pre_earnings_brief": "prebrief",
+    "research_memo": "research",
+    "ask": "ask",
+    "portfolio": "portfolio",
+    "bear_case": "bear-case",
+    "red_team": "red-team",
+    "exec_pay": "exec-pay",
+    "tenet_distill": "distill",
+    "dcf_assumptions": "dcf",
+    "dcf_assumptions_review": "dcf",
+    "dcf_assumptions_reconcile": "dcf",
+    "dcf_assumptions_repair": "dcf",
+    "owner_bar_grade": "eval-judge",
+    "dcf_run_grade": "dcf-judge",
+    "cohesion_grade": "cohesion-judge",
+    "model_eval": "eval-judge",
+    "decision_clarity": "rubric:decision_clarity",
+    "decision_clarity_eval": "rubric:decision_clarity",
+}
+
+
+def instruction_sha(purpose: str) -> str | None:
+    """SHA-256 of the packaged skill or rubric file backing ``purpose``, if any."""
+    name = PURPOSE_SKILL.get(purpose)
+    if name is None:
+        return None
+    root = resources.files("kernel")
+    target = (
+        root.joinpath("evals", "rubrics", f"{name.removeprefix('rubric:')}.md")
+        if name.startswith("rubric:")
+        else root.joinpath("skills", name, "SKILL.md")
+    )
+    return hashlib.sha256(target.read_text("utf-8").encode("utf-8")).hexdigest()
 
 
 def _now() -> str:
@@ -175,19 +216,36 @@ def evidence(store: KernelStore, purpose: str, *, days: int = 90) -> dict[str, A
         return [(r, json.loads(r["detail_json"] or "{}")) for r in store.runs(job, since=start)]
 
     answered: dict[str, dict[str, int]] = {}
+    instructions: dict[str, dict[str, int]] = {}
     for row, call in details("llm_call"):
         if call.get("purpose") == purpose:
             by = answered.setdefault(str(call.get("model")), {"ok": 0, "failed": 0, "fallback": 0})
             by["ok" if row["status"] == "ok" else "failed"] += 1
             by["fallback"] += bool(call.get("fallback_from")) and row["status"] == "ok"
+            if sha := call.get("instruction_sha256"):
+                seen = instructions.setdefault(str(sha), {"ok": 0, "failed": 0})
+                seen["ok" if row["status"] == "ok" else "failed"] += 1
     compared = [
         {
             "on": str(row["started_at"])[:10],
             **{
                 k: one.get(k)
-                for k in ("incumbent", "candidate", "judge", "recommendation", "label")
+                for k in (
+                    "incumbent",
+                    "candidate",
+                    "judge",
+                    "recommendation",
+                    "label",
+                    "comparison_mode",
+                    "prompt_sha256_a",
+                    "prompt_sha256_b",
+                    "judge_independence",
+                    "deterministic",
+                )
+                if one.get(k) is not None
+                or k in {"incumbent", "candidate", "judge", "recommendation", "label"}
             },
-            "cases": one.get("judged"),
+            "cases": one.get("judged", one.get("attempted")),
         }
         for row, one in details(modeleval.JOB)
         if modeleval.KINDS.get(str(one.get("purpose"))) == purpose and row["status"] == "ok"
@@ -205,7 +263,7 @@ def evidence(store: KernelStore, purpose: str, *, days: int = 90) -> dict[str, A
             by = " + ".join(sorted(one.get("author_models") or ["unknown"]))
             mark = (sum(marks) / len(marks), one.get("result") == "cleared")
             graded.setdefault((by, str(one.get("judge_model"))), []).append(mark)
-    return {
+    out: dict[str, Any] = {
         "answered": answered,
         "compared": compared[-6:],
         "graded": [
@@ -217,6 +275,9 @@ def evidence(store: KernelStore, purpose: str, *, days: int = 90) -> dict[str, A
             for (writer, by), rows in sorted(graded.items())
         ],
     }  # fmt: skip
+    if instructions:
+        out["instructions"] = instructions
+    return out
 
 
 def status(store: KernelStore) -> list[dict[str, Any]]:

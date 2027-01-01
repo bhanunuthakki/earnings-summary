@@ -464,6 +464,23 @@ def skill(name: str = "readout") -> str:
     )
 
 
+def strip_frontmatter(text: str) -> str:
+    """Drop optional leading YAML frontmatter and a single trailing newline."""
+    cleaned = re.sub(r"\A---\r?\n.*?\r?\n---\r?\n+", "", text, count=1, flags=re.DOTALL)
+    return cleaned.removesuffix("\n")
+
+
+def skill_body(
+    name: str, values: Mapping[str, str] | None = None, *, text: str | None = None
+) -> str:
+    """A kernel skill body (without frontmatter) with ``<<key>>`` tokens replaced verbatim.
+    When ``text`` is given (e.g. a prompt comparison override), it replaces the file on disk."""
+    rendered = strip_frontmatter(skill(name) if text is None else text)
+    for key, value in (values or {}).items():
+        rendered = rendered.replace(f"<<{key}>>", value)
+    return rendered
+
+
 def assembled(
     store: KernelStore,
     ticker: str,

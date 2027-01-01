@@ -1797,6 +1797,8 @@ def _ask(
     purpose: str,
     prompt: str,
     complete: Callable[[str], llm.Completion] | None,
+    *,
+    record_calls: bool = True,
 ) -> llm.Completion | llm.LLMError:
     """One recorded call: the model ``harness.route`` names, or ``complete``."""
     try:
@@ -1806,9 +1808,11 @@ def _ask(
     except llm.LLMError as error:
         if complete is None:
             return error  # the gateway has recorded it
-        llm.record(store, error, ticker=ticker, purpose=purpose, prompt=prompt)
+        if record_calls:
+            llm.record(store, error, ticker=ticker, purpose=purpose, prompt=prompt)
         return error
-    llm.record(store, done, ticker=ticker, purpose=purpose, prompt=prompt)
+    if record_calls:
+        llm.record(store, done, ticker=ticker, purpose=purpose, prompt=prompt)
     return done
 
 
@@ -1819,6 +1823,7 @@ def propose(
     on: str,
     complete: Callable[[str], llm.Completion] | None = None,
     review: bool = False,
+    record_calls: bool = True,
 ) -> dict[str, Any]:
     """Propose ``--set`` edits with records, gated prose, conflicts, and a valued preview.
     When ``review=True``, runs a 2-pass blind-levers -> computed-diagnostics -> review pass."""
@@ -1852,7 +1857,7 @@ def propose(
         if spec is None
         else driver_prompt(ticker, text, engine, spec)
     )
-    outcome = _ask(store, ticker, PURPOSE, asked, complete)
+    outcome = _ask(store, ticker, PURPOSE, asked, complete, record_calls=record_calls)
     if isinstance(outcome, llm.LLMError):
         raise dcf.DcfError(f"assumption pass failed: {outcome.reason}")
     got = _parse(outcome.text)
