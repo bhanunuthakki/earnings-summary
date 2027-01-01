@@ -21,7 +21,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import artifacts, dcf, dcf_judge, judge, loop, modeleval, prebrief, valuation
+from kernel import (
+    artifacts,
+    dcf,
+    dcf_history,
+    dcf_judge,
+    judge,
+    loop,
+    modeleval,
+    prebrief,
+    valuation,
+)
 from kernel.issuers import kernel_ticker
 from kernel.judge import Ask, is_number
 from kernel.store import KernelStore
@@ -541,18 +551,11 @@ def _check_c4_basis_mixing(
         hist = cast(dict[str, Any], json.loads(latest_dcf["detail_json"] or "{}")).get("history")
         if isinstance(hist, dict):
             hist_dict = cast(dict[str, Any], hist)
-            breaks = cast(list[Any], hist_dict.get("breaks") or [])
-            break_keys = {
-                str(cast(dict[str, Any], b)[k])
-                for b in breaks
-                if isinstance(b, dict)
-                for k in ("row", "key", "metric", "series")
-                if cast(dict[str, Any], b).get(k)
-            }
-            break_blob = " ".join(
-                json.dumps(b) if isinstance(b, dict) else str(b) for b in breaks
-            ).lower()
+            breaks = cast(list[dict[str, Any]], hist_dict.get("breaks") or [])
             rows = cast(list[dict[str, Any]], hist_dict.get("rows") or [])
+            disclosed = [r for r in rows if any(dcf_history.break_names_row(b, r) for b in breaks)]
+            # A ratio or growth row also cites the disclosed row's facts; only those are excused.
+            disclosed_metrics = {str(r["metric"]) for r in disclosed if r.get("metric")}
             hist_fids = sorted(
                 {
                     int(m)
@@ -566,13 +569,8 @@ def _check_c4_basis_mixing(
                 {int(f["id"]): f for f in store.facts_by_id(hist_fids)} if hist_fids else {}
             )
             for r in rows:
-                rkey = str(r.get("key") or r.get("label") or "")
-                note = str(r.get("note") or r.get("basis_break") or "")
-                if (
-                    rkey in break_keys
-                    or (rkey and rkey.lower() in break_blob)
-                    or _BASIS_DISCLOSURE.search(note)
-                ):
+                rkey = str(r.get("key") or "")
+                if r in disclosed:
                     continue
                 cells = [
                     c
@@ -585,6 +583,7 @@ def _check_c4_basis_mixing(
                     for cite in cast(list[str], c.get("cites") or [])
                     for m in _FACT_CITE.findall(str(cite))
                     if (frow := hist_facts.get(int(m))) is not None
+                    and str(frow["metric_key"]) not in disclosed_metrics
                     and (fb := _normalize_basis(str(frow["basis"] or "")))
                 }
                 defs = {str(c["definition_id"]) for c in cells if c.get("definition_id")}

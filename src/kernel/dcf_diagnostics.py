@@ -94,46 +94,6 @@ def _row_net_income(row: Mapping[str, Any]) -> float | None:
     return after_tax_ebit + after_tax_interest
 
 
-def _num(val: Any) -> float | None:
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        f = float(val)
-        return f if f == f and abs(f) != float("inf") else None
-    return None
-
-
-def _row_paid_out_net_income(
-    row: Mapping[str, Any], inputs: Mapping[str, Any], year: int
-) -> float | None:
-    """GAAP net income (reporting currency millions) on Option B paid-out cash basis.
-
-    Uses opening ``cash_m`` and ``total_debt_m`` (matching ``dcf_exit.paid_out``) rather than
-    accumulated/retained cash interest from ``_owners``, so ``implied_exit_pe`` pairs a
-    paid-out ``exit_equity_m`` numerator with a same-basis GAAP net income denominator.
-    """
-    ebit = _num(row.get("ebit"))
-    raw_tax = row.get("tax_rate")
-    tax_rate = _num(raw_tax if raw_tax is not None else inputs.get("long_run_tax_rate"))
-    cash = _num(inputs.get("cash_m"))
-    debt = _num(inputs.get("total_debt_m"))
-    if ebit is None or tax_rate is None or cash is None or debt is None:
-        return None
-    raw_cod = inputs.get("cost_of_debt")
-    cost_of_debt = 0.0 if raw_cod is None else _num(raw_cod)
-    if cost_of_debt is None:
-        return None
-    try:
-        raw_cy: Any = dcf_archetypes.yearly(inputs, "cash_yield", year)
-    except KeyError:
-        cash_yield: float | None = 0.0
-    else:
-        cash_yield = _num(raw_cy)
-    if cash_yield is None:
-        return None
-    tax_keep = 1.0 - tax_rate
-    after_tax_interest = (cash * cash_yield - debt * cost_of_debt) * tax_keep
-    return ebit * tax_keep + after_tax_interest
-
-
 def _row_gaap_eps(row: Mapping[str, Any], inputs: Mapping[str, Any]) -> float | None:
     """GAAP EPS in reporting currency per ordinary share."""
     eps = row.get("eps")
@@ -428,6 +388,8 @@ def compute(
             case: {
                 h: {
                     "exit_multiple": e.get("exit_multiple"),
+                    "implied_exit_pe": _by_case_round(e.get("implied_exit_pe"), 2),
+                    "implied_exit_pe_basis": e.get("implied_exit_pe_basis"),
                     "implied_g": round(float(cast(float, e["implied_g"])), 4)
                     if isinstance(e.get("implied_g"), (int, float))
                     else None,
@@ -476,7 +438,7 @@ def compute(
             if (
                 isinstance(base_gh, (int, float))
                 and isinstance(bear_gh, (int, float))
-                and bear_gh > base_gh + 0.002
+                and bear_gh > base_gh + dcf_terminal.BEAR_IMPLIED_G_TOLERANCE
             ):
                 if "bear_implied_g_above_base" not in review_flags:
                     review_flags.append("bear_implied_g_above_base")
@@ -635,26 +597,6 @@ def compute(
 
     if ev_ebitda := _current_ev_ebitda(inputs, rows, live_price):
         diag["current_ev_ebitda"] = ev_ebitda
-
-    if isinstance(diag.get("exit_by_case"), dict) and rows:
-        base_exit = cast(
-            dict[str, Any], cast(dict[str, Any], diag["exit_by_case"]).get("base") or {}
-        )
-        raw_base_exit = cast(
-            dict[str, Any],
-            cast(dict[str, Any], outputs.get("exit") or {}).get("base") or {},
-        )
-        for h_key, row_idx in (("5", 4), ("10", 9)):
-            if h_key in base_exit and row_idx < len(rows):
-                ex_eq = cast(dict[str, Any], raw_base_exit.get(h_key) or {}).get("exit_equity_m")
-                ni = _row_paid_out_net_income(rows[row_idx], inputs, row_idx + 1)
-                if isinstance(ex_eq, (int, float)) and ni is not None and ni > 0:
-                    cast(dict[str, Any], base_exit[h_key])["implied_exit_pe"] = round(
-                        float(ex_eq) / ni, 2
-                    )
-                    cast(dict[str, Any], base_exit[h_key])["implied_exit_pe_basis"] = (
-                        "paid_out_gaap_post_sbc"
-                    )
 
     if rows and "fiscal_year_end" in inputs:
         first_end = dt.date.fromordinal(int(inputs["fiscal_year_end"]))

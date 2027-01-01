@@ -9,12 +9,18 @@ from __future__ import annotations
 
 import calendar
 import datetime as dt
+import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, TypedDict, cast
+from functools import partial
+from itertools import combinations, pairwise
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from kernel import dcf_drivers, dcf_readiness
+from kernel.facts import ResolvedFact
+from kernel.facts import get as resolved_facts
+from kernel.issuers import currency as issuer_currency
 from kernel.issuers import kernel_ticker
 from kernel.store import KernelStore
 
@@ -87,6 +93,16 @@ _RANK_TO_TIER: Mapping[int, Tier] = {
     4: "reported",
 }
 FY_COLS: tuple[str, ...] = ("fy_4", "fy_3", "fy_2", "fy_1", "fy_0")
+ADMITTED_BREAK_KINDS = ("basis:break", "segment:break")
+_XBRL_CONCEPT = re.compile(r"(us-gaap|ifrs-full):[A-Za-z_][\w.-]*")
+_NET_REVENUE_TAGS = frozenset(
+    f"us-gaap:{tag}"
+    for tag in (
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
+        "Revenues",
+        "SalesRevenueNet",
+    )
+)
 
 
 class BreakRecord(TypedDict):
@@ -96,6 +112,8 @@ class BreakRecord(TypedDict):
     date: str
     cite: str
     summary: str
+    target: NotRequired[str]  # the metric an admitted break in force names, e.g. ``fin:revenue``
+    axis: NotRequired[str]  # the axis of a segment break: segment, product or geography
 
 
 class HistoryCell(TypedDict):
@@ -107,6 +125,7 @@ class HistoryCell(TypedDict):
     cites: list[str]
     reason: str | None
     break_id: str | None
+    basis_verified: NotRequired[bool]
 
 
 class HistoryRow(TypedDict):
@@ -127,6 +146,7 @@ class ModelHistory(TypedDict):
     columns: list[str]
     rows: list[HistoryRow]
     breaks: list[BreakRecord]
+    warnings: list[BreakRecord]
 
 
 def computed_tier(*tiers: str) -> Tier:
@@ -166,22 +186,33 @@ def _load_breaks(store: KernelStore, ticker: str, on: str) -> list[BreakRecord]:
     issuer_id = store.issuer_id(ticker)
     if issuer_id is None:
         return []
-    rows = store.admitted_facts(issuer_id, ("basis:break", "segment:break"))
+    rows = store.admitted_facts(issuer_id, ADMITTED_BREAK_KINDS)
     kept = [r for r in rows if r["period_end"] and str(r["period_end"])[:10] <= on]
     kept.sort(key=lambda r: (str(r["period_end"])[:10], int(r["id"])))
+    # A break the owner rejected or a later record replaced names no target, so it excuses nothing.
+    in_force = (
+        {f.fact_id for f in resolved_facts(store, ticker, ADMITTED_BREAK_KINDS).facts}
+        if kept
+        else set[int]()
+    )
     out: list[BreakRecord] = []
     for r in kept:
         summary = str(r["text_value"] or r["excerpt"] or r["metric_key"]).strip()
-        out.append(
-            {
-                "id": f"break:{r['id']}",
-                "kind": str(r["metric_key"]),
-                "metric": str(r["metric_key"]),
-                "date": str(r["period_end"])[:10],
-                "cite": f"[f:{r['id']}]",
-                "summary": summary[:200],
-            }
-        )
+        record: BreakRecord = {
+            "id": f"break:{r['id']}",
+            "kind": str(r["metric_key"]),
+            "metric": str(r["metric_key"]),
+            "date": str(r["period_end"])[:10],
+            "cite": f"[f:{r['id']}]",
+            "summary": summary[:200],
+        }
+        if int(r["id"]) in in_force and '"kind": "withdrawn"' not in summary:
+            dims = cast(dict[str, Any], json.loads(r["dims_json"] or "{}"))
+            if dims.get("metric"):
+                record["target"] = str(dims["metric"])
+            if dims.get("axis"):
+                record["axis"] = str(dims["axis"])
+        out.append(record)
     return out
 
 
@@ -198,16 +229,100 @@ def _crossing_break(
 ) -> BreakRecord | None:
     if not start:
         return None
-    seg_row = is_segment_row(row_key)
     for b in breaks:
-        if b["kind"] == "segment:break" and not seg_row:
-            continue
-        if start < b["date"] <= end:
+        if start < b["date"] <= end and _applies(b, row_key):
             return b
     return None
 
 
-def _reporting_currency(found: Mapping[str, Sequence[Any]]) -> str:
+def _applies(brk: BreakRecord, key: str) -> bool:
+    return brk["kind"] == "basis:break" or (brk["kind"] == "segment:break" and is_segment_row(key))
+
+
+def break_names_row(brk: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
+    """Whether an admitted break names this very row as its target. Narrower than ``_applies``:
+    a break with no target, or a detected warning, names no row."""
+    target, key = brk.get("target"), str(row.get("key") or "")
+    if not target or brk.get("kind") not in ADMITTED_BREAK_KINDS:
+        return False
+    if target == "segment:revenue":  # segment rows hold the issuer's own KPI metric
+        return is_segment_row(key) and key.endswith("_revenue") and brk.get("axis") != "geography"
+    return target in (key, row.get("metric"))
+
+
+def _warning(key: str, kind: str, end: str, cite: str, summary: str) -> BreakRecord:
+    return {
+        "id": f"warning:{kind}:{key}:{end}",
+        "kind": kind,
+        "metric": key,
+        "date": end,
+        "cite": cite,
+        "summary": summary,
+    }
+
+
+def _definition_mismatch(
+    pairs: Iterable[tuple[str, str]], labels: Mapping[str, str]
+) -> tuple[str, str] | None:
+    for prior, current in pairs:
+        before, after = labels.get(prior), labels.get(current)
+        if (
+            before is not None
+            and after is not None
+            and before != after
+            and before.partition(":")[0] == after.partition(":")[0]
+            and not (before in _NET_REVENUE_TAGS and after in _NET_REVENUE_TAGS)
+        ):
+            return f"Definitions differ: {before} vs {after}", current
+    return None
+
+
+def _ratio_warnings(
+    key: str,
+    quarters: Mapping[int, Span],
+    numerator: Mapping[int, ResolvedFact],
+    denominator: Mapping[int, ResolvedFact],
+    breaks: Sequence[BreakRecord],
+    warnings: list[BreakRecord],
+    cost: Mapping[int, ResolvedFact],
+) -> None:
+    def rate(q: int) -> tuple[float, str] | None:
+        if q not in denominator:
+            return None
+        bottom = scale_millions(denominator[q])
+        if bottom <= 0:
+            return None
+        if q in numerator:
+            return scale_millions(numerator[q]) / bottom, numerator[q].cite
+        if q in cost:
+            return (bottom - scale_millions(cost[q])) / bottom, cost[q].cite
+        return None
+
+    for current in quarters:
+        prior = current - 4
+        if prior not in quarters:
+            continue
+        prev, cur = rate(prior), rate(current)
+        if prev is None or cur is None:
+            continue
+        before, _ = prev
+        after, cite = cur
+        start, end = quarters[prior].end.isoformat(), quarters[current].end.isoformat()
+        if abs(after - before) >= 0.03 - 1e-12 and not _crossing_break(
+            breaks, start, end, row_key=key
+        ):
+            warnings.append(
+                _warning(
+                    key,
+                    "quarterly_step",
+                    end,
+                    cite,
+                    f"Same-quarter ratio moved from {before:.1%} to {after:.1%} YoY",
+                )
+            )
+
+
+def _reporting_currency(found: Mapping[str, Sequence[Any]], ticker: str) -> str:
     """Infer reporting currency from admitted financial facts (avoids mislabeling TWD/CHF as USD)."""
     ordered = [found.get("fin:revenue", ()), *(v for k, v in found.items() if k != "fin:revenue")]
     for group in ordered:
@@ -220,7 +335,7 @@ def _reporting_currency(found: Mapping[str, Sequence[Any]]) -> str:
                 return unit
             if m := re.fullmatch(r"([A-Z]{3})_[MB]", unit):
                 return m[1]
-    return "USD"
+    return issuer_currency(ticker)
 
 
 _UNSCALED_UNITS = frozenset(
@@ -271,10 +386,12 @@ def _reported_row(
     label: str,
     definition_id: str,
     metric: str,
-    facts: Sequence[Any],
+    facts: Sequence[ResolvedFact],
+    *,
     periods: Mapping[int, Span],
     breaks: Sequence[BreakRecord],
-    *,
+    warnings: list[BreakRecord],
+    labels: Mapping[str, str],
     kind: Literal["flow", "balance"] = "flow",
     sign: int = 1,
     unit: str = "usd_m",
@@ -282,7 +399,7 @@ def _reported_row(
     base_fy1: float | None = None,
     has_implied_q4: bool = False,
 ) -> HistoryRow:
-    held = facts_by_column(facts, periods, balance=kind == "balance")
+    held = cast(dict[int, ResolvedFact], facts_by_column(facts, periods, balance=kind == "balance"))
     cells: dict[str, HistoryCell] = {}
 
     for idx, col_key in enumerate(FY_COLS):
@@ -306,7 +423,20 @@ def _reported_row(
         elif (
             kind == "flow" and col_num == LAST_YEAR and all(QUARTERS + q in held for q in range(4))
         ):
+            if brk := _crossing_break(breaks, start, end, row_key=key):
+                cells[col_key] = _missing(
+                    basis, start, end, f"FY crosses accounting break: {brk['summary']}", brk["id"]
+                )
+                continue
             qs = [held[QUARTERS + q] for q in range(4)]
+            if mismatch := _definition_mismatch(combinations([f.cite for f in qs], 2), labels):
+                summary, cite = mismatch
+                warning = _warning(key, "quarter_sum_definition_mismatch", end, cite, summary)
+                warnings.append(warning)
+                cells[col_key] = _missing(
+                    basis, start, end, f"Four-quarter sum: {summary}", warning["id"]
+                )
+                continue
             cells[col_key] = {
                 "value": sum(_scale_millions(f, sign) for f in qs),
                 "tier": "derived",
@@ -319,6 +449,12 @@ def _reported_row(
             }
         else:
             cells[col_key] = _missing(basis, start, end, f"No admitted {metric} fact for {col_key}")
+
+    for prior, current in pairwise(cells.values()):
+        pairs = ((a, b) for a in prior["cites"] for b in current["cites"])
+        if mismatch := _definition_mismatch(pairs, labels):
+            summary, cite = mismatch
+            warnings.append(_warning(key, "definition_shift", current["end"], cite, summary))
 
     done = 0
     while THIS_YEAR + done in held and done < 3:
@@ -359,6 +495,11 @@ def _reported_row(
                     "break_id": None,
                 }
                 ltm_start = _fy_start(dt.date.fromisoformat(ytd_end))
+                ltm_cites = list(
+                    dict.fromkeys(
+                        [*fy0["cites"], *cells["ytd"]["cites"], *cells["prior_ytd"]["cites"]]
+                    )
+                )
                 brk = _crossing_break(breaks, fy0["start"], ytd_end, row_key=key)
                 if brk is not None:
                     cells["ltm"] = _missing(
@@ -368,12 +509,22 @@ def _reported_row(
                         f"LTM crosses accounting break {brk['cite']}: {brk['summary']}",
                         break_id=brk["id"],
                     )
-                elif fy0["value"] is not None:
-                    ltm_cites = list(
-                        dict.fromkeys(
-                            [*fy0["cites"], *cells["ytd"]["cites"], *cells["prior_ytd"]["cites"]]
-                        )
+                elif fy0["value"] is None:
+                    cells["ltm"] = _missing(
+                        "LTM",
+                        ltm_start,
+                        ytd_end,
+                        (fy0["break_id"] and fy0["reason"]) or "Missing prior fiscal year for LTM",
+                        fy0["break_id"],
                     )
+                elif mismatch := _definition_mismatch(combinations(ltm_cites, 2), labels):
+                    summary, cite = mismatch
+                    warning = _warning(key, "ltm_definition_mismatch", ytd_end, cite, summary)
+                    warnings.append(warning)
+                    cells["ltm"] = _missing(
+                        "LTM", ltm_start, ytd_end, f"LTM: {summary}", warning["id"]
+                    )
+                else:
                     cells["ltm"] = {
                         "value": float(fy0["value"]) + ytd_val - py_val,
                         "tier": computed_tier(
@@ -386,10 +537,6 @@ def _reported_row(
                         "reason": None,
                         "break_id": None,
                     }
-                else:
-                    cells["ltm"] = _missing(
-                        "LTM", ltm_start, ytd_end, "Missing prior fiscal year for LTM"
-                    )
             else:
                 cells["ltm"] = _missing(
                     "LTM", None, ytd_end, "Missing prior-year YTD quarters for LTM"
@@ -414,7 +561,13 @@ def _reported_row(
             miss_start = (
                 _fy_start(dt.date.fromisoformat(miss_end)) if expected_ytd else fy0["start"]
             )
-            cells["ltm"] = _missing("LTM", miss_start, miss_end, f"No LTM available for {metric}")
+            cells["ltm"] = _missing(
+                "LTM",
+                miss_start,
+                miss_end,
+                fy0["reason"] or f"No LTM available for {metric}",
+                fy0["break_id"],
+            )
 
         if has_implied_q4:
             q4_end = months_later(periods[LAST_YEAR].end, 12).isoformat()
@@ -503,7 +656,7 @@ def _derived_sum(
             cells[col] = _missing(basis, start, end, "Input crosses accounting break", break_id=brk)
         elif any(c["value"] is None for c in src):
             cells[col] = _missing(basis, start, end, "Missing component for derived sum")
-        elif len({(c["start"], c["end"]) for c in src}) > 1:
+        elif len({(c["basis"], c["start"], c["end"]) for c in src}) > 1:
             cells[col] = _missing(basis, start, end, "Input periods do not match for derived sum")
         else:
             val = sum(
@@ -555,7 +708,7 @@ def _derived_ratio(
             cells[col] = _missing(basis, start, end, "Ratio crosses accounting break", break_id=brk)
         elif top["value"] is None or bot["value"] is None or float(bot["value"]) == 0.0:
             cells[col] = _missing(basis, start, end, "Missing numerator or zero denominator")
-        elif (top["start"], top["end"]) != (bot["start"], bot["end"]):
+        elif (basis, start, end) != (bot["basis"], bot["start"], bot["end"]):
             cells[col] = _missing(
                 basis, start, end, "Numerator and denominator periods do not match"
             )
@@ -571,6 +724,9 @@ def _derived_ratio(
                 "reason": "Implied Q4 ratio" if col == "implied_q4" else None,
                 "break_id": None,
             }
+            if top.get("basis_verified") is False:
+                cells[col]["basis_verified"] = False
+                cells[col]["reason"] = top["reason"]
     return {
         "key": key,
         "label": label,
@@ -589,6 +745,7 @@ def _growth_row(
     src: HistoryRow,
     columns: Sequence[str],
     breaks: Sequence[BreakRecord],
+    warnings: Sequence[BreakRecord],
 ) -> HistoryRow:
     cells: dict[str, HistoryCell] = {}
     for idx, col in enumerate(FY_COLS):
@@ -605,6 +762,19 @@ def _growth_row(
                 cur["end"],
                 f"Growth crosses accounting break {brk['cite']}: {brk['summary']}",
                 break_id=brk["id"],
+            )
+        elif shift := next(
+            (
+                w
+                for w in warnings
+                if w["kind"] == "definition_shift"
+                and w["metric"] == src["key"]
+                and w["date"] == cur["end"]
+            ),
+            None,
+        ):
+            cells[col] = _missing(
+                "FY", cur["start"], cur["end"], f"Growth: {shift['summary']}", shift["id"]
             )
         elif cur["value"] is None or prev["value"] is None or float(prev["value"]) <= 0.0:
             cells[col] = _missing(
@@ -674,6 +844,7 @@ def model_history(
     first = first_forecast_end(inputs, on)
     periods = spans(first)
     breaks = _load_breaks(store, ticker, on)
+    warnings: list[BreakRecord] = []
     hist_map = dict(spec.historical_metrics) if spec is not None else {}
 
     base_metrics = [
@@ -691,12 +862,21 @@ def model_history(
         "fin:stock_based_compensation",
     ]
     all_keys = list(dict.fromkeys([*base_metrics, *hist_map.values()]))
-    found: dict[str, list[Any]] = {}
+    found: dict[str, list[ResolvedFact]] = {}
     if store.issuer_id(ticker) is not None:
-        for fact in dcf_readiness.reported(store, ticker, all_keys, on):
+        for fact in cast(list[ResolvedFact], dcf_readiness.reported(store, ticker, all_keys, on)):
             found.setdefault(fact.metric_key, []).append(fact)
 
-    currency = _reporting_currency(found)
+    fact_ids = [f.fact_id for group in found.values() for f in group]
+    labels = {
+        f"[f:{r['id']}]": label
+        for r in store.facts_by_id(fact_ids)
+        if _XBRL_CONCEPT.fullmatch(label := str(r["raw_label"] or "").strip())
+    }
+    report = partial(
+        _reported_row, periods=periods, breaks=breaks, warnings=warnings, labels=labels
+    )
+    currency = _reporting_currency(found, ticker)
     money_unit = f"{currency.lower()}_m"
 
     rev_held = facts_by_column(found.get("fin:revenue", []), periods, balance=False)
@@ -722,15 +902,45 @@ def model_history(
         by_key[row["key"]] = row
         return row
 
+    quarters = {
+        q: Span(months_later(first, 3 * (q + 1) - 12 * (YEARS + 1)), (f"Q{1 + q % 4}",))
+        for q in range(4 * YEARS + 3)
+    }
+
+    def ratio(
+        key: str,
+        label: str,
+        definition: str,
+        numerator: HistoryRow,
+        denominator: HistoryRow,
+        *,
+        cost: HistoryRow | None = None,
+    ) -> HistoryRow:
+        def held(row: HistoryRow) -> dict[int, ResolvedFact]:
+            return cast(
+                dict[int, ResolvedFact],
+                facts_by_column(found.get(row["metric"] or "", []), quarters, balance=False),
+            )
+
+        if key == "gross_margin" or key.endswith("_take_rate"):
+            _ratio_warnings(
+                key,
+                quarters,
+                held(numerator),
+                held(denominator),
+                breaks,
+                warnings,
+                held(cost) if cost else {},
+            )
+        return _derived_ratio(key, label, definition, numerator, denominator, columns)
+
     rev = add(
-        _reported_row(
+        report(
             "revenue",
             "Revenue",
             "gaap_inc_da",
             "fin:revenue",
             found.get("fin:revenue", []),
-            periods,
-            breaks,
             unit=money_unit,
             expected_ytd=None,
             base_fy1=fy1("revenue"),
@@ -739,7 +949,13 @@ def model_history(
     )
     add(
         _growth_row(
-            "revenue_growth", "Revenue growth YoY", "gaap_inc_da_ratio", rev, columns, breaks
+            "revenue_growth",
+            "Revenue growth YoY",
+            "gaap_inc_da_ratio",
+            rev,
+            columns,
+            breaks,
+            warnings,
         )
     )
 
@@ -759,14 +975,12 @@ def model_history(
     for slot_key, label, kind_t, def_id, fy1_key in seg_specs:
         if metric := hist_map.get(slot_key):
             add(
-                _reported_row(
+                report(
                     slot_key,
                     label,
                     def_id,
                     metric,
                     found.get(metric, []),
-                    periods,
-                    breaks,
                     kind=cast(Literal["flow", "balance"], kind_t),
                     unit=money_unit,
                     expected_ytd=rev_done,
@@ -776,47 +990,75 @@ def model_history(
             )
     if "seg_a_revenue" in by_key and "seg_a_volume" in by_key:
         add(
-            _derived_ratio(
+            ratio(
                 "seg_a_take_rate",
                 "Primary segment revenue / volume",
                 "derived_operating_ratio",
                 by_key["seg_a_revenue"],
                 by_key["seg_a_volume"],
-                columns,
             )
         )
 
-    add(
-        _reported_row(
+    cor = add(
+        report(
             "cost_of_revenue",
             "Cost of revenue (GAAP, incl. D&A)",
             "gaap_inc_da",
             "fin:cost_of_revenue",
             found.get("fin:cost_of_revenue", []),
-            periods,
-            breaks,
             unit=money_unit,
             expected_ytd=rev_done,
             has_implied_q4=has_implied_q4,
         )
     )
     gp = add(
-        _reported_row(
+        report(
             "gross_profit",
             "Gross profit (GAAP, incl. D&A)",
             "gaap_inc_da",
             "fin:gross_profit",
             found.get("fin:gross_profit", []),
-            periods,
-            breaks,
             unit=money_unit,
             expected_ytd=rev_done,
             has_implied_q4=has_implied_q4,
         )
     )
+    fallback = _derived_sum(
+        "gross_profit",
+        gp["label"],
+        gp["definition_id"],
+        [(rev, 1), (cor, -1)],
+        (*FY_COLS, "ltm"),
+        unit=money_unit,
+    )
+    for col in (*FY_COLS, "ltm"):
+        current, derived = gp["cells"][col], fallback["cells"][col]
+        if (
+            current["value"] is None
+            and current["break_id"] is None
+            and (derived["value"] is not None or derived["break_id"] is not None)
+        ):
+            gp["cells"][col] = derived
+            gp["inputs"] = fallback["inputs"]
+            if derived["value"] is not None:
+                derived["basis_verified"] = False
+                derived["reason"] = (
+                    "Derived from revenue less cost of revenue; D&A basis unverified"
+                )
+    unverified_gp = any(c.get("basis_verified") is False for c in gp["cells"].values())
+    if unverified_gp:
+        gp["label"] = "Gross profit (D&A basis unverified where derived from cost)"
+        gp["definition_id"] = "gross_profit_mixed_verification"
     add(
-        _derived_ratio(
-            "gross_margin", "Gross margin (GAAP, incl. D&A)", "gaap_inc_da_ratio", gp, rev, columns
+        ratio(
+            "gross_margin",
+            "Gross margin (D&A basis unverified where derived from cost)"
+            if unverified_gp
+            else "Gross margin (GAAP, incl. D&A)",
+            "gross_margin_mixed_verification" if unverified_gp else "gaap_inc_da_ratio",
+            gp,
+            rev,
+            cost=cor,
         )
     )
 
@@ -824,28 +1066,24 @@ def model_history(
     ga_facts = found.get("fin:general_and_administrative", [])
     if sm_facts and ga_facts:
         add(
-            _reported_row(
+            report(
                 "sales_and_marketing",
                 "Sales and marketing (GAAP, incl. D&A)",
                 "gaap_inc_da",
                 "fin:sales_and_marketing",
                 sm_facts,
-                periods,
-                breaks,
                 unit=money_unit,
                 expected_ytd=rev_done,
                 has_implied_q4=has_implied_q4,
             )
         )
         add(
-            _reported_row(
+            report(
                 "general_and_administrative",
                 "General and administrative (GAAP, incl. D&A)",
                 "gaap_inc_da",
                 "fin:general_and_administrative",
                 ga_facts,
-                periods,
-                breaks,
                 unit=money_unit,
                 expected_ytd=rev_done,
                 has_implied_q4=has_implied_q4,
@@ -853,28 +1091,24 @@ def model_history(
         )
     else:
         add(
-            _reported_row(
+            report(
                 "sga",
                 "Selling, general and administrative (GAAP, incl. D&A)",
                 "gaap_inc_da",
                 "fin:sga",
                 found.get("fin:sga", []),
-                periods,
-                breaks,
                 unit=money_unit,
                 expected_ytd=rev_done,
                 has_implied_q4=has_implied_q4,
             )
         )
     add(
-        _reported_row(
+        report(
             "research_and_development",
             "Research and development (GAAP, incl. D&A)",
             "gaap_inc_da",
             "fin:research_and_development",
             found.get("fin:research_and_development", []),
-            periods,
-            breaks,
             unit=money_unit,
             expected_ytd=rev_done,
             has_implied_q4=has_implied_q4,
@@ -882,14 +1116,12 @@ def model_history(
     )
     if prov_metric := hist_map.get("opex_provision"):
         add(
-            _reported_row(
+            report(
                 "opex_provision",
                 "Provision for doubtful accounts",
                 "gaap_inc_da",
                 prov_metric,
                 found.get(prov_metric, []),
-                periods,
-                breaks,
                 unit=money_unit,
                 expected_ytd=rev_done,
                 has_implied_q4=has_implied_q4,
@@ -897,66 +1129,54 @@ def model_history(
         )
 
     ebit = add(
-        _reported_row(
+        report(
             "ebit",
             "GAAP operating income",
             "gaap_inc_da",
             "fin:operating_income",
             found.get("fin:operating_income", []),
-            periods,
-            breaks,
             unit=money_unit,
             expected_ytd=rev_done,
             base_fy1=fy1("ebit"),
             has_implied_q4=has_implied_q4,
         )
     )
-    add(
-        _derived_ratio(
-            "ebit_margin", "GAAP operating margin", "gaap_inc_da_ratio", ebit, rev, columns
-        )
-    )
+    add(ratio("ebit_margin", "GAAP operating margin", "gaap_inc_da_ratio", ebit, rev))
 
     ni = add(
-        _reported_row(
+        report(
             "net_income",
             "GAAP net income",
             "gaap_inc_da",
             "fin:net_income",
             found.get("fin:net_income", []),
-            periods,
-            breaks,
             unit=money_unit,
             expected_ytd=rev_done,
             base_fy1=fy1("net_income"),
             has_implied_q4=has_implied_q4,
         )
     )
-    add(_derived_ratio("net_margin", "GAAP net margin", "gaap_inc_da_ratio", ni, rev, columns))
+    add(ratio("net_margin", "GAAP net margin", "gaap_inc_da_ratio", ni, rev))
 
     cfo = add(
-        _reported_row(
+        report(
             "cfo",
             "Operating cash flow",
             "gaap_cf",
             "fin:net_cash_from_operating",
             found.get("fin:net_cash_from_operating", []),
-            periods,
-            breaks,
             unit=money_unit,
             expected_ytd=rev_done,
             has_implied_q4=has_implied_q4,
         )
     )
     capex = add(
-        _reported_row(
+        report(
             "capex",
             "Capital expenditure",
             "gaap_cf",
             "fin:capital_expenditure",
             found.get("fin:capital_expenditure", []),
-            periods,
-            breaks,
             sign=-1,
             unit=money_unit,
             expected_ytd=rev_done,
@@ -965,14 +1185,12 @@ def model_history(
         )
     )
     sbc = add(
-        _reported_row(
+        report(
             "sbc",
             "Stock-based compensation",
             "gaap_cf",
             "fin:stock_based_compensation",
             found.get("fin:stock_based_compensation", []),
-            periods,
-            breaks,
             unit=money_unit,
             expected_ytd=rev_done,
             base_fy1=fy1("sbc"),
@@ -991,14 +1209,12 @@ def model_history(
     )
     if adj_metric := hist_map.get("adjusted_fcf"):
         add(
-            _reported_row(
+            report(
                 "adjusted_fcf",
                 "Adjusted free cash flow (company non-GAAP)",
                 "adjusted_fcf",
                 adj_metric,
                 found.get(adj_metric, []),
-                periods,
-                breaks,
                 unit=money_unit,
                 expected_ytd=rev_done,
                 has_implied_q4=has_implied_q4,
@@ -1012,5 +1228,6 @@ def model_history(
         "currency": currency,
         "columns": columns,
         "rows": rows,
-        "breaks": breaks,
+        "breaks": sorted(breaks, key=lambda b: (b["date"], b["id"])),
+        "warnings": sorted(warnings, key=lambda w: (w["date"], w["id"])),
     }

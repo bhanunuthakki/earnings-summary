@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from kernel import __main__ as cli
-from kernel import cohesion, dcf_judge, llm, loop
+from kernel import cohesion, dcf_drivers, dcf_history, dcf_judge, facts, llm, loop
 from kernel.store import KernelStore
 from kernel.tests import dcf_sheet_kit as kit
 from kernel.tests import dcf_synthetic as synthetic
@@ -454,7 +454,9 @@ def test_c4_blocks_unexplained_basis_mixing_and_allows_disclosed_breaks(tmp_path
     # and a code-written ## Drivers row with GAAP actual + (non-GAAP) guidance claim.
     disclosed_history: dict[str, Any] = {
         **mixed_history,
-        "breaks": [{"row": "gross_margin", "note": "basis break: switched to GAAP basis"}],
+        "breaks": [
+            {"kind": "basis:break", "metric": "basis:break", "target": "gross_margin"},
+        ],
     }
     store2, _ = _setup_dcf_store(
         tmp_path / "clean", observed_on="2026-11-18", history=disclosed_history
@@ -489,6 +491,141 @@ def test_c4_blocks_unexplained_basis_mixing_and_allows_disclosed_breaks(tmp_path
     rep_ok = cohesion.check_cohesion(store2, "NOW", on="2026-11-18")
     assert "C4" not in {f.id for f in rep_ok.findings}
     store2.close()
+
+
+@pytest.mark.parametrize("section", ["warnings", "breaks"])
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"kind": "quarterly_step", "metric": "gross_margin", "summary": "Ratio moved 4 pp YoY"},
+        {"kind": "quarterly_step", "metric": "gross_margin", "target": "gross_margin"},
+        {"kind": "basis:break", "target": "adjusted_gross_margin", "summary": "gross_margin"},
+        {"kind": "basis:break", "metric": "basis:break", "summary": "gross_margin"},
+    ],
+)
+def test_c4_detected_steps_and_inexact_break_keys_never_exempt_mixed_rows(
+    tmp_path: Path, section: str, entry: dict[str, str]
+) -> None:
+    history = {
+        section: [entry],
+        "rows": [
+            {
+                "key": "gross_margin",
+                "cells": {
+                    "fy_0": {"value": 0.78, "basis": "GAAP"},
+                    "ltm": {"value": 0.82, "basis": "non-GAAP"},
+                },
+            }
+        ],
+    }
+    store, _ = _setup_dcf_store(tmp_path, observed_on="2026-11-18", history=history)
+    try:
+        report = cohesion.check_cohesion(store, "NOW", on="2026-11-18")
+        assert any(f.id == "C4" for f in report.blocks)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("state", ["admitted", "untargeted", "rejected", "absent"])
+def test_c4_exempts_only_the_row_a_real_admitted_break_names(tmp_path: Path, state: str) -> None:
+    """Real ``model_history`` output: revenue changed basis under an admitted break, while gross
+    margin only has a detected quarterly step over gross profit of mixed basis."""
+    store = kit.store_for(tmp_path, "NOW")
+    store.ensure_metrics(
+        [
+            {"key": k, "family": "financial", "label": k}
+            for k in ("fin:revenue", "fin:gross_profit", "basis:break")
+        ]
+    )
+    shared = {"issuer_id": 1, "kind": "reported", "status": "admitted"}
+    store.insert_rows(
+        "facts",
+        [
+            {
+                **shared,
+                "metric_key": metric,
+                "period_end": end,
+                "period_type": period,
+                "value": value,
+                "unit": "USD_m",
+                "basis": basis,
+                "dims_json": "{}",
+            }
+            for end, period, basis, revenue, gross_profit in (
+                ("2024-12-31", "FY", "non_GAAP", 360, 280),
+                ("2025-12-31", "FY", "GAAP", 400, 300),
+                ("2025-03-31", "Q1", "GAAP", 100, 75),
+                ("2026-03-31", "Q1", "GAAP", 110, 77),
+            )
+            for metric, value in (("fin:revenue", revenue), ("fin:gross_profit", gross_profit))
+        ],
+    )
+    if state != "absent":
+        dims = {} if state == "untargeted" else {"metric": "fin:revenue", "passage_id": 7}
+        break_id = store.insert_one(
+            "facts",
+            {
+                **shared,
+                "metric_key": "basis:break",
+                "period_end": "2025-01-01",
+                "dims_json": json.dumps(dims),
+                "text_value": "Revenue moved to GAAP; gross_margin is discussed separately",
+            },
+        )
+        store.commit()
+        if state == "rejected":
+            facts.override(store, break_id, "reject", "not a break")
+    store.commit()
+    row = kit.saved(store, "NOW", ENGINE, DOLLARS, on="2026-11-18")
+    detail = json.loads(row["detail_json"])
+    hist = dcf_history.model_history(
+        store,
+        "NOW",
+        ENGINE,
+        detail["inputs"],
+        on="2026-11-18",
+        spec=dcf_drivers.load_spec("NOW"),
+        outputs=detail["outputs"],
+    )
+    assert detail["history"] == hist
+    assert [(w["kind"], w["metric"]) for w in hist["warnings"]] == [
+        ("quarterly_step", "gross_margin")
+    ]
+    assert [b.get("target") for b in hist["breaks"]] == {
+        "admitted": ["fin:revenue"],
+        "absent": [],
+    }.get(state, [None])
+    report = cohesion.check_cohesion(store, "NOW", on="2026-11-18")
+    store.close()
+    flagged = {str(f.detail.get("row")) for f in report.blocks if f.id == "C4"}
+    if state == "admitted":
+        assert flagged == {"gross_profit", "gross_margin"}
+    else:
+        assert {"revenue", "gross_profit", "gross_margin"} <= flagged
+
+
+@pytest.mark.parametrize(
+    ("target", "axis", "named"),
+    [
+        ("segment:revenue", "segment", {"seg_a_revenue"}),
+        ("segment:revenue", "geography", set[str]()),
+        ("segment:operating_income", "segment", set[str]()),
+    ],
+)
+def test_segment_break_names_only_segment_revenue_rows(
+    target: str, axis: str, named: set[str]
+) -> None:
+    brk = {"kind": "segment:break", "target": target, "axis": axis}
+    rows = {
+        "revenue": "fin:revenue",
+        "seg_a_revenue": "kpi:UBER:mobility_revenue",
+        "seg_a_volume": "kpi:UBER:mobility_gross_bookings",
+        "seg_a_take_rate": None,
+        "ebit": "fin:operating_income",
+    }
+    assert {
+        k for k, m in rows.items() if dcf_history.break_names_row(brk, {"key": k, "metric": m})
+    } == named
 
 
 # --- C5: Pre-earnings evidence cutoff --------------------------------------------------------

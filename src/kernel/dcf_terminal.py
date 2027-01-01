@@ -13,6 +13,7 @@ from typing import Any
 
 CLASSES = ("growth", "mature", "financial", "unclassified")
 GROWTH_ROOM = 0.01  # terminal growth further than this above the risk-free rate suggests growth
+BEAR_IMPLIED_G_TOLERANCE = 0.002
 RONIC = 0.30  # the return on new capital a check assumes for a run that states none
 LONG_RUN_G = 0.035  # the same for the growth a fade ends at
 FADE_YEARS = 10

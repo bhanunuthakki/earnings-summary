@@ -7,6 +7,7 @@ import json
 import runpy
 import sqlite3
 from collections.abc import Callable, Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import Any, cast
 
@@ -123,7 +124,59 @@ def test_packet_is_blind_and_includes_inputs_outputs_exit_and_peers(own: KernelS
     assert "run:inputs:cash_m" in p.run_fields
     assert "run:outputs:value_per_share" in p.run_fields
     assert "run:scenarios:base" in p.run_fields
+    assert "run:exit:base:10" in p.run_fields
     assert "Peers and market context" in p.text
+
+
+@pytest.mark.parametrize(
+    ("engine", "inputs", "conversion", "shares_key"),
+    [
+        ("fcff", {**synthetic.FCFF, "adr_ratio": 5.0, "fx_to_usd": 0.10}, 0.5, "diluted_shares_m"),
+        ("platform_fcfe", synthetic.PLATFORM, 1.0, "shares"),
+    ],
+)
+def test_saved_non_driver_cases_emit_both_exit_horizons(
+    tmp_path: Path, engine: str, inputs: dict[str, Any], conversion: float, shares_key: str
+) -> None:
+    fresh = {**inputs, "price": 342.59}
+    with closing(kit.store_for(tmp_path, "ACME")) as store:
+        old = kit.saved(store, "ACME", engine, {**inputs, "price": 348.11}, on="2026-11-19")
+        row = kit.saved(store, "ACME", engine, fresh)
+        detail, previous = dcf.detail_of(row), dcf.detail_of(old)
+        p = dcf_judge.packet_run(store, row, on=DAY)
+        assert not p.blocks
+        exits = detail["outputs"]["exit"]
+        assert set(exits) == {"bear", "base", "bull"}
+        for case, horizons in exits.items():
+            assert set(horizons) == {"5", "10"}
+            for year, exit_ in horizons.items():
+                assert json.loads(p.run_fields[f"run:exit:{case}:{year}"]) == exit_
+                assert exit_["flows"][0] == pytest.approx(
+                    [0, -342.59 / conversion * fresh[shares_key]]
+                )
+                assert previous["outputs"]["exit"][case][year]["flows"][0][1] == pytest.approx(
+                    -348.11 / conversion * fresh[shares_key]
+                )
+                assert (
+                    exit_["irr"] is not None and exit_["moic"] > 0 and exit_["implied_exit_pe"] > 0
+                )
+        assert exits["bear"]["10"]["exit_equity_m"] < exits["base"]["10"]["exit_equity_m"]
+        assert exits["base"]["10"]["exit_equity_m"] < exits["bull"]["10"]["exit_equity_m"]
+        if engine == "fcff":
+            assert [exits[c]["5"]["exit_multiple"] for c in ("bear", "base", "bull")] == [
+                12,
+                14,
+                16,
+            ]
+
+        partial = dict(exits["base"]["10"])
+        partial.pop("implied_exit_pe")
+        detail["outputs"]["exit"] = {"base": {"10": partial}}
+        legacy = cast(sqlite3.Row, {**dict(row), "detail_json": json.dumps(detail)})
+        packet = dcf_judge.packet_run(store, legacy, on=DAY)
+        for year in ("5", "10"):
+            assert json.loads(packet.run_fields[f"run:exit:base:{year}"]) == exits["base"][year]
+        assert "run:exit:bear:5" not in packet.run_fields
 
 
 def test_author_family_and_unversioned_judge_are_refused(own: KernelStore) -> None:

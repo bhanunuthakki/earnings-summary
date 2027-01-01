@@ -46,7 +46,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
-from kernel import dcf_drivers, dcf_onon, issuers, market
+from kernel import dcf_drivers, dcf_exit, dcf_onon, issuers, market
 from kernel.dcf_terminal import (
     FADE_YEARS,
     LONG_RUN_G,
@@ -152,7 +152,7 @@ def _sbc_rates(i: Mapping[str, Any]) -> tuple[float, float]:
     return f.get("near_sbc_pct", 0.0), f.get("terminal_sbc_pct", 0.0)
 
 
-def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
+def fcff(i: Mapping[str, Any], *, include_exit: bool = True) -> dict[str, Any]:
     f, names, n = _nums(i), segments(i), YEARS
     tax, curve, steps = f["tax_rate"], f.get("growth_fade_curvature", 2.0), f["consensus_years"] - 1
     seg = {s: f[f"seg:{s}:base"] for s in names}
@@ -230,9 +230,6 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
     if i.get("margin_basis") != "gaap":
         guidance_out["non_gaap_operating_margin"] = first["ebit"] / first_rev
         guidance_out["adjusted_ebitda_margin"] = (first["ebit"] + first["da"]) / first_rev
-    from kernel import dcf_exit
-
-    exit_out = dcf_exit.paid_out_fcff(i, rows, wacc)
     out: dict[str, Any] = {
         # per traded share: ADR ratio x FX (as bank_excess_return)
         "value_per_share": per_share * f.get("adr_ratio", 1.0) * f.get("fx_to_usd", 1.0),
@@ -244,7 +241,7 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
         "guidance": guidance_out,
         "rows": rows,
     }
-    if exit_out:
+    if include_exit and (exit_out := dcf_exit.paid_out_fcff(i, rows, wacc)):
         out["exit"] = {"base": exit_out}
     return out
 
@@ -332,7 +329,7 @@ def meli_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def platform_fcfe(i: Mapping[str, Any]) -> dict[str, Any]:
+def platform_fcfe(i: Mapping[str, Any], *, include_exit: bool = True) -> dict[str, Any]:
     f = _nums(i)
     n = int(f["years"])
     ke = _switched(f, "derive_ke_capm", lambda: capm(f), lambda: f["ke"])
@@ -375,9 +372,6 @@ def platform_fcfe(i: Mapping[str, Any]) -> dict[str, Any]:
     steady_excess = (last["net_income"] / equity - ke) * equity / (ke - g) * df
     residual = f["eq0"] + pv_ri + steady_excess
     by_pe = (last["net_income"] * f["exit_pe"] * df + pv) / f["shares"]
-    from kernel import dcf_exit
-
-    exit_out = dcf_exit.paid_out_fcfe(i, rows)
     out: dict[str, Any] = {
         "value_per_share": value / f["shares"],
         "ke": ke,
@@ -386,7 +380,7 @@ def platform_fcfe(i: Mapping[str, Any]) -> dict[str, Any]:
         "value_per_share_exit_pe": by_pe,
         "rows": rows,
     }
-    if exit_out:
+    if include_exit and (exit_out := dcf_exit.paid_out_fcfe(i, rows)):
         out["exit"] = {"base": exit_out}
     return out
 
@@ -519,6 +513,8 @@ def shift(engine: str, base: Mapping[str, Any], which: str, d: Mapping[str, Any]
         _add(i, ("near_op_margin",), mn)
         _add(i, ("terminal_op_margin",), mt)
         _add(i, ("exit_multiple",), em)
+        if i.get("exit_multiple_y5") is not None:
+            _add(i, ("exit_multiple_y5",), em)
         _add(i, ("terminal_growth_g",), tg)
     elif engine == "meli_sotp":
         _add(i, ("comm_g_near", "fpay_g_near", "cbg_near"), gn)
@@ -532,6 +528,7 @@ def shift(engine: str, base: Mapping[str, Any], which: str, d: Mapping[str, Any]
         _add(i, ("custg_term", "arpacg_term"), gt)
         _add(i, ("gpm_near",), mn)
         _add(i, ("gpm_term",), mt)
+        # The scenario multiple lever moves terminal ROE; the exit P/E cross-check stays fixed.
         i["terminal_roe"] = float(i["terminal_roe"]) + em / i.get("points", 100.0)
         ke = _switched(i, "derive_ke_capm", lambda: capm(i), lambda: float(i["ke"]))
         i["g_term"] = min(float(i["g_term"]) + tg, ke - room)
@@ -731,8 +728,14 @@ ENGINES: dict[str, Callable[[Mapping[str, Any]], dict[str, Any]]] = {
 def value_of(engine: str, i: Mapping[str, Any]) -> float | None:
     """The value per share of a run's inputs, or None where the model cannot give one."""
     try:
-        drivers = engine in dcf_drivers.ENGINES  # its value alone: the checks cost more
-        got = dcf_drivers.value(engine, i) if drivers else ENGINES[engine](i)["value_per_share"]
+        if engine in dcf_drivers.ENGINES:
+            got = dcf_drivers.value(engine, i)
+        elif engine == "fcff":
+            got = fcff(i, include_exit=False)["value_per_share"]
+        elif engine == "platform_fcfe":
+            got = platform_fcfe(i, include_exit=False)["value_per_share"]
+        else:
+            got = ENGINES[engine](i)["value_per_share"]
         got = float(got)
     except (DcfError, ZeroDivisionError, OverflowError, ValueError):
         return None
@@ -933,7 +936,21 @@ def run(
     scenarios |= {k: {"value_per_share": v} for k, v in own.items() if k != "base"}
     for which, seed in () if own or not full else (("bull", BULL_SEED), ("bear", BEAR_SEED)):
         deltas = {k: float(i.get(f"{which}:{k}", seed[k])) for k in LEVERS}
-        moved = value_of(engine, shift(engine, i, which, deltas))
+        shifted = shift(engine, i, which, deltas)
+        if engine in ("fcff", "platform_fcfe") and "exit" in out:
+            try:
+                case_out = ENGINES[engine](shifted)
+            except (ValueError, ZeroDivisionError, OverflowError):
+                moved = None
+            else:
+                moved = float(case_out["value_per_share"])
+                if not math.isfinite(moved):
+                    moved = None
+                exits = case_out.get("exit")
+                if exits:
+                    out["exit"][which] = exits["base"]
+        else:
+            moved = value_of(engine, shifted)
         scenarios[which] = {"value_per_share": moved, "deltas": deltas}
     if full and all(s["value_per_share"] is not None for s in scenarios.values()):
         scenarios["expected"] = sum(weights[k] * scenarios[k]["value_per_share"] for k in WEIGHTS)

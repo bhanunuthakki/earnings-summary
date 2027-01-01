@@ -32,6 +32,29 @@ _XIRR_GRID: tuple[float, ...] = tuple(
 )
 
 
+def entry_purchase(f: Mapping[str, Any], share_key: str, *, traded: bool = True) -> float | None:
+    """Initial cash outflow in reporting currency, from the run's quoted entry price."""
+    price, shares = f.get("price"), f.get(share_key)
+    if not isinstance(price, (int, float)) or isinstance(price, bool):
+        return None
+    if not isinstance(shares, (int, float)) or isinstance(shares, bool):
+        return None
+    raw_adr, raw_fx = f.get("adr_ratio"), f.get("fx_to_usd")
+    adr = float(raw_adr) if traded and raw_adr is not None else 1.0
+    fx = float(raw_fx) if traded and raw_fx is not None else 1.0
+    price, shares = float(price), float(shares)
+    if min(price, shares, adr, fx) <= 0.0:
+        return None
+    return -price / (adr * fx) * shares
+
+
+def _revenue_growth(rows: Sequence[Mapping[str, Any]], horizon: int) -> float | None:
+    prior, last = (r.get("revenue") for r in rows[horizon - 2 : horizon])
+    if isinstance(prior, (int, float)) and prior > 0 and isinstance(last, (int, float)):
+        return float(last) / prior - 1.0
+    return None
+
+
 def xirr(flows: Sequence[tuple[float, float]]) -> float | None:
     """Annualized rate of return for ``(years_from_valuation_date, amount)`` cash flows.
 
@@ -90,9 +113,9 @@ def paid_out(
     """Compute Option B (``paid_out``) Exit IRR and exit multiples for each configured horizon."""
     from kernel import dcf_drivers  # local import: dcf_drivers imports dcf_exit at top level
 
-    local_price = float(dcf_drivers._local_price(f))  # pyright: ignore[reportPrivateUsage]
-    shares = float(f["diluted_shares_m"])
-    purchase = -local_price * shares
+    purchase = entry_purchase(f, "diluted_shares_m")
+    if purchase is None:
+        return {}
     cash = float(f["cash_m"])
     debt = float(f["total_debt_m"])
     cost_of_debt = float(f.get("cost_of_debt", 0.0))
@@ -103,13 +126,15 @@ def paid_out(
     first_share = (float(f["fiscal_year_end"]) - float(f["balance_date"])) / DAYS
     reported_ufcf = float(dcf_drivers._reported(f)[0])  # pyright: ignore[reportPrivateUsage]
 
+    def net_interest(year: int) -> float:
+        return cash * float(yearly(f, "cash_yield", year)) - debt * cost_of_debt
+
     payouts: list[float] = []
     for k, row in enumerate(rows):
         y = k + 1
         ufcf = float(row["owner_ufcf"]) - (reported_ufcf if y == 1 else 0.0)
         s = first_share if y == 1 else 1.0
-        cash_yield = float(yearly(f, "cash_yield", y))
-        interest = s * (cash * cash_yield - debt * cost_of_debt) * tax_keep
+        interest = s * net_interest(y) * tax_keep
         payouts.append(ufcf + interest)
 
     out: dict[str, dict[str, Any]] = {}
@@ -126,6 +151,9 @@ def paid_out(
         holding_years = left_days / DAYS + (horizon - 1)
         ev = multiple * ebitda
         exit_equity = float(dcf_drivers._equity(f, ev))  # pyright: ignore[reportPrivateUsage]
+        earnings = (float(row.get("ebit", row["profit"])) + net_interest(horizon)) * (
+            1.0 - float(row.get("tax_rate", f["long_run_tax_rate"]))
+        )
         ev_sales = ev / revenue if revenue > 0.0 else None
         ev_ufcf = ev / ufcf_n if ufcf_n > 0.0 else None
         imp_g = implied_growth(ev, nopat_n, wacc, ronic)
@@ -160,6 +188,9 @@ def paid_out(
             "exit_ev_sales": ev_sales,
             "exit_ev_ufcf": ev_ufcf,
             "implied_g": imp_g,
+            "revenue_growth": _revenue_growth(rows, horizon),
+            "implied_exit_pe": exit_equity / earnings if earnings > 0 and exit_equity > 0 else None,
+            "implied_exit_pe_basis": "paid_out_gaap_post_sbc",
             "irr": irr,
             "irr_reason": reason,
             "moic": moic,
@@ -175,15 +206,9 @@ def paid_out_fcfe(
     """Compute Option B (``paid_out``) Year-5 and Year-10 Exit IRR for ``platform_fcfe``.
 
     Uses integer-year payout timing (``1..n``), matching ``dcf.platform_fcfe``'s discounting."""
-    raw_price, raw_shares = f.get("price"), f.get("shares")
-    if not isinstance(raw_price, (int, float)) or isinstance(raw_price, bool):
+    purchase = entry_purchase(f, "shares", traded=False)
+    if purchase is None:
         return {}
-    if not isinstance(raw_shares, (int, float)) or isinstance(raw_shares, bool):
-        return {}
-    price, shares = float(raw_price), float(raw_shares)
-    if price <= 0.0 or shares <= 0.0:
-        return {}
-    purchase = -price * shares
     payouts = [float(r.get("fcfe") or 0.0) for r in rows]
     raw_base_pe = f.get("exit_pe")
     base_pe = (
@@ -240,6 +265,7 @@ def paid_out_fcfe(
             "basis_label": "P/E",
             "exit_multiple": multiple,
             "exit_equity_m": exit_equity,
+            "implied_exit_pe": multiple if ni > 0 else None,
             "irr": irr,
             "irr_reason": reason,
             "moic": moic,
@@ -254,24 +280,16 @@ def paid_out_fcff(
     wacc: float,
 ) -> dict[str, dict[str, Any]]:
     """Compute Option B (``paid_out``) Year-5 and Year-10 Exit IRR for ``fcff``."""
-    raw_price, raw_shares = f.get("price"), f.get("diluted_shares_m")
-    if not isinstance(raw_price, (int, float)) or not isinstance(raw_shares, (int, float)):
+    purchase = entry_purchase(f, "diluted_shares_m")
+    if purchase is None or not rows:
         return {}
-    adr = float(f.get("adr_ratio") or 1.0)
-    fx = float(f.get("fx_to_usd") or 1.0)
-    if adr <= 0.0 or fx <= 0.0:
-        return {}
-    local_price = float(raw_price) / (adr * fx)
-    shares = float(raw_shares)
-    if local_price <= 0.0 or shares <= 0.0 or not rows:
-        return {}
-    purchase = -local_price * shares
     cash = float(f.get("cash_m") or 0.0)
     debt = float(f.get("total_debt_m") or 0.0)
     tax = float(f.get("tax_rate") or 0.0)
     tax_keep = 1.0 - tax
     cash_yield = float(f.get("cash_yield") or 0.0)
     cost_of_debt = float(f.get("cost_of_debt") or 0.0)
+    interest = (cash * cash_yield - debt * cost_of_debt) * tax_keep
     dated = isinstance(f.get("valuation_date"), (int, float)) and isinstance(
         f.get("fiscal_year_end"), (int, float)
     )
@@ -288,11 +306,12 @@ def paid_out_fcff(
     for k, row in enumerate(rows):
         fcf_k = float(row.get("fcf") or 0.0) - (ytd_fcf if k == 0 else 0.0)
         s = first_share if k == 0 else 1.0
-        interest = s * (cash * cash_yield - debt * cost_of_debt) * tax_keep
-        payouts.append(fcf_k + interest)
+        payouts.append(fcf_k + s * interest)
 
     method = str(f.get("terminal_method") or "Exit Multiple")
-    basis = str(f.get("terminal_basis") or "EBITDA")
+    basis = str(f.get("terminal_basis") or "EBITDA").removeprefix("EV/")
+    if basis == "Sales":
+        basis = "Revenue"
     g = float(f.get("terminal_growth_g") or 0.0)
     is_gaap = f.get("margin_basis") == "gaap"
     near_sbc = 0.0 if is_gaap else float(f.get("near_sbc_pct") or 0.0)
@@ -306,11 +325,17 @@ def paid_out_fcff(
         holding_years = times[horizon - 1]
         if holding_years <= 0.0:
             continue
+        sbc_rate = near_sbc + (term_sbc - near_sbc) * (horizon - 1) / (n - 1)
+        rev = float(row.get("revenue") or 0.0)
+        ebit_post = float(row.get("ebit") or 0.0) - sbc_rate * rev
+        nopat = ebit_post * tax_keep
+        earnings = nopat + interest
+        fcf = float(row.get("fcf") or 0.0)
         multiple: float | None = None
         if method == "Perpetuity":
             if wacc <= g:
                 continue
-            ev = float(row.get("fcf") or 0.0) * (1.0 + g) / (wacc - g)
+            ev = fcf * (1.0 + g) / (wacc - g)
             basis_label = "Perpetuity"
         else:
             raw_mult = f.get(key)
@@ -321,19 +346,12 @@ def paid_out_fcff(
             multiple = float(raw_mult)
             if multiple <= 0.0:
                 continue
-            sbc_rate = (
-                near_sbc + (term_sbc - near_sbc) * (horizon - 1) / max(n - 1, 1)
-                if n > 1
-                else term_sbc
-            )
-            rev = float(row.get("revenue") or 0.0)
-            ebit_post = float(row.get("ebit") or 0.0) - sbc_rate * rev
             da = float(row.get("da") or 0.0)
             metrics = {
                 "EBITDA": ebit_post + da,
                 "Revenue": rev,
                 "EBIT": ebit_post,
-                "FCF": float(row.get("fcf") or 0.0),
+                "FCF": fcf,
             }
             ev = multiple * metrics.get(basis, ebit_post + da)
             basis_label = basis
@@ -366,6 +384,12 @@ def paid_out_fcff(
             "exit_multiple": multiple,
             "exit_ev_m": ev,
             "exit_equity_m": exit_equity,
+            "implied_g": g
+            if method == "Perpetuity"
+            else implied_growth(ev, nopat, wacc, float(f.get("ronic", RONIC)), mid_year=False),
+            "revenue_growth": _revenue_growth(rows, horizon),
+            "implied_exit_pe": exit_equity / earnings if earnings > 0 and exit_equity > 0 else None,
+            "implied_exit_pe_basis": "paid_out_gaap_post_sbc",
             "irr": irr,
             "irr_reason": reason,
             "moic": moic,

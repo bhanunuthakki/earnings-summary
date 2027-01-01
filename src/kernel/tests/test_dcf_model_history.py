@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import sqlite3
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 from typing import Any, cast
 
@@ -14,6 +16,7 @@ from kernel import (
     dcf,
     dcf_check,
     dcf_drivers,
+    dcf_history,
     dcf_judge,
     extract,
     release,
@@ -23,6 +26,323 @@ from kernel.store import KernelStore
 from kernel.tests.test_dcf_drivers import SETS
 
 M = 1_000_000.0
+
+
+def _history_fact(
+    metric: str, end: str, period: str, value: float | None, *, label: str | None = None
+) -> dict[str, Any]:
+    return {
+        "issuer_id": 1,
+        "metric_key": metric,
+        "period_end": end,
+        "period_type": period,
+        "kind": "reported",
+        "dims_json": "{}",
+        "value": value,
+        "unit": "USD_m",
+        "raw_label": label,
+        "text_value": label if value is None else None,
+        "status": "admitted",
+    }
+
+
+def _history_store(tmp_path: Path, ticker: str, facts: list[dict[str, Any]]) -> KernelStore:
+    store = KernelStore.create(tmp_path / "history.db")
+    store.insert_rows(
+        "issuers", [{"id": 1, "ticker": ticker, "name": ticker, "list_type": "portfolio"}]
+    )
+    store.ensure_metrics(
+        [
+            {"key": k, "family": "financial", "label": k}
+            for k in sorted({r["metric_key"] for r in facts})
+        ]
+    )
+    store.insert_rows("facts", facts)
+    store.commit()
+    return store
+
+
+@pytest.mark.parametrize("crosses_break", [False, True])
+def test_history_derives_missing_gross_profit_and_margin_on_matched_basis(
+    tmp_path: Path, crosses_break: bool
+) -> None:
+    facts = [
+        _history_fact(f"fin:{key}", end, period, value)
+        for end, period, values in (
+            ("2022-12-31", "FY", {"revenue": 0, "cost_of_revenue": 5}),
+            ("2023-12-31", "FY", {"revenue": 80, "gross_profit": 30, "cost_of_revenue": 55}),
+            ("2024-12-31", "FY", {"revenue": 90}),
+            ("2025-12-31", "FY", {"revenue": 100, "cost_of_revenue": 60}),
+            ("2025-03-31", "Q1", {"revenue": 20, "cost_of_revenue": 12}),
+            ("2026-03-31", "Q1", {"revenue": 30, "cost_of_revenue": 17}),
+        )
+        for key, value in values.items()
+    ]
+    if crosses_break:
+        facts.append(_history_fact("basis:break", "2026-03-31", "Q1", None, label="Restatement"))
+    with closing(_history_store(tmp_path, "ACME", facts)) as store:
+        hist = dcf_history.model_history(store, "ACME", "fcff", {}, on="2026-05-01")
+    cells = {r["key"]: r["cells"] for r in hist["rows"]}
+    gp, gm = cells["gross_profit"], cells["gross_margin"]
+    assert gp["fy_2"]["value"] == 30 and gp["fy_2"]["tier"] == "reported"
+    assert gm["fy_2"]["value"] == pytest.approx(30 / 80)
+    assert gp["fy_3"]["value"] == -5 and gm["fy_3"]["value"] is None
+    assert gp["fy_1"]["value"] is None
+    assert gp["fy_0"]["value"] == 40 and gm["fy_0"]["value"] == pytest.approx(0.40)
+    for key in ("fy_0", "ltm"):
+        if key == "ltm" and crosses_break:
+            assert gp[key]["value"] is None and gm[key]["value"] is None
+            assert gp[key]["break_id"] == gm[key]["break_id"] == hist["breaks"][0]["id"]
+        else:
+            assert gp[key]["tier"] == gm[key]["tier"] == "derived"
+            assert (
+                gp[key]["cites"]
+                == gm[key]["cites"]
+                == (cells["revenue"][key]["cites"] + cells["cost_of_revenue"][key]["cites"])
+            )
+    if not crosses_break:
+        assert gp["ltm"]["value"] == 45
+        assert gm["ltm"]["value"] == pytest.approx(45 / 110)
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_history_flags_quarterly_steps_and_annual_definitions_only_on_affected_rows(
+    tmp_path: Path, manual: bool
+) -> None:
+    spec = dcf_drivers.load_spec("UBER")
+    assert spec is not None
+    metrics = dict(spec.historical_metrics)
+    facts = [
+        _history_fact(key, end, period, value)
+        for end, period, rate in (
+            ("2025-12-31", "FY", 29.9),
+            ("2025-03-31", "Q1", 29.9),
+            ("2025-06-30", "Q2", 29.9),
+            ("2025-09-30", "Q3", 25.8),
+            ("2025-12-31", "Q4", 29.9),
+            ("2026-03-31", "Q1", 29.9),
+            ("2026-06-30", "Q2", 25.8),
+            ("2026-09-30", "Q3", 28.8),  # exactly 3 pp, in the other direction
+        )
+        for key, value in (
+            ("fin:revenue", 100),
+            (metrics["seg_a_volume"], 100),
+            (metrics["seg_a_revenue"], rate),
+        )
+    ]
+    facts += [
+        _history_fact(
+            "fin:capital_expenditure",
+            "2024-12-31",
+            "FY",
+            -4,
+            label="us-gaap:PaymentsToAcquirePropertyPlantAndEquipment",
+        ),
+        _history_fact(
+            "fin:capital_expenditure",
+            "2025-12-31",
+            "FY",
+            -5,
+            label="us-gaap:PaymentsToAcquireProductiveAssets",
+        ),
+        *(
+            _history_fact("fin:capital_expenditure", r["period_end"], r["period_type"], -1)
+            for r in facts
+            if r["metric_key"] == "fin:revenue" and r["period_type"] != "FY"
+        ),
+    ]
+    if manual:
+        facts.append(
+            _history_fact("segment:break", "2026-06-30", "Q2", None, label="New segment basis")
+        )
+    with closing(_history_store(tmp_path, "UBER", facts)) as store:
+        inputs = {"fiscal_year_end": dt.date(2026, 12, 31).toordinal()}
+        hist = dcf_history.model_history(
+            store, "UBER", "driver:take_rate", inputs, on="2026-11-01", spec=spec
+        )
+        assert hist == dcf_history.model_history(
+            store, "UBER", "driver:take_rate", inputs, on="2026-11-01", spec=spec
+        )
+    definition, *steps = hist["warnings"]
+    assert (definition["kind"], definition["metric"], definition["date"]) == (
+        "definition_shift",
+        "capex",
+        "2025-12-31",
+    )
+    assert [b["kind"] for b in hist["breaks"]] == (["segment:break"] if manual else [])
+    assert [(s["kind"], s["metric"], s["date"]) for s in steps] == [
+        ("quarterly_step", "seg_a_take_rate", end)
+        for end in (["2026-06-30", "2026-09-30"] if not manual else [])
+    ]
+    cells = {r["key"]: r["cells"] for r in hist["rows"]}
+    assert cells["capex"]["fy_0"]["value"] == 5
+    assert cells["capex"]["ltm"]["value"] == 5
+    assert definition["cite"] in cells["capex"]["fy_0"]["cites"]
+    take_rate = cells["seg_a_take_rate"]["ltm"]
+    assert cells["revenue"]["ltm"]["value"] == 100
+    if manual:
+        assert take_rate["value"] is None and take_rate["break_id"] == hist["breaks"][0]["id"]
+    else:
+        assert take_rate["value"] == pytest.approx(0.288) and take_rate["break_id"] is None
+
+
+@pytest.mark.parametrize("change", [0, 4])
+def test_history_ratio_steps_ignore_seasonality_and_keep_valid_ltm(
+    tmp_path: Path, change: int
+) -> None:
+    facts = [
+        _history_fact(f"fin:{key}", end, period, value)
+        for end, period, revenue, cost, income in (
+            ("2025-12-31", "FY", 400, 300, 80),
+            ("2025-03-31", "Q1", 100, 70, 20),
+            ("2025-06-30", "Q2", 100, 80, 20),
+            ("2026-03-31", "Q1", 100, 70, 20),
+            ("2026-06-30", "Q2", 100, 80 + change, 10),
+        )
+        for key, value in (
+            ("revenue", revenue),
+            ("cost_of_revenue", cost),
+            ("operating_income", income),
+            ("net_income", income - 2),
+        )
+    ]
+    with closing(_history_store(tmp_path, "ACME", facts)) as store:
+        hist = dcf_history.model_history(store, "ACME", "fcff", {}, on="2026-07-31")
+    assert not hist["breaks"]
+    if change:
+        (step,) = hist["warnings"]
+        assert step["metric"] == "gross_margin" and "20.0% to 16.0%" in step["summary"]
+    else:
+        assert not hist["warnings"]
+    rows = {r["key"]: r["cells"]["ltm"] for r in hist["rows"]}
+    assert rows["gross_profit"]["value"] == 100 - change
+    assert "unverified" in (rows["gross_profit"]["reason"] or "").lower()
+    assert rows["gross_margin"]["value"] == pytest.approx((100 - change) / 400)
+    assert rows["gross_margin"]["break_id"] is None
+    assert rows["ebit_margin"]["value"] == pytest.approx(70 / 400)
+    assert rows["net_margin"]["value"] == pytest.approx(68 / 400)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("us-gaap:Revenues", "Total net revenue"),
+        ("Revenue", "Net revenue"),
+        ("us-gaap:Revenues", "ifrs-full:Revenue"),
+        ("us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax", "us-gaap:Revenues"),
+        ("us-gaap:Revenues", "us-gaap:SalesRevenueNet"),
+    ],
+)
+def test_history_does_not_confuse_source_or_equivalent_tags_with_definition_changes(
+    tmp_path: Path, before: str, after: str
+) -> None:
+    facts = [
+        _history_fact("fin:revenue", "2024-12-31", "FY", 100, label=before),
+        _history_fact("fin:revenue", "2025-12-31", "FY", 120, label=after),
+    ]
+    with closing(_history_store(tmp_path, "ACME", facts)) as store:
+        hist = dcf_history.model_history(store, "ACME", "fcff", {}, on="2026-05-01")
+    assert not hist["breaks"] and not hist["warnings"]
+    growth = next(r for r in hist["rows"] if r["key"] == "revenue_growth")
+    assert growth["cells"]["fy_0"]["value"] == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize("different", [None, "fy_0", "ytd", "prior_ytd", "fy_1"])
+def test_history_definition_shift_blocks_only_comparisons_that_use_mismatched_facts(
+    tmp_path: Path, different: str | None
+) -> None:
+    old = "us-gaap:RevenueFromContractWithCustomerIncludingAssessedTax"
+    new = "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax"
+    facts = [
+        _history_fact(
+            "fin:revenue", end, period, value, label=old if col in ("fy_2", different) else new
+        )
+        for col, end, period, value in (
+            ("fy_2", "2023-12-31", "FY", 100),
+            ("fy_1", "2024-12-31", "FY", 150),
+            ("fy_0", "2025-12-31", "FY", 180),
+            ("prior_ytd", "2025-03-31", "Q1", 40),
+            ("ytd", "2026-03-31", "Q1", 50),
+        )
+    ]
+    with closing(_history_store(tmp_path, "ACME", facts)) as store:
+        hist = dcf_history.model_history(store, "ACME", "fcff", {}, on="2026-05-01")
+    rows = {r["key"]: r["cells"] for r in hist["rows"]}
+    assert not hist["breaks"]
+    shift_year = "2025-12-31" if different == "fy_1" else "2024-12-31"
+    assert any(
+        w["kind"] == "definition_shift" and w["date"] == shift_year for w in hist["warnings"]
+    )
+    growth_fy1 = rows["revenue_growth"]["fy_1"]["value"]
+    if different == "fy_1":
+        assert growth_fy1 == pytest.approx(0.5)
+    else:
+        assert growth_fy1 is None
+    growth = rows["revenue_growth"]["fy_0"]["value"]
+    if different in ("fy_0", "fy_1"):
+        assert growth is None
+    else:
+        assert growth == pytest.approx(0.2)
+    ltm = rows["revenue"]["ltm"]
+    if different in (None, "fy_1"):
+        assert ltm["value"] == 190
+    else:
+        assert ltm["value"] is None and "definition" in (ltm["reason"] or "").lower()
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+@pytest.mark.parametrize("with_ytd", [False, True])
+def test_history_four_quarter_fallback_never_sums_conflicting_definitions(
+    tmp_path: Path, conflict: bool, with_ytd: bool
+) -> None:
+    new = "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax"
+    old = (
+        "us-gaap:RevenueFromContractWithCustomerIncludingAssessedTax"
+        if conflict
+        else "us-gaap:Revenues"  # an equivalent net revenue tag
+    )
+    facts = [
+        _history_fact("fin:revenue", end, period, value, label=label)
+        for end, period, value, label in (
+            ("2025-03-31", "Q1", 40, old),
+            ("2025-06-30", "Q2", 45, new),
+            ("2025-09-30", "Q3", 47, new),
+            ("2025-12-31", "Q4", 48, new),
+            *([("2026-03-31", "Q1", 50, new)] if with_ytd else []),
+        )
+    ]
+    with closing(_history_store(tmp_path, "ACME", facts)) as store:
+        hist = dcf_history.model_history(store, "ACME", "fcff", {}, on="2026-05-01")
+    cells = next(r["cells"] for r in hist["rows"] if r["key"] == "revenue")
+    if not conflict:
+        assert cells["fy_0"]["value"] == 180
+        assert cells["ltm"]["value"] == (190 if with_ytd else 180)
+        assert not hist["warnings"]
+        return
+    (warning,) = hist["warnings"]
+    assert warning["kind"] == "quarter_sum_definition_mismatch"
+    for col in ("fy_0", "ltm"):
+        assert cells[col]["value"] is None and cells[col]["tier"] == "missing"
+        assert cells[col]["reason"] == f"Four-quarter sum: Definitions differ: {old} vs {new}"
+        assert cells[col]["break_id"] == warning["id"]
+
+
+def test_history_segment_break_keeps_its_target_until_withdrawn(tmp_path: Path) -> None:
+    dims = json.dumps({"axis": "segment", "metric": "segment:revenue"})
+    split = {
+        **_history_fact("segment:break", "2025-06-30", "Q2", None, label='{"kind": "split"}'),
+        "dims_json": dims,
+    }
+    with closing(_history_store(tmp_path, "ACME", [split])) as store:
+        (held,) = dcf_history.model_history(store, "ACME", "fcff", {}, on="2026-05-01")["breaks"]
+        assert (held.get("target"), held.get("axis")) == ("segment:revenue", "segment")
+        first = int(store.admitted_facts(1, ["segment:break"])[0]["id"])
+        store.insert_one(
+            "facts", {**split, "text_value": '{"kind": "withdrawn"}', "supersedes_id": first}
+        )
+        store.commit()
+        after = dcf_history.model_history(store, "ACME", "fcff", {}, on="2026-05-01")["breaks"]
+    assert len(after) == 2 and not any("target" in b for b in after)
 
 
 def test_three_new_xbrl_ladders_have_no_tag_collisions() -> None:
@@ -108,7 +428,7 @@ def test_meli_spec_has_exit_multiple_y5_and_historical_metrics() -> None:
 
 
 def _seed_meli_store(
-    tmp_path: Path, *, q_count: int = 3, add_break: bool = False
+    tmp_path: Path, *, q_count: int = 3, add_break: bool = False, derive_fy0_gp: bool = False
 ) -> tuple[KernelStore, sqlite3.Row]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     store = KernelStore.create(tmp_path / "meli.db")
@@ -203,7 +523,8 @@ def _seed_meli_store(
             ("fin:stock_based_compensation", rev * 0.005),
             ("kpi:MELI:adjusted_fcf", rev * 0.05),
         ):
-            add_fact(mk, end, "FY", mv)
+            if not (derive_fy0_gp and yr == 2025 and mk == "fin:gross_profit"):
+                add_fact(mk, end, "FY", mv)
 
     q_ends_25 = [("2025-03-31", "Q1"), ("2025-06-30", "Q2"), ("2025-09-30", "Q3")]
     q_ends_26 = [("2026-03-31", "Q1"), ("2026-06-30", "Q2"), ("2026-09-30", "Q3")][:q_count]
@@ -302,6 +623,27 @@ def _tamper(row: sqlite3.Row, fn: Callable[[dict[str, Any]], Any]) -> sqlite3.Ro
     detail = cast(dict[str, Any], json.loads(row["detail_json"]))
     fn(detail)
     return cast(sqlite3.Row, {**dict(row), "detail_json": json.dumps(detail)})
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_m4_skips_only_gross_profit_derived_from_unverified_cost_basis(
+    tmp_path: Path, legacy: bool
+) -> None:
+    store, row = _seed_meli_store(tmp_path, derive_fy0_gp=True)
+    with closing(store):
+
+        def change_cells(detail: dict[str, Any]) -> None:
+            rows = {r["key"]: r for r in detail["history"]["rows"]}
+            gp = rows["gross_profit"]
+            assert "unverified" in gp["label"]
+            assert gp["cells"]["fy_0"]["basis_verified"] is False
+            if legacy:
+                gp["cells"]["fy_0"].pop("basis_verified")
+            for col in ("fy_0", "fy_1"):
+                rows["ebit"]["cells"][col]["value"] = 1.0
+
+        report = dcf_check.check_run(store, _tamper(row, change_cells))
+    assert [f.cells for f in report.blocks if f.id == "M4"] == [("run:history:ebit:fy_1",)]
 
 
 def test_history_checks_and_non_usd_currency_labeling(tmp_path: Path) -> None:
