@@ -1246,7 +1246,7 @@ def ollama_complete(
     num_ctx: int = OLLAMA_DEFAULT_NUM_CTX,
     think: bool = True,
     post: Callable[..., Any] = requests.post,
-    timeout_s: int = 600,
+    timeout_s: int = 1200,  # a full window takes this Mac eight minutes just to read
 ) -> Completion:
     """Run one prompt against Ollama ``/api/chat`` on the owner's own network; any other address is
     refused. Ollama drops the start of a prompt that does not fit, so one that may not is refused

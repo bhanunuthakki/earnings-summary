@@ -18,6 +18,7 @@ import datetime as dt
 import html
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -154,6 +155,46 @@ def bundle(
         if p.cite not in shown and (allowed_docs is None or p.document_id in allowed_docs)
     ]
     return evidence
+
+
+def short_book(evidence: Mapping[str, Any]) -> dict[str, Any]:
+    """The book with one line a figure. What most holdings share of a figure (unit, date,
+    publisher, formula) is said once under ``figures``; a line names only what differs."""
+    holdings = evidence.get("holdings", ())
+    rows = [{"weight": h["weight"], **h.get("valuation", {})} for h in holdings]
+    usual: dict[str, dict[str, Any]] = {}
+    for name in dict.fromkeys(name for held in rows for name in held):
+        given = [held[name] for held in rows if name in held]
+        usual[name] = {
+            key: Counter(row[key] for row in given if key in row).most_common(1)[0][0]
+            for key in ("unit", "observed_on", "publisher", "formula", "label", "currency")
+            if any(key in row for row in given)
+        }
+
+    def line(name: str, row: Mapping[str, Any]) -> str:
+        own = dict(row)
+        value, cite = own.pop("value"), own.pop("cite")
+        peers = {
+            key: "; ".join(f"{p['ticker']} {p['forward_pe']:.6g} {p['cite']}" for p in own.pop(key))
+            for key in ("peers", "beside_the_median")
+            if key in own
+        }
+        rest = {k: v for k, v in own.items() if usual[name].get(k) != v} | peers
+        shown = "unavailable" if value is None else f"{value:.6g}"
+        more = "".join(
+            f", {k} {v if isinstance(v, str) else json.dumps(v)}" for k, v in rest.items()
+        )
+        return f"{name} {shown} {cite}{more}"
+
+    return dict(evidence) | {
+        "figures": usual,
+        "zones": dict(h["zone"] for h in holdings),
+        "holdings": [
+            {k: v for k, v in h.items() if k not in {"weight", "valuation"}}
+            | {"zone": h["zone"][0], "rows": [line(name, row) for name, row in held.items()]}
+            for h, held in zip(holdings, rows, strict=True)
+        ],
+    }
 
 
 def _is_table(text: str) -> bool:
@@ -295,6 +336,7 @@ def ask(
     owner: thesis.Thesis | None = None
     if ticker == PORTFOLIO:
         evidence, verdicts, unported = portfolio.evidence(store, on=today or dt.date.today())
+        evidence = short_book(evidence)
         evidence["tenets"] = tenets.anchor(store)
         period = evidence["as_of"]
         if period is None:
