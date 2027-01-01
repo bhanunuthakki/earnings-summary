@@ -186,11 +186,13 @@ def extract(
     by_id = {p.passage_id: p for p in texts}
     admitted: dict[str, dict[str, Any]] = {}
     rejected: dict[str, int] = {}
+    refused: list[dict[str, Any]] = []  # kept whole, so a pattern in them can be seen
     for raw in returned:
         found, reason = admit(raw, by_id, {str(s["metric"]) for s in wanted})
         if found is None or found["metric"] in admitted:
             why = reason or "duplicate"
             rejected[why] = rejected.get(why, 0) + 1
+            refused.append({"reason": why, "claim": raw})
         else:
             admitted[found["metric"]] = found
     kind = release.period_type(3, end, store.fiscal_year_end_month(issuer_id))
@@ -235,6 +237,7 @@ def extract(
         "returned": len(returned),
         "admitted": len(rows),
         "rejected": rejected,
+        "refused": refused,
         "model": model,
     }
     if not returned:

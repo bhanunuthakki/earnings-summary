@@ -341,6 +341,39 @@ def sentences(body: str) -> list[str]:
     return [part.strip() for part in _SENTENCE.split(body) if part and part.strip()]
 
 
+_PRINTED = re.compile(r"(?<![\d.,])(\d[\d,]*(?:\.\d+)?|\.\d+)")
+_SCALE_WORD = re.compile(
+    r"[\s-]*(thousand|million|billion|trillion|percent|cent|basis point|mn|bn|tn|bps|[kmb\u00a2%])"
+    r"s?(?![a-z])",
+    re.IGNORECASE,
+)
+_SCALES_OF = {word: {size} for word, size in _SCALE.items()} | {
+    "cent": {0.01}, "\u00a2": {0.01}, "bps": {1.0, 0.01}, "basis point": {1.0, 0.01},
+    "percent": {1.0}, "%": {1.0},
+}  # fmt: skip
+
+
+def _named_scales(text: str) -> set[float]:
+    found = _SCALE_WORD.finditer(text)
+    words = (m[1].lower() for m in found if not text[m.start(1) - 1 : m.start(1)].isalpha())
+    return set[float]().union(*(_SCALES_OF[word] for word in words))
+
+
+def states(value: float, quote: str, source: str) -> bool:
+    """Whether ``quote`` prints the value. The word on a number is its scale ("$7.5 billion",
+    "60 cents"). A number without one takes any scale the quote names ("between $7.0 and $7.5
+    billion"), else any its source names ("2,050,000" under "million yen"), or none."""
+    near = _named_scales(quote) - {1.0}
+    loose = {1.0} | (near or {size for size in _named_scales(source) if size > 1.0})
+    for number in _PRINTED.finditer(quote):
+        size = float(number[1].replace(",", ""))
+        word = _SCALE_WORD.match(quote, number.end())
+        for scale in _SCALES_OF[word[1].lower()] if word else loose:
+            if math.isclose(size * scale, abs(value), rel_tol=1e-6):
+                return True
+    return False
+
+
 def _matches(figure: Figure, value: float) -> bool:
     return abs(value - figure.value) <= figure.tolerance + 1e-9
 

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from kernel import commitments, loop, prebrief, reader, sweep, thesis
+from kernel import artifacts, commitments, loop, prebrief, reader, sweep, thesis
 from kernel.store import KernelStore
 
 GUIDE = "For the fourth quarter we expect revenue between $1.3 billion and $1.4 billion."
@@ -1084,3 +1084,44 @@ def test_a_claim_with_no_basis_in_the_answer_is_admitted_without_one(store: Kern
     assert _extract(store, _claim())["admitted"] == 1
     (held,) = commitments.claims(store, "ACME")
     assert held.basis is None
+
+
+HEADS = "Net sales Operating profit million yen million yen yen yen"
+ROW = "2,050,000 (11.4) 370,000 2.7 Year ending March 31, 2027 (forecast) 268.90"
+
+
+@pytest.mark.parametrize(
+    ("source", "quote", "value", "stated"),
+    [
+        # The word on a number is its scale, and nothing else is.
+        ("", "$7.5 billion", 7.5e9, True),
+        ("A million reasons.", "$7.5 billion", 7.5e6, False),
+        ("", "EPS of 25 cents to 35 cents", 0.25, True),
+        ("", "EPS of 25 cents to 35 cents", 25.0, False),
+        ("", "a margin of 12% and 10 cents of EPS", 0.12, False),
+        ("", "up 50 basis points", 0.5, True),
+        # A number without one takes a scale its quote names.
+        ("", "between $7.0 and $7.5 billion", 7.0e9, True),
+        ("", "EUR 110 to EUR 130 million", 1.1e8, True),
+        ("", "roughly 10 to 11 cents of EPS", 0.10, True),
+        ("In thousands.", "between $7.0 and $7.5 billion", 7.0e3, False),
+        ("", "between $900 million and $1.2 billion", 9.0e11, False),
+        # Else one its source names, such as a table's heading.
+        (HEADS, ROW, 2.05e12, True),
+        (HEADS, ROW, 3.7e11, True),
+        (HEADS, ROW, 3.7e14, False),
+        ("", ROW, 3.7e11, False),
+        ("60 cents a year ago.", "growth of 20", 0.2, False),
+        # A rounded figure is not the figure.
+        ("", "$7.0 billion", 7.04e9, False),
+    ],
+)
+def test_a_quote_states_a_value_at_the_scale_printed_for_it(
+    source: str, quote: str, value: float, stated: bool
+) -> None:
+    assert artifacts.states(value, quote, source) is stated
+
+
+def test_a_refused_claim_is_kept_whole_with_its_reason(store: KernelStore) -> None:
+    wrong = _claim(low=1.5e9)
+    assert _extract(store, wrong)["refused"] == [{"reason": "number_not_in_quote", "claim": wrong}]
