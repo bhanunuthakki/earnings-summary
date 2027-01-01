@@ -42,6 +42,7 @@ class Route(NamedTuple):
 
 _LOCAL_MODEL = f"{llm.OLLAMA_PREFIX}{llm.OLLAMA_DEFAULT_MODEL}"
 OWNER, READING, WRITING, DCF, JUDGE = "owner", "reading", "writing", "dcf", "judge"
+COMPANY_WORK = {READING, WRITING, DCF}  # only for a company whose list gets it (``roster``)
 
 
 def _private(why: str) -> Route:

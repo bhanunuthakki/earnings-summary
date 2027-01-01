@@ -27,10 +27,25 @@ from kernel.store import KernelStore
 TRACKER_URL = "http://127.0.0.1:8000"  # the tracker API's loopback address on the host
 LISTS: tuple[str, ...] = ("evaluation", "watchlist")
 TIMEOUT_S = 20
+# What each list gets (owner, 2027-01-01). Every fetch and every AI call about a company asks
+# ``require`` first, so a name on no list costs nothing, whoever passes it in.
+DOCUMENTS, FIGURES, PRICES, MODEL = "documents", "SEC figures", "prices", "AI calls"
+PEER = "Peer"  # named by a packaged value-chain map: compared, never read
+PRESCRIBED: dict[str | None, frozenset[str]] = {
+    "Portfolio": frozenset({DOCUMENTS, FIGURES, PRICES, MODEL}),
+    "Evaluation": frozenset({DOCUMENTS, FIGURES, PRICES, MODEL}),
+    "Watchlist": frozenset(),
+    PEER: frozenset({FIGURES}),
+    None: frozenset(),
+}
 
 
 class TrackerError(Exception):
     pass
+
+
+class OffListError(ValueError):
+    """The company's list does not prescribe this data, so nothing was fetched or asked."""
 
 
 def _now() -> str:
@@ -186,6 +201,23 @@ def groups(store: KernelStore) -> dict[str, str]:
         for row in store.owner_list(name):
             out.setdefault(str(row["ticker"]), name.capitalize())
     return out
+
+
+def group(store: KernelStore, ticker: str) -> str | None:
+    """The one list a company is on, ``PEER``, or None."""
+    symbol = issuers.kernel_ticker(ticker)
+    return groups(store).get(symbol) or (PEER if store.is_peer(symbol) else None)
+
+
+def require(store: KernelStore, ticker: str, data: str) -> None:
+    """Refuse data ``PRESCRIBED`` does not name for the company's list."""
+    on = group(store, ticker)
+    if data not in PRESCRIBED[on]:
+        where = f"on the {on.lower()} list" if on else "on no list"
+        raise OffListError(
+            f"{ticker} is {where}, which gets no {data}; "
+            "kernel roster add puts it on the evaluation list"
+        )
 
 
 def change(

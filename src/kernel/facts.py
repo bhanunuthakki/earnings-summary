@@ -1,14 +1,15 @@
 """``facts.get``: the one resolver. Resolution is computed on each read, never stored.
 
-Policy ``resolve-v2.2`` picks one admitted fact per (metric, period, period type, dims):
+Policy ``resolve-v2.3`` picks one admitted fact per (metric, period, period type, dims):
 
 0. An owner decision comes first (``fact_decisions``, ``kernel facts override``): a picked
    fact wins its group, even one the extractor left out; a rejected fact never competes.
    Each decision carries the owner's reason and stays until the owner clears it.
    A fact that another admitted fact supersedes (``supersedes_id``) does not compete, unless
    the owner picked it or rejected its correction.
-1. Issuer documents (SEC, IR, transcripts) outrank vendor data, which outranks facts
-   without a document. Kernel-derived facts compete only with other derived facts.
+1. What the issuer wrote (SEC filings, releases, decks) outranks what was transcribed from its
+   call (owner, 2027-01-01), then vendor data, then facts without a document. Kernel-derived
+   facts compete only with other derived facts.
 2. Within a tier, the latest document wins, so a restatement replaces the original.
 3. Then the latest capture, then the highest id. A kernel derivation has no document, and its
    capture clock is its inputs' clock, not the time it was derived: the newest derivation
@@ -36,10 +37,10 @@ from typing import Any, Literal, cast
 
 from kernel.store import FISCAL_WEEK_DAYS, KernelStore
 
-POLICY_VERSION = "resolve-v2.2"  # 2.2: a superseded fact does not compete
+POLICY_VERSION = "resolve-v2.3"  # 2.3: a written document outranks a call transcript
 ACTIONS = ("pick", "reject", "clear")
 AGREEMENT_TOLERANCE = 0.005
-_ISSUER_SOURCES = frozenset({"sec_xbrl", "sec_edgar", "ir_doc", "transcript_audio"})
+_ISSUER_SOURCES = frozenset({"sec_xbrl", "sec_edgar", "ir_doc"})
 _VENDOR_SOURCES = frozenset({"fmp"})
 # ``ex_items:<metric>``: the release's own figure for ``<metric>`` excluding the one-time items it
 # discloses ("Excluding this charge, income from operations ... would have been $22.88 billion").
@@ -244,12 +245,19 @@ def _dims(text: str | None) -> str:
     return json.dumps(parsed, sort_keys=True) if parsed else "{}"
 
 
+def spoken(document_kind: object) -> bool:
+    """A call transcript: words someone heard and typed, not a document the issuer wrote."""
+    return "transcript" in str(document_kind or "")
+
+
 def _tier(row: sqlite3.Row) -> int:
     if row["kind"] == "derived":
         return 1
     source = row["doc_source"]
-    if source in _ISSUER_SOURCES:
-        return 0
+    if spoken(row["doc_kind"]):
+        return 1
+    if source in _ISSUER_SOURCES or "presentation" in str(row["doc_kind"]):
+        return 0  # a deck is the company's own, wherever its link was found
     if source in _VENDOR_SOURCES:
         return 2
     return 1 if source else 3

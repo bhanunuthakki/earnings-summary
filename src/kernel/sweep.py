@@ -963,6 +963,7 @@ def _prior(
     held = store.documents(issuer_id=issuer_id, kinds=[kind])
     if len(held) != 1 or not held[0]["accession"]:
         return held
+    acquire.prescribed(store, ticker, kind)
     cik = acquire.cik_for(ticker)
     if cik is None:
         return held

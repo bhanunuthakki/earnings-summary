@@ -9,7 +9,18 @@ from pathlib import Path
 
 import pytest
 
-from kernel import artifacts, commitments, issuers, loop, passages, prebrief, reader, sweep, thesis
+from kernel import (
+    artifacts,
+    commitments,
+    facts,
+    issuers,
+    loop,
+    passages,
+    prebrief,
+    reader,
+    sweep,
+    thesis,
+)
 from kernel.store import KernelStore
 
 GUIDE = "For the fourth quarter we expect revenue between $1.3 billion and $1.4 billion."
@@ -839,7 +850,7 @@ def test_unreadable_answers_do_not_make_a_guidance_stop(store: KernelStore) -> N
     assert got is not None and list(got[0]) == [got[1]]  # last looked in the quarter it guided
 
 
-def test_passages_are_read_management_first_and_cut_at_the_limit(
+def test_what_the_company_wrote_is_read_before_its_call_and_cut_at_the_limit(
     store: KernelStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     prose = {"kind": "document_text", "speaker": None}
@@ -859,9 +870,84 @@ def test_passages_are_read_management_first_and_cut_at_the_limit(
         body = prompts[-1].split("<passages>\n")[1].split("\n</passages>")[0]
         return [str(p["text"]) for p in json.loads(body)]
 
-    assert [t.split()[0] for t in shown()] == ["For", "Demand", "Acme", "Total", "Row", "How"]
-    monkeypatch.setattr(commitments, "MAX_PASSAGE_CHARS", len(GUIDE) + 6)
-    assert shown() == [GUIDE, "Demand"]
+    assert [t.split()[0] for t in shown()] == ["Acme", "For", "Demand", "Total", "Row", "How"]
+    monkeypatch.setattr(commitments, "MAX_PASSAGE_CHARS", len(GUIDE) + 33)
+    assert shown() == ["Acme expects a strong year.", GUIDE, "Demand"]
+
+
+WRITTEN = "For the fourth quarter Acme expects revenue of $1.35 billion."
+
+
+def _release_and_call(store: KernelStore) -> None:
+    """Passage 1 becomes the call's; passage 2 is the release's, filed before the call."""
+    store.begin()
+    store.insert_rows(
+        "documents",
+        [
+            {"id": 7, "issuer_id": 1, "kind": "earnings_call_transcript", "sha256": "c" * 64,
+             "source": "ir_doc", "period_end": "2026-09-30", "filed_at": "2026-11-09"}
+        ],
+    )  # fmt: skip
+    store.conn.execute("UPDATE passages SET document_id = 7 WHERE id = 1")
+    store.commit()
+    _passage(store, 2, WRITTEN, kind="document_text", speaker=None)
+
+
+def _written(**more: object) -> dict[str, object]:
+    return _claim(passage_id=2, quote=WRITTEN, comparator="eq", low=1.35e9, high=None) | more
+
+
+def test_written_guidance_stands_over_the_call_of_the_same_quarter(store: KernelStore) -> None:
+    _release_and_call(store)
+    _extract(store, _claim(), _written())
+    (claim,) = commitments.claims(store, "ACME")
+    assert (claim.low, claim.high, claim.document_id) == (1.35e9, None, 1)
+
+
+def test_a_call_counts_where_nothing_is_written_and_when_it_is_newer(store: KernelStore) -> None:
+    _release_and_call(store)
+    _extract(store, _claim())
+    (claim,) = commitments.claims(store, "ACME")
+    assert (claim.low, claim.document_id) == (1.3e9, 7)
+    later = _claim_fact(1, "fin:revenue", "2026-12-31", "2026-06-30", "eq", 1.1e9, "USD")
+    store.begin()
+    store.insert_rows("facts", [later | {"extractor": commitments.EXTRACTOR, "document_id": 1}])
+    store.commit()
+    (claim,) = commitments.claims(store, "ACME")  # an older written figure does not come back
+    assert (claim.low, claim.made) == (1.3e9, "2026-09-30")
+
+
+def test_a_deck_s_guidance_is_read_as_written(store: KernelStore) -> None:
+    _release_and_call(store)
+    deck = "Outlook\nFourth-quarter revenue of $1.36 billion"
+    store.begin()
+    store.insert_rows(
+        "documents",
+        [
+            {"id": 8, "issuer_id": 1, "kind": "ir_presentation", "sha256": "d" * 64,
+             "source": "aggregator:x", "period_end": "2026-09-30"}
+        ],
+    )  # fmt: skip
+    store.insert_rows(
+        "passages",
+        [
+            {"id": 30 + n, "document_id": 8, "kind": "deck_note", "text": text,
+             "locator_json": json.dumps({"note": note, "prompt": "p"})}
+            for n, (note, text) in enumerate([("guidance", deck), ("metric", "Users 5 million")])
+        ],
+    )  # fmt: skip
+    store.commit()
+    shown: list[str] = []
+
+    def writer(prompt: str) -> str:
+        shown.append(prompt)
+        said = _written(passage_id=30, quote="Fourth-quarter revenue of $1.36 billion", low=1.36e9)
+        return json.dumps([_claim(), said])
+
+    commitments.extract(store, "ACME", "2026-09-30", writer, model="fake")
+    assert "Users 5 million" not in shown[0]
+    (claim,) = commitments.claims(store, "ACME")
+    assert (claim.low, claim.document_id) == (1.36e9, 8)
 
 
 def test_the_latest_kernel_claim_stands_before_older_and_carried_ones(store: KernelStore) -> None:
@@ -1122,8 +1208,30 @@ def _ran(store: KernelStore, status: str, started: str, **detail: object) -> Non
     store.commit()
 
 
-def test_a_newer_read_that_finds_no_claims_replaces_the_older_ones(store: KernelStore) -> None:
+def test_a_newer_read_keeps_what_it_left_out_and_still_holds(store: KernelStore) -> None:
+    """Append-only: only a new figure for the same item, or the owner, takes a claim away."""
+    year = _claim(target_period_end="2027-12-31", span="year")
+    assert _extract(store, _claim(), year)["admitted"] == 2
+    said = "For the fourth quarter we now expect revenue of $1.5 billion."
+    _passage(store, 2, said)
+    new = _claim(passage_id=2, quote=said, comparator="eq", low=1.5e9, high=None)
+    again = _extract(store, new)
+    assert (again["returned"], again["admitted"], again["kept"]) == (1, 2, 1)
+    assert [(c.target, c.low) for c in commitments.claims(store, "ACME")] == [
+        ("2026-12-31", 1.5e9),
+        ("2027-12-31", 1.3e9),
+    ]
+    (_, kept) = commitments.claims(store, "ACME")
+    facts.override(store, kept.fact_id, "reject", "not guidance")
+    _passage(store, 3, "More evidence, so the quarter is read again.")
+    assert _extract(store, new)["kept"] == 0
+
+
+def test_a_newer_read_that_finds_no_claims_replaces_unproven_ones(store: KernelStore) -> None:
     assert _extract(store, _claim())["admitted"] == 1
+    store.conn.execute(  # as prompt versions before 5 kept a claim: with no measure to check
+        "UPDATE passages SET text = ? WHERE id = 1", (GUIDE.replace("revenue", "sales"),)
+    )
     later = "2099-01-01T00:00:00+00:00"
     _ran(store, "parse_failed", later, answer="no array")
     _ran(store, "ok", later, returned=0, admitted=0)  # may be an old unreadable answer

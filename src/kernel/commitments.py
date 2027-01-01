@@ -58,6 +58,7 @@ _LEGACY_OUTCOME = {"hit": "met", "beat": "beat", "miss": "missed"}
 _OUTFLOW_METRICS = release.OUTFLOWS
 _TOP_OFFICER = re.compile(r"(?i)\b(?:c[ef]o|chief (?:executive|financial))\b")
 _CURRENCY = re.compile(r"[A-Z]{3}")
+_DECK_NOTE = "deck_note"  # ``deck_notes.KIND``
 _ARRAY = re.compile(r"\[\s*[{\]]")  # a JSON array of objects, or an empty one
 # A model retypes a source's typographic quotes and dashes as plain ones.
 _LOOKALIKES = (
@@ -173,22 +174,38 @@ class Outcome:
 
 
 def _rank(passage: passages.Passage) -> int:
-    """Reading order: management's call turns, then release prose, then the operator's and
-    analysts' turns and the tables of figures."""
+    """Reading order: what the company wrote (release prose, a deck's guidance), then management's
+    call turns, then the operator's and analysts' turns and the tables of figures."""
     if passage.speaker_role in {"analyst", "operator"} or passage.kind == "table":
         return 2
-    if passage.kind == "transcript_turn" or passage.speaker:
-        return 0
+    if _spoken(passage):
+        return 1
     words = passage.text.split()
-    return 2 if sum(any(c.isdigit() for c in w) for w in words) > 0.3 * len(words) else 1
+    dense = sum(any(c.isdigit() for c in w) for w in words) > 0.3 * len(words)
+    return 2 if dense and passage.kind != _DECK_NOTE else 0
+
+
+def _spoken(passage: passages.Passage) -> bool:
+    return passage.kind == "transcript_turn" or bool(passage.speaker)
 
 
 def _texts(store: KernelStore, issuer_id: int, period_end: str) -> list[passages.Passage]:
-    """The quarter's passages in reading order, cut at ``MAX_PASSAGE_CHARS``."""
+    """The quarter's passages in reading order, cut at ``MAX_PASSAGE_CHARS``. Of a slide deck,
+    the guidance and targets ``deck_notes`` admitted."""
+    from kernel import deck_notes  # it builds on this module
+
     found: list[passages.Passage] = []
     for doc in store.period_documents(issuer_id, period_end):
         if doc["kind"] in loop.SOURCE_KINDS:
             found += passages.document(store, int(doc["id"]))
+    ahead = {
+        note["cite"]
+        for note in deck_notes.evidence(store, issuer_id, period_end)
+        if note["kind"] in {"guidance", "target"}
+    }
+    for doc in store.period_documents(issuer_id, period_end) if ahead else ():
+        if doc["kind"] in deck_notes.DECK_KINDS:
+            found += [p for p in passages.document(store, int(doc["id"])) if p.cite in ahead]
     out: list[passages.Passage] = []
     room = MAX_PASSAGE_CHARS
     for passage in sorted(found, key=_rank):
@@ -248,7 +265,11 @@ def prompt(
     ends: Sequence[str] = (),
     year_end_month: int = 12,
 ) -> str:
-    shown = [{"passage_id": p.passage_id, "speaker": p.speaker, "text": p.text} for p in texts]
+    shown = [
+        {"passage_id": p.passage_id, "source": "call" if _spoken(p) else "written",
+         "speaker": p.speaker, "text": p.text}
+        for p in texts
+    ]  # fmt: skip
     step = issuers.period_months(ticker)
 
     def coming(months: int) -> str:
@@ -264,7 +285,8 @@ def prompt(
         f"in the quarter ended {period_end}: revenue or growth ranges, margin targets, unit or "
         "user goals, capital return amounts. Skip anything without a number, anything about a "
         "quarter already reported, and analysts' words. Return only a JSON array ([] when there "
-        "is none), one item for each metric, period, basis and figure: "
+        "is none), one item for each metric, period, basis and figure. When a written passage and "
+        "the call both state it, give the written one, and the call's too if its figure differs: "
         '{"passage_id": int, "quote": exact words copied from that passage containing every '
         'number, "measure": exact words naming what the figure measures, including any segment, '
         'product or other qualifier, "metric": one key from the list, '
@@ -499,12 +521,14 @@ def admit(
 
 
 def _distinct(admitted: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One claim per metric, target, span and basis, preferring top officers and ranges."""
+    """One claim per metric, target, span and basis, preferring what the company wrote, then top
+    officers and ranges."""
 
-    def strength(claim: Mapping[str, Any]) -> tuple[bool, bool, bool]:
+    def strength(claim: Mapping[str, Any]) -> tuple[bool, bool, bool, bool]:
         passage = cast(passages.Passage, claim["passage"])
         named = f"{passage.speaker or ''} {passage.speaker_title or ''}"
         return (
+            not _spoken(passage),
             bool(_TOP_OFFICER.search(named)),
             claim["high"] is not None,
             claim["comparator"] == "eq",
@@ -573,6 +597,40 @@ def _record(store: KernelStore, status: str, started: str, detail: Mapping[str, 
     )
 
 
+def _slot(metric: object, target: object, span: object) -> tuple[str, str, str]:
+    return str(metric), str(target)[:10], str(span)
+
+
+def _earlier(store: KernelStore, issuer_id: int, made: str) -> list[dict[str, Any]]:
+    """What earlier reads of the quarter admitted, newest first, as an answer states it, for
+    ``admit`` to check again. Claims are append-only (owner, 2027-01-01): a model names a
+    different few of them on each read, so one it leaves out this time is not withdrawn. One the
+    owner rejected, or kept before ``measure`` was, does not come back."""
+    keys = [k for k in store.issuer_metric_keys(issuer_id) if k.startswith(CLAIM)]
+    _, rejected = facts.owner_decisions(store, issuer_id)
+    found: list[tuple[int, dict[str, Any]]] = []
+    for row in sorted(store.admitted_facts(issuer_id, keys), key=lambda r: -int(r["id"])):
+        if row["extractor"] != EXTRACTOR:
+            continue
+        if json.loads(row["dims_json"] or "{}").get("made") != made:
+            continue
+        bounds = cast(dict[str, Any], json.loads(row["text_value"] or "{}"))
+        said = {k: bounds.get(k) for k in ("comparator", "low", "high", "span", "measure")}
+        said |= {
+            "passage_id": row["passage_id"], "quote": row["raw_value_text"],
+            "metric": str(row["metric_key"]).removeprefix(CLAIM), "unit": row["unit"],
+            "target_period_end": str(row["period_end"]), "basis": row["basis"],
+        }  # fmt: skip
+        found.append((int(row["id"]), said))
+
+    def figure(said: Mapping[str, Any]) -> tuple[object, ...]:
+        slot = _slot(said["metric"], said["target_period_end"], said["span"])
+        return (*slot, said["low"], said["high"])
+
+    refused = {figure(said) for fact_id, said in found if fact_id in rejected}
+    return [said for _, said in found if figure(said) not in refused]
+
+
 def extract(
     store: KernelStore, ticker: str, period_end: str, writer: Writer, *, model: str | None
 ) -> dict[str, Any]:
@@ -631,6 +689,14 @@ def extract(
     admitted = _distinct(supported)
     if len(supported) > len(admitted):
         rejected["duplicate"] = len(supported) - len(admitted)
+    told = {_slot(c["metric"], c["target"], c["span"]) for c in admitted}
+    still: list[dict[str, Any]] = []
+    for raw in _earlier(store, issuer_id, period_end):
+        claim, _ = admit(raw, by_id, allowed, period_end, ends=ends, members=members)
+        if claim and _slot(claim["metric"], claim["target"], claim["span"]) not in told:
+            still.append(claim | {"formula": keys[str(claim["metric"])]})
+    kept = _distinct(still)
+    admitted += kept
     if own:
         store.begin()
     store.ensure_metrics(
@@ -650,6 +716,7 @@ def extract(
     detail = head | {
         "returned": len(returned),
         "admitted": len(rows),
+        "kept": len(kept),
         "rejected": rejected,
         "refused": refused,
         "model": model,
@@ -662,9 +729,21 @@ def extract(
     return detail | {"status": "extracted"}
 
 
+def _source_rank(row: Any) -> int:
+    """3 for a claim in a release's or deck's own words, 2 in a release's table, 1 from a call,
+    0 for a carried legacy claim."""
+    if row["extractor"] == release.EXTRACTOR:
+        return 2
+    if row["extractor"] != EXTRACTOR:
+        return 0
+    return 1 if facts.spoken(row["doc_kind"]) else 3
+
+
 def _standing(found: Sequence[tuple[Claim, int]]) -> list[Claim]:
-    """The standing claim per metric, target, span, basis and currency: kernel before legacy,
-    then newest first. A table's row (1) counts only where that quarter's words (2) say nothing."""
+    """The standing claim per metric, target, span, basis and currency: kernel before legacy
+    (0), then the newest quarter. Within a quarter what the company wrote, in prose (3) or a
+    table (2), stands over its call (1) (owner, 2027-01-01): a lower one counts only where it
+    names a basis or currency of its own."""
 
     def currency(claim: Claim) -> str | None:
         return claim.unit if claim.unit and _CURRENCY.fullmatch(claim.unit) else None
@@ -672,10 +751,20 @@ def _standing(found: Sequence[tuple[Claim, int]]) -> list[Claim]:
     def told(claim: Claim) -> tuple[str, ...]:
         return claim.metric_key, claim.target, claim.span, claim.made
 
+    def own(claim: Claim, over: Claim) -> bool:
+        pairs = ((claim_basis(claim), claim_basis(over)), (currency(claim), currency(over)))
+        return any(mine is not None and mine != theirs for mine, theirs in pairs)
+
     kept: dict[tuple[str, str, str, str | None], list[Claim]] = {}
-    spoken = {told(claim) for claim, rank in found if rank == 2}
-    found = [f for f in found if f[1] != 1 or told(f[0]) not in spoken]
-    ordered = sorted(found, key=lambda f: (f[1] > 0, f[0].made, f[0].fact_id), reverse=True)
+    quarter: dict[tuple[str, ...], list[tuple[Claim, int]]] = {}
+    for claim, rank in found:
+        quarter.setdefault(told(claim), []).append((claim, rank))
+    found = [
+        (claim, rank)
+        for claim, rank in found
+        if not rank or all(own(claim, over) for over, above in quarter[told(claim)] if above > rank)
+    ]
+    ordered = sorted(found, key=lambda f: (f[1] > 0, f[0].made, f[1], f[0].fact_id), reverse=True)
     for claim, _ in ordered:
         held = kept.setdefault((claim.metric_key, claim.target, claim.span, claim.basis), [])
         mine = currency(claim)
@@ -723,29 +812,39 @@ def claims(
     ):
         periods.append(published)
     found = facts.get(store, ticker, keys, periods=periods or None).facts
-    stored = {int(row["id"]): row for row in store.facts_by_id([f.fact_id for f in found])}
+    groups = {f.fact_id: [f.fact_id, *(a.fact_id for a in f.alternates)] for f in found}
+    stored = {
+        int(r["id"]): r for r in store.resolution_rows([i for g in groups.values() for i in g])
+    }
     reads = _last_reads(store, ticker) if found else {}
     out: list[tuple[Claim, int]] = []
+
+    def replaced(row: Any, made: str) -> bool:
+        # A re-read quarter replaces its earlier claims: it took over those that still hold
+        # (``_earlier``). A read's own claims
+        # carry its time, so at an equal time only a read that found none replaces them.
+        read = (str(row["captured_at"] or ""), False)
+        return row["extractor"] == EXTRACTOR and made in reads and read < reads[made]
+
     for fact in found:
         made = str(json.loads(fact.dims or "{}").get("made", ""))
-        # A re-read quarter replaces its earlier claims, whatever it found. A read's own claims
-        # carry its time, so at an equal time only a read that found none replaces them.
-        read = (str(fact.captured_at or ""), False)
-        if fact.extractor == EXTRACTOR and made in reads and read < reads[made]:
+        same = [stored[i] for i in groups[fact.fact_id]]
+        same = [r for r in (same[:1] if fact.override else same) if not replaced(r, made)]
+        if not same:
             continue
-        bounds = cast(dict[str, Any], json.loads(fact.text_value or "{}"))
-        row = stored[fact.fact_id]
+        row = max(same, key=_source_rank)  # the first of equals: the resolver's order
+        bounds = cast(dict[str, Any], json.loads(row["text_value"] or "{}"))
         claim = Claim(
-            fact.fact_id,
+            int(row["id"]),
             fact.metric_key.removeprefix(CLAIM),
             made,
             fact.period_end,
             str(bounds.get("comparator")),
             float(bounds.get("low") or 0.0),
             None if bounds.get("high") is None else float(bounds["high"]),
-            fact.unit,
-            fact.excerpt or "",
-            fact.speaker,
+            row["unit"],
+            row["excerpt"] or "",
+            row["speaker"],
             formula=bounds.get("formula"),
             legacy=bounds.get("legacy"),
             span=str(bounds.get("span") or "quarter"),
@@ -753,8 +852,7 @@ def claims(
             document_id=row["document_id"],
             basis=row["basis"],
         )
-        rank = {EXTRACTOR: 2, release.EXTRACTOR: 1}.get(str(fact.extractor), 0)
-        out.append((claim, rank))
+        out.append((claim, _source_rank(row)))
     kept = [claim for claim, _ in out] if every else _standing(out)
     return sorted(kept, key=lambda c: (c.target, c.made, c.metric_key))
 

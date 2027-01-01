@@ -28,6 +28,7 @@ def sync(
     store: KernelStore, ticker: str, *, since: str, cik: str | None = None
 ) -> dict[str, int | str]:
     """Keep the issuer's Form 4 and 5 filings since ``since`` that the kernel lacks."""
+    acquire.prescribed(store, ticker, extract.FORM4_KIND)
     counts: dict[str, int | str] = {"acquired": 0, "failed": 0}
     try:
         cik = cik or acquire.cik_for(ticker)

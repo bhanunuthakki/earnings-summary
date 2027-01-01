@@ -43,7 +43,7 @@ from html.parser import HTMLParser
 from importlib import resources
 from typing import Any, NamedTuple, cast
 
-from kernel import acquire, calc, facts, geography, issuers, release, segments, tables
+from kernel import acquire, calc, facts, geography, issuers, release, roster, segments, tables
 from kernel.store import KernelStore
 
 COMPANYFACTS_EXTRACTOR = "kernel.extract.companyfacts"
@@ -1310,6 +1310,7 @@ def repair_facts(
     if issuer_id is None:
         raise ValueError(f"unknown ticker: {ticker}")
     canonical = store.ticker(issuer_id)
+    roster.require(store, canonical, roster.FIGURES)
     fye_month = store.fiscal_year_end_month(issuer_id)
     fresh: dict[tuple[str, int | None], list[dict[str, Any]]] = {}
     if not releases_only:

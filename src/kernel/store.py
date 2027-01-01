@@ -1141,6 +1141,12 @@ class KernelStore:
         )
         return issuer_id
 
+    def is_peer(self, ticker: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM issuers WHERE ticker = ? AND list_type = 'peer'", (ticker,)
+        ).fetchone()
+        return row is not None
+
     def owner_list(self, name: str) -> list[sqlite3.Row]:
         return self.conn.execute(
             "SELECT o.*, i.ticker FROM owner_lists o JOIN issuers i ON i.id = o.issuer_id "

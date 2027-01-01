@@ -31,7 +31,7 @@ from typing import IO, Any, cast
 import requests
 from requests.utils import DEFAULT_CA_BUNDLE_PATH
 
-from kernel import acquire, extract, facts, issuers, transcripts
+from kernel import acquire, extract, facts, issuers, roster, transcripts
 from kernel.store import KernelStore
 
 SOURCE = "aggregator:google_finance_quartr"
@@ -449,6 +449,7 @@ def sync(
     """The deck of each reported quarter without one, from the issuer's own results feed
     (``q4_feed``, or ``deck_feed`` when only its slides are read) or results page
     (``deck_page``): only the entry that names the quarter. The rest is for ``missing``."""
+    acquire.prescribed(store, ticker, PRESENTATION_KIND)
     symbol = issuers.kernel_ticker(ticker)
     held = issuers.profile(symbol)
     feed, page = held.get("q4_feed") or held.get("deck_feed"), held.get("deck_page")
@@ -571,8 +572,10 @@ def add(
         kind = RELEASE_KIND if release else PRESENTATION_KIND
         named = _QUARTER_CELL_RX.search(str(entry.get("quarter") or ""))
         issuer_id = store.issuer_id(symbol)
-        if issuer_id is None or named is None:
+        listed = bool(roster.PRESCRIBED[roster.group(store, symbol)] & {roster.DOCUMENTS})
+        if issuer_id is None or named is None or not listed:
             reason = "unknown_ticker" if issuer_id is None else "no_quarter"
+            reason = reason if listed else "not_on_a_list"
             out.append(Synced(symbol, "", kind, "refused", url=url, reason=reason))
             continue
         fye_month = store.fiscal_year_end_month(issuer_id)

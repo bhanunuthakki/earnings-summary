@@ -897,3 +897,29 @@ def test_repair_holds_unsupported_withdrawals_from_a_segment_table(tmp_path: Pat
     assert current() == net | wrong  # a preview writes nothing
     assert extract.repair_facts(db, "ACME", apply=True)["held"] == preview["held"]
     assert current() == net | wrong
+
+
+def test_a_release_outranks_a_call_transcribed_later(tmp_path: Path) -> None:
+    """The same figure from both: the written one is used and the call's stays as an alternate."""
+    store = KernelStore.create(tmp_path / "k.db")
+    store.begin()
+    issuer_id = store.ensure_issuer("ACME")
+    store.ensure_metrics(
+        [{"key": "kpi:ACME:users", "family": "kpi", "label": "users", "origin": "t"}]
+    )
+    for n, (kind, filed, value) in enumerate(
+        [("ir_press_release", "2026-11-01", 21.0), ("earnings_call_transcript", "2026-11-09", 20.0)]
+    ):
+        document_id = store.insert_one("documents", {
+            "issuer_id": issuer_id, "kind": kind, "source": "ir_doc", "sha256": str(n) * 64,
+            "period_end": "2026-09-30", "filed_at": filed,
+        })  # fmt: skip
+        store.insert_rows("facts", [{
+            "issuer_id": issuer_id, "metric_key": "kpi:ACME:users", "period_end": "2026-09-30",
+            "period_type": "Q3", "value": value, "kind": "reported", "status": "admitted",
+            "document_id": document_id,
+        }])  # fmt: skip
+    store.commit()
+    (found,) = facts.get(store, "ACME", ["kpi:ACME:users"]).facts
+    assert (found.value, found.agreement) == (21.0, "conflict")
+    assert [a.value for a in found.alternates] == [20.0]

@@ -25,7 +25,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, Protocol, cast
 
-from kernel import facts, issuers
+from kernel import facts, issuers, roster
 from kernel.store import KernelStore
 
 PUBLISHER = "yahoo_finance"
@@ -580,6 +580,8 @@ def sync(
     in for a kernel issuer that has none. The estimates come from ``consensus`` when given,
     else from ``source``."""
     ticker = issuers.kernel_ticker(ticker)
+    if not peer:  # a peer is named by the packaged peer file of a listed company
+        roster.require(store, ticker, roster.PRICES)
     day0 = today.isoformat()
     captured = dt.datetime.now(dt.UTC).isoformat(timespec="microseconds")
     result = Synced(ticker, "ok")
