@@ -29,18 +29,17 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import artifacts, calc, facts, loop, passages, sweep, thesis
+from kernel import artifacts, calc, facts, issuers, loop, passages, sweep, thesis
 from kernel.issuers import kernel_ticker
 from kernel.store import KernelStore
 
-PROMPT_VERSION = "kernel-commitments@4"
+PROMPT_VERSION = "kernel-commitments@5"
 EXTRACTOR = "kernel.commitments"
 CLAIM = "claim:"
 COMPARATORS = ("ge", "gt", "le", "lt", "eq", "range")
 SPANS = {"quarter": "Q", "year": "FY"}  # the reported period type a claim is judged against
 EQ_TOLERANCE = 0.05  # legacy say_do: "deliver about X" is met within 5% of X
 BEAT_MARGIN = 0.10  # legacy say_do: a beat clears the target by 10% of it
-MAX_CLAIMS = 10
 MAX_PASSAGE_CHARS = loop.MAX_PASSAGE_CHARS
 MAX_PARSE_TRIES = 3  # unreadable answers over one input before the loop stops asking
 RECENT_TARGETS = 4  # past target quarters shown before the fold
@@ -72,6 +71,35 @@ _QUALIFIER = re.compile(
     r"yoy|qoq|sequential|year|quarter|over|full|fy|annualized|quarterly|ttm|q[1-4]|h[12]|20\d\d|"
     r"constant|currency|cc|cer|fx|fxn|neutral"
 )
+# Words in a segment's or product's name that the company's own line uses too.
+_GENERAL = frozenset(
+    [
+        "other",
+        "all",
+        "and",
+        "the",
+        "of",
+        "to",
+        "non",
+        "us",
+        "revenue",
+        "income",
+        "operating",
+        "net",
+        "total",
+        "company",
+        "group",
+        "service",
+        "product",
+        "business",
+        "operations",
+        "margin",
+        "earnings",
+        "share",
+        "cash",
+        "capital",
+    ]
+)
 # One wording for words any issuer may use, as ``sweep.measure_words`` returns them. An issuer's
 # own name for a line belongs in its section of ``thesis_rules.json``.
 _SAME_WORDS = {
@@ -89,6 +117,7 @@ _SAME_WORDS = {
     "rpo": "remaining performance obligation",
     "crpo": "current remaining performance obligation",
     "rd": "r d",
+    "roe": "return equity",
 }
 # A second name inside a KPI name: "(NRR)", but not "(% of gross bookings)", how it is computed.
 _SECOND_NAME = re.compile(r"\(([^()%/]*)\)")
@@ -97,6 +126,11 @@ _SECOND_NAME = re.compile(r"\(([^()%/]*)\)")
 _BASIS_WORD = re.compile(  # a source may print any dash
     r"\bnon\W{0,2}gaap\b|\badjusted\b|\bpro[- ]?forma\b|\bgaap\b", re.IGNORECASE
 )
+_PART = re.compile(  # a measure that names a part of the company's line, or a change in it
+    r"\b(?:segments?|contribut\w+|(?:tail|head)winds?|acqui\w+|divest\w+|impact|step[- ]up|savings)\b",
+    re.IGNORECASE,
+)
+_CHANGE = re.compile(r"(\d[\d,.]*)\s*(?:basis points?|bps)\b", re.IGNORECASE)
 Writer = Callable[[str], str]
 
 
@@ -189,25 +223,57 @@ def targets(store: KernelStore, issuer_id: int, root: Path = thesis.DEFAULT_ROOT
     return sorted(_material(store, issuer_id, root))
 
 
+def _calendar(store: KernelStore, issuer_id: int) -> tuple[list[str], int]:
+    stored = store.fiscal_ends(issuer_id)
+    ticker = store.ticker(issuer_id)
+    ends = sorted(
+        {
+            facts.canonical_end(stored, end)
+            for end in (*[end for end, _ in stored], *issuers.calendar(ticker))
+        }
+    )
+    return ends, store.fiscal_year_end_month(issuer_id)
+
+
 def prompt(
-    ticker: str, period_end: str, keys: Sequence[str], texts: Sequence[passages.Passage]
+    ticker: str,
+    period_end: str,
+    keys: Sequence[str],
+    texts: Sequence[passages.Passage],
+    ends: Sequence[str] = (),
+    year_end_month: int = 12,
 ) -> str:
     shown = [{"passage_id": p.passage_id, "speaker": p.speaker, "text": p.text} for p in texts]
+    step = issuers.period_months(ticker)
+
+    def coming(months: int) -> str:
+        wanted = facts.months_back(period_end, -months)
+        return facts.nearest_end(ends, wanted) or wanted
+
+    known = {end for end in ends if end > period_end and not facts.same_quarter(end, period_end)}
+    quarters = sorted(known | {coming(months) for months in range(step, 13, step)})
+    offset = (year_end_month - facts.effective_month_end(period_end).month) % 12 or 12
+    years = [coming(offset), coming(offset + 12)]
     return (
-        f"List the forward-looking numeric guidance and commitments {ticker}'s management gave "
+        f"List every forward-looking numeric guidance statement and commitment {ticker}'s management gave "
         f"in the quarter ended {period_end}: revenue or growth ranges, margin targets, unit or "
         "user goals, capital return amounts. Skip anything without a number, anything about a "
         "quarter already reported, and analysts' words. Return only a JSON array ([] when there "
-        f"is none), at most {MAX_CLAIMS} items, the most material first, each: "
+        "is none), one item for each metric, period, basis and figure: "
         '{"passage_id": int, "quote": exact words copied from that passage containing every '
-        'number, "metric": one key from the list, "comparator": one of ge gt le lt eq range, '
+        'number, "measure": exact words naming what the figure measures, including any segment, '
+        'product or other qualifier, "metric": one key from the list, '
+        '"comparator": one of ge gt le lt eq range, '
         '"low": number, "high": number or null (range only), "unit": "percent" or a currency '
         'code or "count", "span": "quarter" or "year" (a full fiscal-year figure or growth), '
         '"target_period_end": YYYY-MM-DD of the quarter or fiscal-year end it is about, '
         '"basis": "gaap" or "non_gaap" when that passage says which one this figure is on '
         "(adjusted, or before a charge or stock compensation, is non_gaap), else null}. "
         "Write money in units (1.3 billion = 1300000000) and percents as 12.5. "
-        "A metric that fits no key is left out.\n\n"
+        "A metric that fits no key is left out. Use a company-level key only for the whole company. "
+        "Use the exact fiscal end when known; dates below without an exact end are month ends.\n\n"
+        f"Coming fiscal {'half' if step == 6 else 'quarter'} ends: {', '.join(quarters)}.\n"
+        f"Coming fiscal year ends: {', '.join(years)}.\n\n"
         f"<metrics>\n{json.dumps(list(keys))}\n</metrics>\n\n"
         f"<passages>\n{json.dumps(shown, indent=1)}\n</passages>"
     )
@@ -235,17 +301,21 @@ def was_read(detail: Mapping[str, Any]) -> bool:
     return bool(detail.get("returned")) or "answer" in detail
 
 
-def _source_words(quote: str, text: str) -> str | None:
+def _source_words(quote: str, text: str, *, whole_words: bool = False) -> str | None:
     """The words of ``text`` that ``quote`` copies, exactly as the source prints them; typographic
     quotes, dashes and any run of white space match their plain form."""
-    if quote in text:
+    if not whole_words and quote in text:
         return quote
 
     def either(char: str) -> str:
         return next((f"[{re.escape(c)}]" for c in _LOOKALIKES if char in c), re.escape(char))
 
     words = ("".join(either(c) for c in word) for word in quote.split())
-    found = re.search(r"\s+".join(words), text)
+    pattern = r"\s+".join(words)
+    if whole_words:
+        edge = rf"[\w{re.escape(_LOOKALIKES[2])}]"
+        pattern = rf"(?<!{edge}){pattern}(?!{edge})"
+    found = re.search(pattern, text)
     return found.group(0) if found else None
 
 
@@ -293,10 +363,9 @@ def _bases(text: str) -> set[str]:
     return {"gaap" if w.lower() == "gaap" else "non_gaap" for w in _BASIS_WORD.findall(text)}
 
 
-def _admitted_basis(said: object, quote: str, text: str) -> str | None:
-    """The basis the model read, when its passage bears it out. The nearest words that name one
-    decide: the quote, its whole sentences, then a statement with no figure of its own ("All our
-    guidance is non-GAAP."). None when they name only the other, or nothing does."""
+def _admitted_basis(said: object, measure: str, quote: str, text: str) -> str | None:
+    """The model's basis if supported by the measure, then the quote, its sentences or a
+    passage-wide statement with no figure of its own."""
     named = re.sub(r"[\s_-]+", "_", str(said or "").strip().lower())
     first = text.find(quote)
     around: list[str] = []
@@ -309,7 +378,7 @@ def _admitted_basis(said: object, quote: str, text: str) -> str | None:
         elif next(artifacts.figures(sentence), None) is None:
             general.append(sentence)
         at += len(sentence)
-    scopes = (_bases(words) for words in (quote, " ".join(around), " ".join(general)))
+    scopes = (_bases(words) for words in (measure, quote, " ".join(around), " ".join(general)))
     return named if named in next(filter(None, scopes), set[str]()) else None
 
 
@@ -326,11 +395,45 @@ def claim_basis(claim: Claim) -> str | None:
     return said.pop() if len(said) == 1 else None
 
 
+def _formula_id(metric: str) -> str:
+    family, _, args = metric.removeprefix("calc:").partition(":")
+    return f"{family}@1" + (f":{args}" if args else "")
+
+
+def parts(store: KernelStore, issuer_id: int) -> frozenset[str]:
+    """The words in the names of the issuer's own segments, products and regions."""
+    said = [
+        json.loads(dims)
+        for key in store.issuer_metric_keys(issuer_id)
+        if key.startswith("segment:")
+        for dims in set(store.metric_dims(issuer_id, key))
+    ]
+    names = {
+        str(d[kind]) for d in said for kind in ("segment", "product", "geography") if kind in d
+    }
+    return frozenset(word for name in names for word in _subject(name)) - _GENERAL
+
+
+def _of_part(measure: str, before: str, metric: str, members: Collection[str]) -> bool:
+    """Whether the words that name a company-level figure name only a part of the company:
+    "semiconductor revenue", "revenue contribution". ``before`` is the text right before them."""
+    family, _, name = metric.partition(":")
+    if family not in {"fin", "calc"} or ":" in name:
+        return False  # a KPI, a segment line or a formula over one names its own subject
+    near = re.split(r"[^\w\s-]", before)[-1].split()[-2:]
+    own = _subject(name.replace("_", " "))
+    words = _subject(_BASIS_WORD.sub(" ", " ".join([*near, measure]))) - own
+    return bool(_PART.search(measure) or words & set(members))
+
+
 def admit(
     raw: Mapping[str, Any],
     texts: Mapping[int, passages.Passage],
     keys: set[str],
     period_end: str,
+    *,
+    ends: Sequence[str] = (),
+    members: Collection[str] = (),
 ) -> tuple[dict[str, Any] | None, str | None]:
     """A claim the source supports, normalised, or the reason it is not admitted."""
     try:
@@ -352,9 +455,22 @@ def admit(
     quote = _source_words(said, passage.text) if said else None
     if quote is None:
         return None, "quote_not_in_passage"
+    measure = raw.get("measure")
+    if not isinstance(measure, str) or not measure.strip():
+        return None, "missing_measure"
+    printed = _source_words(measure.strip(), passage.text, whole_words=True)
+    if printed is None:
+        return None, "measure_not_in_passage"
+    scope = quote if printed in quote else passage.text
+    if _of_part(printed, scope[: scope.index(printed)], metric, members):
+        return None, "part_of_company"
     if not all(artifacts.states(v, quote, passage.text) for v in (low, high) if v is not None):
         return None, "number_not_in_quote"
-    if target <= period_end:
+    points = {float(n.strip(",.").replace(",", "")) / 100 for n in _CHANGE.findall(quote)}
+    if metric.endswith("_margin") and low in points:
+        return None, "change_not_level"  # "80 basis points of margin expansion"
+    target = facts.nearest_end(ends, target) or target
+    if target <= period_end or facts.same_quarter(target, period_end):
         return None, "not_forward_looking"
     claim = {
         "metric": metric,
@@ -365,15 +481,15 @@ def admit(
         "high": high,
         "unit": str(raw.get("unit") or "") or None,
         "quote": quote,
-        "basis": _admitted_basis(raw.get("basis"), quote, passage.text),
+        "measure": printed,
+        "basis": _admitted_basis(raw.get("basis"), printed, quote, passage.text),
         "passage": passage,
     }
     return claim, None
 
 
 def _distinct(admitted: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One claim per metric, target and span: the CEO's or CFO's words before another speaker's,
-    then a range before a point before a bound, then the first given."""
+    """One claim per metric, target, span and basis, preferring top officers and ranges."""
 
     def strength(claim: Mapping[str, Any]) -> tuple[bool, bool, bool]:
         passage = cast(passages.Passage, claim["passage"])
@@ -384,12 +500,19 @@ def _distinct(admitted: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
             claim["comparator"] == "eq",
         )
 
-    best: dict[tuple[str, str, str], dict[str, Any]] = {}
+    def slot(claim: Mapping[str, Any]) -> tuple[str, str, str]:
+        return str(claim["metric"]), str(claim["target"]), str(claim["span"])
+
+    def figure(claim: Mapping[str, Any]) -> tuple[object, ...]:
+        return (*slot(claim), claim["low"], claim["high"], claim["unit"])
+
+    best: dict[tuple[str, str, str, str | None], dict[str, Any]] = {}
     for claim in admitted:
-        key = (str(claim["metric"]), str(claim["target"]), str(claim["span"]))
+        key = (*slot(claim), cast(str | None, claim["basis"]))
         if key not in best or strength(claim) > strength(best[key]):
             best[key] = claim
-    return list(best.values())
+    based = {figure(c) for c in best.values() if c["basis"] is not None}
+    return [c for c in best.values() if c["basis"] is not None or figure(c) not in based]
 
 
 def _row(issuer_id: int, made: str, claim: Mapping[str, Any], stamp: str) -> dict[str, Any]:
@@ -400,12 +523,16 @@ def _row(issuer_id: int, made: str, claim: Mapping[str, Any], stamp: str) -> dic
         "high": claim["high"],
         "span": claim["span"],
         "formula": claim["formula"],
+        "measure": claim["measure"],
     }
+    dims = {"made": made, "span": claim["span"]}
+    if claim["basis"] is not None:
+        dims["basis"] = claim["basis"]  # facts resolve separately by dimensions
     return {
         "issuer_id": issuer_id,
         "metric_key": CLAIM + str(claim["metric"]),
         "period_end": claim["target"],
-        "dims_json": json.dumps({"made": made, "span": claim["span"]}),
+        "dims_json": json.dumps(dims),
         "value": claim["low"],
         "text_value": json.dumps(bounds, sort_keys=True),
         "unit": claim["unit"],
@@ -449,7 +576,8 @@ def extract(
     if not texts:
         return {"ticker": ticker, "period_end": period_end, "status": "no_source"}
     keys = _material(store, issuer_id, thesis.DEFAULT_ROOT)
-    asked = prompt(ticker, period_end, sorted(keys), texts)
+    ends, year_end_month = _calendar(store, issuer_id)
+    asked = prompt(ticker, period_end, sorted(keys), texts, ends, year_end_month)
     key = artifacts.input_hash([PROMPT_VERSION, ticker, period_end, asked])
     head = {"ticker": ticker, "period_end": period_end, "input_sha256": key}
     runs = [
@@ -465,7 +593,7 @@ def extract(
     if tried.count("parse_failed") >= MAX_PARSE_TRIES:
         return head | {"status": "parse_failed_unchanged"}
     answer = writer(asked)
-    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="microseconds")
     own = not store.in_transaction
     try:
         returned = parse(answer)
@@ -481,19 +609,18 @@ def extract(
     supported: list[dict[str, Any]] = []
     rejected: dict[str, int] = {}
     refused: list[dict[str, Any]] = []  # kept whole, so a pattern in them can be seen
+    members = parts(store, issuer_id)
+    allowed = set(keys)
     for raw in returned:
-        claim, reason = admit(raw, by_id, set(keys), period_end)
+        claim, reason = admit(raw, by_id, allowed, period_end, ends=ends, members=members)
         if claim is None:
             rejected[str(reason)] = rejected.get(str(reason), 0) + 1
             refused.append({"reason": reason, "claim": raw})
         else:
             supported.append(claim | {"formula": keys[str(claim["metric"])]})
-    distinct = _distinct(supported)
-    admitted = distinct[:MAX_CLAIMS]
-    if len(supported) > len(distinct):
-        rejected["duplicate"] = len(supported) - len(distinct)
-    if len(distinct) > len(admitted):
-        rejected["over_cap"] = len(distinct) - len(admitted)
+    admitted = _distinct(supported)
+    if len(supported) > len(admitted):
+        rejected["duplicate"] = len(supported) - len(admitted)
     if own:
         store.begin()
     store.ensure_metrics(
@@ -526,21 +653,26 @@ def extract(
 
 
 def _standing(found: Sequence[tuple[Claim, bool]]) -> list[Claim]:
-    """The one claim that stands per metric, target and span: the kernel's own extraction (the
-    flag) before a carried legacy claim, then the latest quarter that made it. A figure in
-    another currency is another statement, so it stays."""
+    """The standing claim per metric, target, span, basis and currency: kernel before legacy,
+    then newest first."""
 
     def currency(claim: Claim) -> str | None:
         return claim.unit if claim.unit and _CURRENCY.fullmatch(claim.unit) else None
 
-    kept: dict[tuple[str, str, str], list[Claim]] = {}
+    kept: dict[tuple[str, str, str, str | None], list[Claim]] = {}
     ordered = sorted(found, key=lambda f: (f[1], f[0].made, f[0].fact_id), reverse=True)
     for claim, _ in ordered:
-        held = kept.setdefault((claim.metric_key, claim.target, claim.span), [])
+        held = kept.setdefault((claim.metric_key, claim.target, claim.span, claim.basis), [])
         mine = currency(claim)
         if not held or (mine and all(currency(h) not in {None, mine} for h in held)):
             held.append(claim)
-    return [claim for held in kept.values() for claim in held]
+
+    def figure(claim: Claim) -> tuple[object, ...]:
+        return (claim.metric_key, claim.target, claim.span, claim.low, claim.high, claim.unit)
+
+    standing = [claim for held in kept.values() for claim in held]
+    based = {figure(c) for c in standing if c.basis is not None}
+    return [c for c in standing if c.basis is not None or figure(c) not in based]
 
 
 def _last_reads(store: KernelStore, ticker: str) -> dict[str, tuple[str, bool]]:
@@ -563,13 +695,18 @@ def _last_reads(store: KernelStore, ticker: str) -> dict[str, tuple[str, bool]]:
 def claims(
     store: KernelStore, ticker: str, *, target: str | None = None, every: bool = False
 ) -> list[Claim]:
-    """The issuer's claims, one per metric, target and span (``_standing``). ``every`` keeps the
+    """The issuer's standing claims (``_standing``). ``every`` keeps the
     earlier statements of the same guidance too, for a caller that reads when each was made."""
     issuer_id = store.issuer_id(ticker)
     if issuer_id is None:
         return []
     keys = [k for k in store.issuer_metric_keys(issuer_id) if k.startswith(CLAIM)]
-    found = facts.get(store, ticker, keys, periods=[target] if target else None).facts
+    periods = [target] if target else []
+    if target and (
+        published := facts.nearest_end(issuers.calendar(store.ticker(issuer_id)), target)
+    ):
+        periods.append(published)
+    found = facts.get(store, ticker, keys, periods=periods or None).facts
     stored = {int(row["id"]): row for row in store.facts_by_id([f.fact_id for f in found])}
     reads = _last_reads(store, ticker) if found else {}
     out: list[tuple[Claim, bool]] = []
@@ -637,8 +774,13 @@ def judge_value(claim: Claim, reported: float) -> str:
 def judge(store: KernelStore, ticker: str, period_end: str) -> list[Outcome]:
     """Every claim about ``period_end`` against the reported (or derived) figure."""
     out: list[Outcome] = []
-    for claim in claims(store, ticker, target=period_end):
-        reported = _reported(store, ticker, claim)
+    said = [(claim, claim_basis(claim)) for claim in claims(store, ticker, target=period_end)]
+    based = {(c.metric_key, c.target, c.span) for c, basis in said if basis}
+    for claim, basis in said:
+        if basis is None and (claim.metric_key, claim.target, claim.span) in based:
+            out.append(Outcome(claim, "cannot_judge", reason="guidance does not name its basis"))
+            continue
+        reported = _reported(store, ticker, claim, basis)
         if (
             isinstance(reported, str)
             and claim.legacy
@@ -657,26 +799,39 @@ def judge(store: KernelStore, ticker: str, period_end: str) -> list[Outcome]:
     return out
 
 
-def _reported(store: KernelStore, ticker: str, claim: Claim) -> tuple[float, int] | str:
+def _other_basis(claimed: str | None, key: str, stated: str | None) -> bool:
+    """Whether a reported figure is on another basis than the claim. A ``fin:`` line is the
+    statutory one unless it says otherwise; a company KPI carries its own definition."""
+    adjusted = bool(_bases((stated or "").replace("_", "-")) & {"non_gaap"})
+    if claimed == "non_gaap":
+        return key.startswith("fin:") and not adjusted
+    return adjusted
+
+
+def _reported(
+    store: KernelStore, ticker: str, claim: Claim, basis: str | None
+) -> tuple[float, int] | str:
     """The reported figure a claim is judged against, or why there is none."""
     prefix = SPANS.get(claim.span, "Q")
+    no_basis_match = f"no reported figure on the {basis or 'unstated'} basis"
     if claim.metric_key.startswith("calc:"):
-        formula = claim.formula or next(
-            (f for f in (*loop.FORMULAS, *calc.FORMULAS) if calc.metric_key(f) == claim.metric_key),
-            None,
-        )
-        spec = calc.formula(formula) if formula else None
-        probe_key, probe_dims = calc.member(spec.inputs[0]) if spec else ("fin:revenue", "{}")
+        formula = claim.formula or _formula_id(claim.metric_key)
+        spec = calc.formula(formula)
+        if spec is None:
+            return "no reported figure: unknown_formula"
+        probe_key, probe_dims = calc.member(spec.inputs[0])
         spans = [
             f.period_type
             for f in facts.get(store, ticker, [probe_key], periods=[claim.target]).facts
             if f.dims == probe_dims and (f.period_type or "").startswith(prefix)
         ]
-        if formula is None or not spans:
+        if not spans:
             return f"no reported {claim.span} for the period"
         got = calc.derive(store, ticker, formula, claim.target, spans[0])
         if isinstance(got, calc.Failure):
             return f"no reported figure: {got.reason}"
+        if any(_other_basis(basis, f.metric_key, f.basis) for _, f in got[1].inputs):
+            return no_basis_match
         found_unit, value, fact_id = got[1].unit, got[1].value, got[0]
     else:
         key, dims = calc.member(claim.metric_key)
@@ -687,6 +842,8 @@ def _reported(store: KernelStore, ticker: str, claim: Claim) -> tuple[float, int
         ]
         if not found:
             return f"no reported {claim.span} figure for the period"
+        if _other_basis(basis, key, found[0].basis):
+            return no_basis_match
         found_unit = calc.measure(found[0].unit, found[0].currency)
         value, fact_id = float(found[0].value or 0.0), found[0].fact_id
         if key in _OUTFLOW_METRICS and claim.low > 0 and value < 0:
@@ -713,6 +870,7 @@ def evidence(outcomes: Sequence[Outcome]) -> list[dict[str, Any]]:
             "low": o.claim.low,
             "high": o.claim.high,
             "unit": o.claim.unit,
+            "basis": claim_basis(o.claim),
             "quote": stating(o.claim) or None,
             "speaker": o.claim.speaker,
             "outcome": o.status,

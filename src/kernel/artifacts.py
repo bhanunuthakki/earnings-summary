@@ -343,8 +343,9 @@ def sentences(body: str) -> list[str]:
 
 _PRINTED = re.compile(r"(?<![\d.,])(\d[\d,]*(?:\.\d+)?|\.\d+)")
 _SCALE_WORD = re.compile(
-    r"[\s-]*(thousand|million|billion|trillion|percent|cent|basis point|mn|bn|tn|bps|[kmb\u00a2%])"
-    r"s?(?![a-z])",
+    rf"[\s-]*((?:mn|bn|[bm])(?=(?-i:{_ISO_CURRENCIES})\b)|"
+    r"(?:thousand|million|billion|trillion|percent|cent|basis point|mn|bn|tn|bps|[kmb\u00a2%])"
+    r"(?=s?(?![a-z])))",
     re.IGNORECASE,
 )
 _SCALES_OF = {word: {size} for word, size in _SCALE.items()} | {
