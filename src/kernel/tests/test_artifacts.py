@@ -172,6 +172,7 @@ def test_facility_generation_and_tier_ordinals_are_not_figures(store: KernelStor
         (f"Arizona Fab 2 capex reached $2 billion [p:{pid}].", "$2 billion"),
         (f"Revenue spanned 3 tiers of pricing [p:{pid}].", "3"),
         (f"Yield jumped Fab 2% on Gen 4x output [p:{pid}].", "2%"),
+        (f"The top 5 made the sale [p:{pid}].", "5"),
     ):
         fails, _ = artifacts.check(store, unsupported, require_case=False, issuer_id=1)
         assert any(

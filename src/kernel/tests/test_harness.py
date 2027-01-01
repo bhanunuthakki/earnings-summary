@@ -49,7 +49,10 @@ def _said(text: str, model: str = "ollama:qwen3.8:27b") -> llm.Completion:
     return llm.Completion(text, model, transport=llm.OLLAMA_TRANSPORT, elapsed_ms=5, cost_usd=0.0)
 
 
-def test_ollama_complete_parses_chat_and_strips_think() -> None:
+@pytest.mark.parametrize(
+    "thinking", ["<think>internal</think>\n", "internal, a `</think>` tag\n</think>\n\n", ""]
+)
+def test_ollama_complete_parses_chat_and_strips_think(thinking: str) -> None:
     seen: dict[str, Any] = {}
 
     def fake_post(url: str, *, json: dict[str, Any], timeout: int, **_: Any) -> _FakeResponse:
@@ -59,7 +62,7 @@ def test_ollama_complete_parses_chat_and_strips_think() -> None:
             {
                 "message": {
                     "role": "assistant",
-                    "content": "<think>internal</think>\nRevenue was $1,250M [f:1].",
+                    "content": thinking + "Revenue was $1,250M [f:1].",
                 },
                 "prompt_eval_count": 120,
                 "eval_count": 18,

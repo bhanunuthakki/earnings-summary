@@ -94,7 +94,7 @@ from kernel import calc, dcf, facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v21"  # v21: named facility, generation and tier ordinals (Fab 2, Gen 4, Tier 1) are not figures; v20: parenthesized negative percents, prose dates, hyphenated scales, percentile series metadata, split scale headings, negative estimate ranges, tightened prose/absence checks; v19: currency-qualified/bare scale headings and Kpcs, split-chunk scale carry-over, process-node/wafer specs (2-nanometer, 12-inch) are not figures; v18: {f:<id>} tokens written out by code; only a currency straight against a figure is read, and no label is corrected; v17: a text about one issuer cites no fact of another; v16: a figure's currency label is held against its fact's currency; a DCF run's implied growth; v15: a DCF run's own assumptions, estimates marked [e:<kind>@<period>], forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v22"  # v22: the name of a concentration measure (top-1 weight) is not a figure; v21: named facility, generation and tier ordinals (Fab 2, Gen 4, Tier 1) are not figures; v20: parenthesized negative percents, prose dates, hyphenated scales, percentile series metadata, split scale headings, negative estimate ranges, tightened prose/absence checks; v19: currency-qualified/bare scale headings and Kpcs, split-chunk scale carry-over, process-node/wafer specs (2-nanometer, 12-inch) are not figures; v18: {f:<id>} tokens written out by code; only a currency straight against a figure is read, and no label is corrected; v17: a text about one issuer cites no fact of another; v16: a figure's currency label is held against its fact's currency; a DCF run's implied growth; v15: a DCF run's own assumptions, estimates marked [e:<kind>@<period>], forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 ISSUER_MISMATCH = "issuer_mismatch"
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _ESTIMATE = re.compile(r"\[e:([^\]]*)\]")  # names no source: the figure before it is an estimate
@@ -149,9 +149,11 @@ _TECH_SPEC = re.compile(
     re.IGNORECASE,
 )
 # Named facility, generation and tier ordinals ("Fab 2", "Fab 18B", "Gen 4", "Gen4", "Tier 1")
+# and the name of a concentration measure ("top-1 weight")
 # are names, not financial figures; "2 fabs", "3 tiers" and "$2 billion" still require support.
 _NAMED_ORDINAL = re.compile(
-    r"\b(?:Fab[-\u2011\s]+\d+(?-i:[A-Z])?|Gen[-\u2011\s]*\d+|Tier[-\u2011\s]+[123])\b"
+    r"\b(?:Fab[-\u2011\s]+\d+(?-i:[A-Z])?|Gen[-\u2011\s]*\d+|Tier[-\u2011\s]+[123]"
+    r"|Top[-\u2011\s]?\d{1,2}(?=\s+(?:weight|holding|position|name|share|concentration)))\b"
     rf"(?![.,]\d|\s?(?!(?i:pp&?e|m&a|b2b|x[a-z]))(?i:{_UNIT}|points?))",
     re.IGNORECASE,
 )
