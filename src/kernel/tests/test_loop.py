@@ -672,7 +672,7 @@ def test_daily_reread_resumes_after_budget_and_records_failures(
             raise ValueError("bad release")
         if ticker == "AAA" and version[0] == "v1":
             clock[0] += 300
-        return {"counts": {"add": 1}, "held": held, "tables": 0}
+        return {"counts": {"add": 1}, "held": held, "tables": 0, "unread": []}
 
     def scaled(*_: object) -> dict[str, Any]:
         calls.append("scale")

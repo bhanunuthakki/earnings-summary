@@ -123,6 +123,7 @@ class Figure(NamedTuple):
     kind: str | None
     unit: str | None
     value: float
+    computed: bool = False  # from two filed figures, so it carries the rounding of both
 
 
 class _Reading(NamedTuple):
@@ -287,17 +288,20 @@ def span(kind: str | None) -> str:
 
 def _off_filing(reading: _Reading, filed: Sequence[Figure]) -> bool | None:
     """Whether the figure differs from every one the issuer filed with the SEC for its period, by
-    more than 0.5% and its own rounding. None when none is filed."""
+    more than 0.5% and its rounding. None when none is filed."""
     line, _, _, cell, end, kind, value, scale, currency = reading
     unit = currency if line.unit in _MONEY else line.unit
     held = [
-        f.value
+        f
         for f in filed
         if (f.metric, f.unit, span(f.kind)) == (line.metric, unit, span(kind))
         and same_quarter(f.end, end)
     ]
     step = scale * printed_step(cell.raw)
-    off = (abs(value - v) > max(0.005 * abs(v), 0.51 * step) for v in held)
+    off = (
+        abs(value - f.value) > max(0.005 * abs(f.value), (1.51 if f.computed else 0.51) * step)
+        for f in held
+    )
     return all(off) if held else None
 
 

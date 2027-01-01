@@ -1381,13 +1381,37 @@ def test_repair_holds_two_new_figures_that_contradict_each_other(tmp_path: Path)
     assert got["counts"] == {} and [h["action"] for h in got["held"]] == ["add", "add"]
 
 
-def test_a_quarter_worked_out_here_is_not_a_filed_figure(tmp_path: Path) -> None:
-    """A year less three rounded quarters is 1% off the quarter the release states."""
+def test_repair_keeps_the_copy_a_write_up_cites_and_names_a_missing_file(tmp_path: Path) -> None:
     store = KernelStore.create(tmp_path / "k.db")
     header = "Three Months Ended September 30, 2026"
-    doc = _keep_release(store, "release", _page("Results", header, "Net income | 33,000"))
+    doc = _keep_release(store, "release", _page("Results", header, "Total revenue | 90,000"))
+    _repair_revenue(store, doc, 90e6)
+    cited = _repair_revenue(store, doc, 90e6)
+    store.insert_one("artifacts", {
+        "issuer_id": 1, "kind": "readout", "period_end": "2026-09-30", "input_sha256": "x",
+        "model": "m", "prompt_version": "v", "body_md": f"Revenue was $90 million [f:{cited}].",
+        "citations_json": "[]", "verification": "passed",
+        "created_at": "2026-10-01T00:00:00+00:00",
+    })  # fmt: skip
+    store.commit()
+    (change,) = extract.repair_facts(store, "ACME", releases_only=True)["changes"]
+    assert change["action"] == "double" and change["old_fact_id"] != cited
+    (sha,) = store.conn.execute("SELECT sha256 FROM documents WHERE id = ?", (doc,)).fetchone()
+    store.blob(str(sha)).unlink()
+    assert extract.repair_facts(store, "ACME", releases_only=True)["unread"] == [doc]
+
+
+@pytest.mark.parametrize(("printed", "kept"), [("33", True), ("25", False)])
+def test_a_quarter_computed_from_filings_allows_only_their_rounding(
+    tmp_path: Path, printed: str, kept: bool
+) -> None:
+    """A year less nine months, each in millions, can be 1 off the quarter a release states."""
+    store = KernelStore.create(tmp_path / "k.db")
+    header = "Three Months Ended September 30, 2026"
+    page = _page("Results", header, f"Net income | {printed}", unit="USD in millions")
+    doc = _keep_release(store, "release", page)
     metric = "fin:net_income"
-    _repair_revenue(store, doc, 33e6, metric_key=metric)
+    _repair_revenue(store, doc, float(printed) * 1e6, metric_key=metric)
     _repair_revenue(
         store,
         doc,
@@ -1398,7 +1422,7 @@ def test_a_quarter_worked_out_here_is_not_a_filed_figure(tmp_path: Path) -> None
     )
     store.commit()
     got = extract.repair_facts(store, "ACME", releases_only=True)
-    assert got["counts"] == {} and got["held"] == []
+    assert got["counts"] == ({} if kept else {"demote": 1}) and got["held"] == []
 
 
 def test_repair_keeps_each_documents_figure_and_supersedes_only_its_double(tmp_path: Path) -> None:

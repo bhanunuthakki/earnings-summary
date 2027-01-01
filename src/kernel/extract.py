@@ -874,13 +874,15 @@ def _stored_figures(store: KernelStore, ticker: str, issuer_id: int) -> _Stored:
     filed = [
         release.Figure(
             row["metric_key"], row["period_end"], row["period_type"],
-            row["currency"] or row["unit"], row["value"],
+            row["currency"] or row["unit"], row["value"], row["kind"] != "reported",
         )
-        for row in {  # filed, not computed here; a later snapshot holds the restated figure
+        for row in {  # a filed figure before a computed one, then the later snapshot's
             _repair_slot(row): row
-            for row in store.release_facts(issuer_id, (COMPANYFACTS_EXTRACTOR,))
+            for row in sorted(
+                store.release_facts(issuer_id, (COMPANYFACTS_EXTRACTOR,)),
+                key=lambda row: (row["kind"] == "reported", int(row["id"])),
+            )
             if row["status"] == "admitted"
-            and row["kind"] == "reported"
             and row["value"] is not None
             and (row["dims_json"] or "{}") == "{}"
         }.values()
@@ -1314,6 +1316,7 @@ def repair_facts(
 
     recut: dict[int, str] = {}
     unkept: dict[int, dict[int, tables.Table]] = {}
+    unread: list[int] = []
     beside = _stored_figures(store, canonical, issuer_id)
     for doc in store.documents(issuer_id=issuer_id, kinds=sorted(RELEASE_KINDS)):
         if doc["bytes_status"] != "copied":
@@ -1321,7 +1324,9 @@ def repair_facts(
         if releases_only and not store.document_has_content(int(doc["id"])):
             continue  # leave the first extraction, including passages, to ``document``
         read = _fresh_release_rows(store, doc, canonical, issuer_id, fye_month, beside)
-        if read is not None:
+        if read is None:
+            unread.append(int(doc["id"]))
+        else:
             rows, cells, unkept[int(doc["id"])] = read
             recut |= cells
             for ext in _REPAIR_RELEASES:
@@ -1343,6 +1348,7 @@ def repair_facts(
                 proposed[metric, *rest].append((end, float(row["value"]), int(row["document_id"])))
     occupied: set[tuple[int | None, _RepairSlot]] = set()
     picked, rejected = facts.owner_decisions(store, issuer_id)
+    cited = store.cited_facts(issuer_id)
     home = issuers.currency(canonical)
     for row in store.release_facts(issuer_id, (*_REPAIR_RELEASES, COMPANYFACTS_EXTRACTOR)):
         if row["status"] != "admitted":
@@ -1437,7 +1443,9 @@ def repair_facts(
                 and _same_repair_value(old["value"], new["value"])
             ):
                 stored.add(slot)
-        for old in sorted(old_rows, key=lambda row: int(row["id"]) not in picked):
+        for old in sorted(  # of two copies, the one the owner picked or a write-up cites stays
+            old_rows, key=lambda row: (int(row["id"]) not in picked, int(row["id"]) not in cited)
+        ):
             slot = _repair_slot(old)
             if int(old["id"]) in rejected:
                 stored.add(slot)  # the owner's decision stands on this row
@@ -1530,6 +1538,7 @@ def repair_facts(
         "tables": len(recut),
         "changes": changes,
         "held": held,
+        "unread": unread,
     }
 
 

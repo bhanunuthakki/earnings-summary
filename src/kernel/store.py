@@ -814,6 +814,13 @@ class KernelStore:
             (issuer_id, *extractors),
         ).fetchall()
 
+    def cited_facts(self, issuer_id: int) -> set[int]:
+        """The facts an issuer's saved write-ups cite."""
+        rows = self.conn.execute(
+            "SELECT body_md FROM artifacts WHERE issuer_id = ?", (issuer_id,)
+        ).fetchall()
+        return {int(i) for row in rows for i in re.findall(r"\[f:(\d+)", str(row[0]))}
+
     def fiscal_year_end_month(self, issuer_id: int) -> int:
         """Month the fiscal year ends (``fiscal_year_end`` is SEC's ``MMDD``); December if unknown."""
         return self.stated_fiscal_year_end_month(issuer_id) or 12

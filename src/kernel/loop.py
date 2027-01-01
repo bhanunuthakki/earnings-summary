@@ -1736,6 +1736,9 @@ def release_reread(
             got = extract.repair_facts(store, ticker, apply=True, releases_only=True)
             detail.update(counts=got["counts"], held=got["held"], tables=got["tables"])
             read[ticker] = {**got["counts"], "held": len(got["held"]), "tables": got["tables"]}
+            if got["unread"]:  # looked at again tomorrow
+                failed[ticker] = f"stored file missing: documents {got['unread'][:5]}"
+                detail["reason"] = failed[ticker]
         except Exception as error:
             failed[ticker] = _failure(store, error)
             detail["reason"] = failed[ticker]
