@@ -429,7 +429,8 @@ def _semantic_readout_payload(bundle: Mapping[str, Any]) -> dict[str, Any]:
             [s["kind"], s.get("period_end"), s.get("sha256")] for s in bundle["sources"]
         ),
         "claims_due": ordered(
-            [c.get(k) for k in claim_fields] for c in bundle.get("claims_due", ())
+            [c.get(k) for k in claim_fields] + ([c["basis"]] if c.get("basis") else [])
+            for c in bundle.get("claims_due", ())
         ),
     }
 

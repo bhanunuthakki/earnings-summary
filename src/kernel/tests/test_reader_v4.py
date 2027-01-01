@@ -1322,7 +1322,10 @@ def test_guidance_the_loop_extracts_is_the_guidance_shown(
 ) -> None:
     """The real writer, not a hand-made row, so its key, label and bounds cannot drift apart
     from the reader's. Metrics with a longer history do not push the guidance off the page."""
-    told = "For the full year we expect revenue between $5.1 billion and $5.3 billion."
+    told = (
+        "For the full year we expect GAAP revenue between $5.1 billion and $5.3 billion "
+        "and adjusted revenue between $5.5 billion and $5.8 billion."
+    )
     store.begin()
     store.insert_rows(
         "passages",
@@ -1337,18 +1340,26 @@ def test_guidance_the_loop_extracts_is_the_guidance_shown(
          for n, key in enumerate(lines) for i, end in enumerate(ENDS)],
     )  # fmt: skip
     store.commit()
-    answer = [{"passage_id": 60, "quote": told, "metric": "fin:revenue", "comparator": "range",
-               "low": 5.1e9, "high": 5.3e9, "unit": "USD", "span": "year",
-               "target_period_end": "2027-06-30"}]  # fmt: skip
+    gaap = {"passage_id": 60, "quote": told, "measure": "GAAP revenue", "basis": "gaap",
+            "metric": "fin:revenue", "comparator": "range",
+            "low": 5.1e9, "high": 5.3e9, "unit": "USD", "span": "year",
+            "target_period_end": "2027-06-30"}  # fmt: skip
+    adjusted = gaap | {
+        "measure": "adjusted revenue",
+        "basis": "non_gaap",
+        "low": 5.5e9,
+        "high": 5.8e9,
+    }
     done = commitments.extract(
-        store, "ACME", "2026-09-30", lambda _: json.dumps(answer), model="test"
+        store, "ACME", "2026-09-30", lambda _: json.dumps([gaap, adjusted]), model="test"
     )
-    assert done["admitted"] == 1, done
-    row, copied = _hits(reader_v4.explorer(store, tmp_path / "holdings", "revenue"))[
-        ("Guidance", "Revenue")
-    ]
+    assert done["admitted"] == 2, done
+    page = reader_v4.explorer(store, tmp_path / "holdings", "revenue")
+    row, copied = _hits(page)[("Guidance", "Revenue")]
     for text in (row, copied):
-        assert "between 5.10B and 5.30B USD" in text and "for the year to Jun 30, 2027" in text
+        assert "between 5.10B and 5.30B USD (GAAP)" in text
+        assert "between 5.50B and 5.80B USD (non-GAAP)" in text
+        assert "for the year to Jun 30, 2027" in text
 
 
 def test_a_bound_on_a_reported_quarter_is_a_kpi_and_not_guidance(base: str) -> None:
