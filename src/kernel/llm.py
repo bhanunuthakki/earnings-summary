@@ -182,6 +182,10 @@ _PAUSES = {
 }
 
 
+# Factory could not give the model asked for, so ``claude -p`` is asked next.
+_DROID_SKIPS = {"model_unavailable", "tools_unverified", "model_substituted"}
+
+
 def deferrable(error: LLMError) -> bool:
     """Whether an eval waits for its next pass instead of failing: a subscription limit, or an
     Antigravity that is signed out or not installed. A metered call never pauses an eval."""
@@ -403,7 +407,7 @@ def _claude_complete(
                 ),
             )
         except LLMError as error:
-            if not (deferrable(error) or error.reason in {"model_unavailable", "tools_unverified"}):
+            if not (deferrable(error) or error.reason in _DROID_SKIPS):
                 raise
             primary_error = f"{error.transport}:{error.reason}"
     try:
@@ -986,11 +990,14 @@ def droid_complete(
             raise fail(_droid_reason(seen, default))
         if not isinstance(result, str) or not result.strip():
             raise fail("bad_output")
+        served = _droid_answered(body, base_model)
+        if not served.startswith(base_model):  # Factory may route a call to another model
+            raise fail("model_substituted")
         usage = body.get("usage")
         tokens = cast("dict[str, Any]", usage) if isinstance(usage, dict) else {}
         return Completion(
             result.strip(),
-            _droid_answered(body, base_model),
+            served,
             transport=FACTORY_TRANSPORT,
             elapsed_ms=elapsed_ms,
             input_tokens=_num(tokens.get("input_tokens")),

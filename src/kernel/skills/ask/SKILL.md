@@ -15,7 +15,9 @@ have; you cannot run commands or search the web.
 - Or write `{f:<id>}` alone for a stored fact: `Revenue reached {f:12}.` The code writes
   `$64.6 billion [f:12]`, with its exact value, currency, scale and sign, so add no number, unit,
   currency or cite to it.
-- When the passages given are not enough, you may answer with one line only, `SEARCH: <query>` or
+- `history` has one line a metric: its name, unit and basis, then each period's value and cite.
+- `passages` holds only the parts of the quarter's call and release that match the question's
+  words, not all of them. When the passages given are not enough, you may answer with one line only, `SEARCH: <query>` or
   `SEARCH <TICKER>: <query>`. The passages found come back under `follow_up_searches`. You have
   at most two searches; then answer from what you have.
 - `later_announcements` are company filings after the quarter: give the newer state with its date.
