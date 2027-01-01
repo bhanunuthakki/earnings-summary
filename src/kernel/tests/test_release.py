@@ -1381,6 +1381,49 @@ def test_repair_holds_two_new_figures_that_contradict_each_other(tmp_path: Path)
     assert got["counts"] == {} and [h["action"] for h in got["held"]] == ["add", "add"]
 
 
+def test_repair_does_not_bring_back_a_figure_the_owner_rejected(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    header = "Three Months Ended September 30, 2026"
+    doc = _keep_release(store, "release", _page("Results", header, "Total revenue | 90,000"))
+    fact = _repair_revenue(store, doc, 90e6, status="candidate")
+    store.commit()
+    facts.override(store, fact, "reject", "not the company's revenue")
+    got = extract.repair_facts(store, "ACME", apply=True)
+    assert got["counts"] == {} and got["held"] == []
+
+
+def test_repair_works_out_a_saved_calculation_again(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    header = "Three Months Ended September 30, 2026"
+    page = _page("Results", header, "Total revenue | 90,500", "Net income | 30,000")
+    doc = _keep_release(store, "release", page)
+    _repair_revenue(store, doc, 90e6)
+    _repair_revenue(store, doc, 30e6, metric_key="fin:net_income")
+    store.commit()
+    before = calc.derive(store, "ACME", "net_margin@1", REPAIR_END, "Q3")
+    assert not isinstance(before, calc.Failure)
+    assert extract.repair_facts(store, "ACME", apply=True)["counts"] == {"replace": 1}
+    (fact,) = facts.get(store, "ACME", ["calc:net_margin"]).facts
+    assert fact.fact_id != before[0] and fact.value == pytest.approx(100 * 30 / 90.5)
+
+
+def test_a_new_table_does_not_hide_the_one_it_moved_down(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    header = "Three Months Ended September 30, 2026"
+    first = _page("Results", header, "Total revenue | 90,000")
+    doc = _keep_release(store, "release", _page("Income", header, "Net income | 30,000") + first)
+    _, table = tables.parse(first + first, fye_month=12)
+    moved = store.insert_one("passages", {
+        "document_id": doc, "kind": "table", "text": table.text(), "cells_json": "[]",
+        "locator_json": json.dumps({"table": 0, "source": "html", "current": True}),
+    })  # fmt: skip
+    _repair_revenue(store, doc, 90e6, passage_id=moved)
+    store.commit()
+    assert extract.repair_facts(store, "ACME", apply=True)["counts"] == {"add": 1}
+    assert len(store.passages(document_id=doc)) == 2
+    assert moved not in extract.replaced_tables(store, doc)
+
+
 def test_repair_keeps_the_copy_a_write_up_cites_and_names_a_missing_file(tmp_path: Path) -> None:
     store = KernelStore.create(tmp_path / "k.db")
     header = "Three Months Ended September 30, 2026"

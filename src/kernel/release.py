@@ -286,6 +286,11 @@ def span(kind: str | None) -> str:
     return "Q" if kind in {"Q1", "Q2", "Q3", "Q4"} else str(kind or "")
 
 
+def _filed_step(value: float) -> float:
+    """The unit a filed figure was rounded to, as its zeros show it."""
+    return next((unit for unit in (1e6, 1e3) if value % unit == 0), 0.0)
+
+
 def _off_filing(reading: _Reading, filed: Sequence[Figure]) -> bool | None:
     """Whether the figure differs from every one the issuer filed with the SEC for its period, by
     more than 0.5% and its rounding. None when none is filed."""
@@ -299,7 +304,8 @@ def _off_filing(reading: _Reading, filed: Sequence[Figure]) -> bool | None:
     ]
     step = scale * printed_step(cell.raw)
     off = (
-        abs(value - f.value) > max(0.005 * abs(f.value), (1.51 if f.computed else 0.51) * step)
+        abs(value - f.value)
+        > max(0.005 * abs(f.value), 0.51 * step + (_filed_step(f.value) if f.computed else 0))
         for f in held
     )
     return all(off) if held else None

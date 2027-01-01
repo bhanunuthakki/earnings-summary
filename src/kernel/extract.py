@@ -864,6 +864,7 @@ def _release_facts(
 
 
 def _stored_figures(store: KernelStore, ticker: str, issuer_id: int) -> _Stored:
+    ends = store.fiscal_ends(issuer_id)
     known = [  # a derived Q4 comes from a stored year, so it is no check on a year
         release.Figure(fact.metric_key, fact.period_end, fact.period_type, fact.unit, fact.value)
         for fact in facts.get(store, ticker, release.CHECK_METRICS).facts
@@ -877,7 +878,7 @@ def _stored_figures(store: KernelStore, ticker: str, issuer_id: int) -> _Stored:
             row["currency"] or row["unit"], row["value"], row["kind"] != "reported",
         )
         for row in {  # a filed figure before a computed one, then the later snapshot's
-            _repair_slot(row): row
+            _repair_slot({**row, "period_end": facts.canonical_end(ends, row["period_end"][:10])}): row
             for row in sorted(
                 store.release_facts(issuer_id, (COMPANYFACTS_EXTRACTOR,)),
                 key=lambda row: (row["kind"] == "reported", int(row["id"])),
@@ -887,7 +888,7 @@ def _stored_figures(store: KernelStore, ticker: str, issuer_id: int) -> _Stored:
             and (row["dims_json"] or "{}") == "{}"
         }.values()
     ]  # fmt: skip
-    return _Stored(store.fiscal_ends(issuer_id), known, filed)
+    return _Stored(ends, known, filed)
 
 
 def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
@@ -1091,13 +1092,17 @@ def reread_release(store: KernelStore, document_id: int) -> int:
     return len(added) + len(split)
 
 
+_Unkept = dict[int, tuple[tables.Table, list[int]]]
+
+
 def _fresh_release_rows(
     store: KernelStore, doc: sqlite3.Row, ticker: str, issuer_id: int, fye_month: int,
     beside: _Stored,
-) -> tuple[list[dict[str, Any]], dict[int, str], dict[int, tables.Table]] | None:  # fmt: skip
+) -> tuple[list[dict[str, Any]], dict[int, str], _Unkept] | None:  # fmt: skip
     """The facts a kept release gives now, the cells of each kept table whose text is the same
     but whose cells are read differently, such as one whose scale was not seen before, and the
-    tables with no kept passage, by the stand-in id (below 0) their facts carry."""
+    tables with no kept passage, by the stand-in id (below 0) their facts carry, each with the
+    earlier parse it takes the place of."""
     blob = store.blob(str(doc["sha256"])) if doc["sha256"] else None
     if blob is None or not blob.is_file():
         return None
@@ -1116,10 +1121,11 @@ def _fresh_release_rows(
         and isinstance(idx := json.loads(row["locator_json"] or "{}").get("table"), int)
     }
     stored = {int(row["id"]): row for row in kept}
+    by_text = {str(stored[pid]["text"]): pid for pid in by_idx.values()}
     table_ids = [
         pid
         if (pid := by_idx.get(table.index)) and stored[pid]["text"] == table.text()
-        else -1 - table.index
+        else by_text.get(table.text(), -1 - table.index)
         for table in found
     ]
     recut = {
@@ -1134,7 +1140,11 @@ def _fresh_release_rows(
         found, table_ids, ticker=ticker, issuer_id=issuer_id, document_id=int(doc["id"]),
         captured_at=str(doc["fetched_at"]), fye_month=fye_month,
     )  # fmt: skip
-    unkept = {pid: table for pid, table in zip(table_ids, found, strict=True) if pid < 0}
+    unkept = {
+        pid: (table, [old] if (old := by_idx.get(table.index)) and old not in table_ids else [])
+        for pid, table in zip(table_ids, found, strict=True)
+        if pid < 0
+    }
     return rows, recut, unkept
 
 
@@ -1229,6 +1239,7 @@ def _refresh_repair_derivations(
             facts.same_quarter(end, e) for e in added.get((metric, dims, span, currency), ())
         )
 
+    stale: list[sqlite3.Row] = []
     # An added figure can displace another document's input without superseding it.
     changed = retired | {
         int(row["id"])
@@ -1252,38 +1263,39 @@ def _refresh_repair_derivations(
             fact_id = int(row["id"])
             store.supersede_fact(fact_id, "reextracted_input")
             changed.add(fact_id)
+            if row["extractor"] == calc.EXTRACTOR:
+                stale.append(row)
     release.derive_quarters(store, issuer_id, fye_month)
     if split:
         segments.derive(store, issuer_id)
         segments.record_breaks(store, issuer_id)
+    for row in stale:  # worked out again from the corrected figures, where they still allow it
+        calc.derive(
+            store, store.ticker(issuer_id), str(row["metric_def_version"]),
+            str(row["period_end"])[:10], row["period_type"],
+            currency=json.loads(row["dims_json"] or "{}").get("currency"),
+        )  # fmt: skip
 
 
 def _keep_tables(
     store: KernelStore,
     rows: Sequence[dict[str, Any]],
-    unkept: Mapping[int, dict[int, tables.Table]],
+    unkept: Mapping[int, _Unkept],
 ) -> None:
     """Give each fact read from a table with no kept passage its source: the table is kept now,
-    in place of the earlier parse at its index."""
+    in place of the earlier parse of it."""
     for document_id in {
         int(row["document_id"]) for row in rows if (row.get("passage_id") or 0) < 0
     }:
         kept = store.passages(document_id=document_id)
-        gone = replaced_tables(store, document_id)
         mine = [row for row in rows if row["document_id"] == document_id]
         ids: dict[int, int] = {}
         for stand_in in sorted(
             {row["passage_id"] for row in mine if (row.get("passage_id") or 0) < 0}
         ):
-            table = unkept[document_id][stand_in]
-            stale = [
-                int(row["id"])
-                for row in kept
-                if row["kind"] == "table"
-                and int(row["id"]) not in gone
-                and json.loads(row["locator_json"] or "{}").get("table") == table.index
-            ]
-            ids[stand_in] = _insert_table_passage(store, document_id, table, stale)
+            ids[stand_in] = _insert_table_passage(
+                store, document_id, *unkept[document_id][stand_in]
+            )
         store.index_passages(document_id, after=max((int(row["id"]) for row in kept), default=0))
         for row in mine:
             if row.get("passage_id") in ids:
@@ -1315,7 +1327,7 @@ def repair_facts(
                     break
 
     recut: dict[int, str] = {}
-    unkept: dict[int, dict[int, tables.Table]] = {}
+    unkept: dict[int, _Unkept] = {}
     unread: list[int] = []
     beside = _stored_figures(store, canonical, issuer_id)
     for doc in store.documents(issuer_id=issuer_id, kinds=sorted(RELEASE_KINDS)):
@@ -1349,6 +1361,7 @@ def repair_facts(
     occupied: set[tuple[int | None, _RepairSlot]] = set()
     picked, rejected = facts.owner_decisions(store, issuer_id)
     cited = store.cited_facts(issuer_id)
+    refused = {(_repair_slot(row), row["value"]) for row in store.facts_by_id(sorted(rejected))}
     home = issuers.currency(canonical)
     for row in store.release_facts(issuer_id, (*_REPAIR_RELEASES, COMPANYFACTS_EXTRACTOR)):
         if row["status"] != "admitted":
@@ -1426,7 +1439,7 @@ def repair_facts(
         found: dict[_RepairSlot, dict[str, Any]] = {}
         candidates: dict[_RepairSlot, dict[str, Any]] = {}
         for row in reads or []:
-            if row["status"] == "admitted":
+            if row["status"] == "admitted" and (_repair_slot(row), row["value"]) not in refused:
                 found.setdefault(_repair_slot(row), row)
             elif row["status"] == "candidate":
                 candidates.setdefault(_repair_slot(row), row)
@@ -1443,7 +1456,7 @@ def repair_facts(
                 and _same_repair_value(old["value"], new["value"])
             ):
                 stored.add(slot)
-        for old in sorted(  # of two copies, the one the owner picked or a write-up cites stays
+        for old in sorted(  # of two copies, one the owner picked or a write-up cites stays
             old_rows, key=lambda row: (int(row["id"]) not in picked, int(row["id"]) not in cited)
         ):
             slot = _repair_slot(old)
@@ -1451,6 +1464,8 @@ def repair_facts(
                 stored.add(slot)  # the owner's decision stands on this row
                 continue
             key = (slot, old["period_type"], old["unit"], old["value"])
+            if key in seen and int(old["id"]) in cited:
+                continue
             if ext != COMPANYFACTS_EXTRACTOR and key in seen:
                 plan("double", old, None)
                 continue
@@ -1486,10 +1501,17 @@ def repair_facts(
             survivors[metric, dims, span].append((end, row["value"], currency))
         for old, candidate in removals:
             metric, end, dims, span, currency = _repair_slot(old)
+            filed = structured.get((metric, span, currency), ())
             survives = any(
                 _same_repair_value(old["value"], value)
                 and facts.same_quarter(end, at)
-                and kept in {currency, home}  # a figure once misread in another currency
+                and (
+                    kept == currency
+                    or (
+                        kept == home  # a figure once misread in another currency
+                        and not any(_same_repair_value(old["value"], v) for _, v in filed)
+                    )
+                )
                 for at, value, kept in survivors[metric, dims, span]
             )
             plan("demote" if candidate else "withdraw", old, candidate, survives=survives)

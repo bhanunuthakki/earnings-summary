@@ -1939,7 +1939,7 @@ def daily(
         finished.remove(RELEASE_REREAD)
     if complete and ("scale" not in done or attempted):
         attempt("scale", scanned)
-    if complete and ("ratios" not in done or attempted):  # after scale marks
+    if complete and ("ratios" not in done or "scale" in finished):  # after scale marks
         attempt("ratios", rated)
     if "guards" not in done:  # in code, no LLM: the thesis guards that cannot fire
         attempt("guards", lambda: (guards.record(store, covered(store, root), root), True))
