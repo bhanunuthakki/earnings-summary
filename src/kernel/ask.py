@@ -241,6 +241,13 @@ def _answer(reply: str) -> str:
     return reply.strip()
 
 
+def purpose(store: KernelStore, ticker: str, conversation_id: int | None = None) -> str:
+    """What ``harness.ROUTES`` calls this question: one about the whole portfolio shows what the
+    owner holds, and a conversation keeps the subject it began with."""
+    scope, _ = history(store, conversation_id)
+    return "portfolio" if (scope or ticker).upper() == PORTFOLIO else "ask"
+
+
 def ask(
     store: KernelStore,
     ticker: str,

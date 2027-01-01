@@ -4,7 +4,7 @@ Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``decisions
 ``passages``, ``save``, ``roster``, ``commitments``, ``prebrief``, ``ask``, ``ask-eval``, ``serve``,
 ``market``, ``value``, ``dcf``, ``portfolio``, ``research``, ``feeds``, ``backup``,
 ``restore``, ``drill``, ``offsite``, ``decrypt``, ``migrate``, ``doctor``; and from ``lens_cli``: ``lens``, ``respond``,
-``tenets``, ``eval``; from ``chain``: ``chain``; and from ``review``: ``review``.
+``tenets``, ``eval``; from ``chain``: ``chain``; from ``review``: ``review``; and from ``harness``: ``harness``.
 """
 
 from __future__ import annotations
@@ -40,6 +40,7 @@ from kernel import (
     facts,
     gdrive,
     guards,
+    harness,
     insiders,
     ir_docs,
     journal,
@@ -448,6 +449,7 @@ def _command(argv: list[str] | None) -> int:
     lens_cli.register(commands)
     chain.register(commands)
     review.register(commands)
+    harness.register(commands)
     args = parser.parse_args(argv)
     if args.command == "decisions":
         return decisions.run(args)
@@ -457,6 +459,8 @@ def _command(argv: list[str] | None) -> int:
         return chain.run(args)
     if args.command == "review":
         return review.run(args)
+    if args.command == "harness":
+        return harness.run(args)
 
     if args.command in {"backup", "migrate"}:
         store = KernelStore.open(args.db, any_version=True)
@@ -727,7 +731,9 @@ def _command(argv: list[str] | None) -> int:
             print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
             return 4
         store = KernelStore.open(args.db)
-        written = llm.writer(store, "ask")
+        asked_in = args.conversation if args.command == "ask" else None
+        about = (args.ticker or "") if args.command == "ask" else ""
+        written = llm.writer(store, ask.purpose(store, about, asked_in))
 
         def answer_writer(prompt: str) -> str:
             return written(prompt, (args.ticker or "ask") if args.command == "ask" else "ask-eval")
@@ -765,7 +771,7 @@ def _command(argv: list[str] | None) -> int:
         ) -> int | None:
             if loop.in_protected_window():
                 raise ValueError(loop.PROTECTED)
-            written = llm.writer(store, "ask")
+            written = llm.writer(store, ask.purpose(store, ticker, conversation))
             try:
                 got = ask.ask(
                     store,

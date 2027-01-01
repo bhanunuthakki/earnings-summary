@@ -91,8 +91,8 @@ def register(commands: Any) -> None:
     )
     trial.add_argument(
         "--candidate",
-        help="run: the model to test (gemini-* uses the Antigravity subscription, or the metered "
-        "API with --spend-cap)",
+        help="run: the model to test (ollama:<tag> runs locally, gemini-* uses the Antigravity "
+        "subscription, or the metered API with --spend-cap)",
     )
     trial.add_argument(
         "--spend-cap",
@@ -152,6 +152,14 @@ def _blocked(args: argparse.Namespace) -> bool:
     if verbs is not None and getattr(args, "verb", None) not in verbs:
         return False
     if args.command == "eval" and args.verb in {"style", "decisions"} and not args.grade:
+        return False
+    if (
+        args.command == "eval"
+        and args.verb == "decisions"
+        and args.grade
+        and args.judge
+        and llm.is_ollama(str(args.judge))
+    ):
         return False
     if args.command == "eval" and args.verb == "dcf" and args.accept_p1 is not None:
         return False
