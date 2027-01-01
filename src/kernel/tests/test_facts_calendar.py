@@ -822,7 +822,7 @@ def test_repair_facts_applies_mixed_extractor_replacements_atomically(tmp_path: 
                 "period_end": "2025-03-31",
                 "period_type": "Q1",
                 "dims_json": "{}",
-                "value": 70_500_000.0,
+                "value": 71_000.0,
                 "unit": "USD",
                 "currency": "USD",
                 "kind": "reported",

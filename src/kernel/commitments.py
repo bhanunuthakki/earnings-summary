@@ -29,13 +29,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import artifacts, calc, facts, issuers, loop, passages, sweep, thesis
+from kernel import artifacts, calc, facts, issuers, loop, passages, release, sweep, thesis
 from kernel.issuers import kernel_ticker
 from kernel.store import KernelStore
 
 PROMPT_VERSION = "kernel-commitments@5"
 EXTRACTOR = "kernel.commitments"
-CLAIM = "claim:"
+CLAIM = release.CLAIM
 COMPARATORS = ("ge", "gt", "le", "lt", "eq", "range")
 SPANS = {"quarter": "Q", "year": "FY"}  # the reported period type a claim is judged against
 EQ_TOLERANCE = 0.05  # legacy say_do: "deliver about X" is met within 5% of X
@@ -55,7 +55,7 @@ MATERIAL = (
 )
 _LEGACY_OUTCOME = {"hit": "met", "beat": "beat", "miss": "missed"}
 # Cash-flow outflows are stored negative in `facts`, while guidance states spend positively.
-_OUTFLOW_METRICS = frozenset({"fin:capital_expenditure", "fin:common_stock_repurchased"})
+_OUTFLOW_METRICS = release.OUTFLOWS
 _TOP_OFFICER = re.compile(r"(?i)\b(?:c[ef]o|chief (?:executive|financial))\b")
 _CURRENCY = re.compile(r"[A-Z]{3}")
 _ARRAY = re.compile(r"\[\s*[{\]]")  # a JSON array of objects, or an empty one
@@ -662,15 +662,15 @@ def extract(
     return detail | {"status": "extracted"}
 
 
-def _standing(found: Sequence[tuple[Claim, bool]]) -> list[Claim]:
+def _standing(found: Sequence[tuple[Claim, int]]) -> list[Claim]:
     """The standing claim per metric, target, span, basis and currency: kernel before legacy,
-    then newest first."""
+    then newest first, and of one quarter's the words (2) before a table's row (1)."""
 
     def currency(claim: Claim) -> str | None:
         return claim.unit if claim.unit and _CURRENCY.fullmatch(claim.unit) else None
 
     kept: dict[tuple[str, str, str, str | None], list[Claim]] = {}
-    ordered = sorted(found, key=lambda f: (f[1], f[0].made, f[0].fact_id), reverse=True)
+    ordered = sorted(found, key=lambda f: (f[1] > 0, f[0].made, f[1], f[0].fact_id), reverse=True)
     for claim, _ in ordered:
         held = kept.setdefault((claim.metric_key, claim.target, claim.span, claim.basis), [])
         mine = currency(claim)
@@ -720,7 +720,7 @@ def claims(
     found = facts.get(store, ticker, keys, periods=periods or None).facts
     stored = {int(row["id"]): row for row in store.facts_by_id([f.fact_id for f in found])}
     reads = _last_reads(store, ticker) if found else {}
-    out: list[tuple[Claim, bool]] = []
+    out: list[tuple[Claim, int]] = []
     for fact in found:
         made = str(json.loads(fact.dims or "{}").get("made", ""))
         # A re-read quarter replaces its earlier claims, whatever it found. A read's own claims
@@ -748,7 +748,8 @@ def claims(
             document_id=row["document_id"],
             basis=row["basis"],
         )
-        out.append((claim, fact.extractor == EXTRACTOR))
+        rank = {EXTRACTOR: 2, release.EXTRACTOR: 1}.get(str(fact.extractor), 0)
+        out.append((claim, rank))
     kept = [claim for claim, _ in out] if every else _standing(out)
     return sorted(kept, key=lambda c: (c.target, c.made, c.metric_key))
 

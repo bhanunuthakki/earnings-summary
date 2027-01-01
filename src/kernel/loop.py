@@ -1698,27 +1698,35 @@ def done_today(store: KernelStore, today: dt.date) -> set[str]:
 def release_reread(
     store: KernelStore, tickers: Sequence[str], today: dt.date
 ) -> tuple[dict[str, Any], bool]:
-    """Apply release repairs for the current reader, at most five minutes of starts."""
+    """Read a company's kept releases again when the reader's code changes or the SEC's figures
+    for it are newer than the last read, at most five minutes of starts. Nothing else reads a
+    release twice."""
     deadline = time.monotonic() + 300
-    reader = extract.reader_version()
+    code = extract.reader_version()
     date = today.isoformat()
     latest: dict[str, str] = {}
-    tried: set[str] = set()
+    tried: set[tuple[str, str]] = set()
     for row in store.runs(RELEASE_REREAD):
         note = json.loads(row["detail_json"] or "{}")
         ticker = note["ticker"]
         if row["status"] == "ok":
             latest[ticker] = note["reader"]
-        if note["date"] == date and note["reader"] == reader:
-            tried.add(ticker)
+        if note["date"] == date:
+            tried.add((ticker, note["reader"]))
 
     read: dict[str, dict[str, int]] = {}
     failed: dict[str, str] = {}
     complete = True
     for ticker in tickers:
-        if latest.get(ticker) == reader or ticker in tried:
-            continue
         issuer_id = store.issuer_id(ticker)
+        filed = (
+            store.documents(issuer_id=issuer_id, kinds=["sec_companyfacts_snapshot"])
+            if issuer_id
+            else []
+        )
+        reader = f"{code}+{max((int(doc['id']) for doc in filed), default=0)}"
+        if latest.get(ticker) == reader or (ticker, reader) in tried:
+            continue
         if issuer_id is None or not any(
             doc["bytes_status"] == "copied"
             and doc["sha256"]
@@ -1755,7 +1763,7 @@ def release_reread(
             },
         )
         store.commit()
-    return {"reader": reader, "read": read, "failed": failed, "complete": complete}, complete
+    return {"reader": code, "read": read, "failed": failed, "complete": complete}, complete
 
 
 def core_ratios(store: KernelStore, tickers: Sequence[str], today: dt.date) -> dict[str, Any]:

@@ -707,9 +707,9 @@ def test_daily_reread_resumes_after_budget_and_records_failures(
     assert [row["status"] for row in runs] == ["ok", "failed", "ok"]
     notes = [json.loads(row["detail_json"]) for row in runs]
     assert [(note["ticker"], note["reader"]) for note in notes] == [
-        ("AAA", "v1"),
-        ("BBB", "v1"),
-        ("CCC", "v1"),
+        ("AAA", "v1+0"),
+        ("BBB", "v1+0"),
+        ("CCC", "v1+0"),
     ]
     assert notes[0]["counts"] == {"add": 1} and notes[0]["held"] == held
     assert notes[1]["counts"] == {} and notes[1]["held"] == []
@@ -721,6 +721,16 @@ def test_daily_reread_resumes_after_budget_and_records_failures(
     daily(29)  # a different local day, same successful reader
     assert calls[10:] == ["scale", "ratios"]
     assert len(store.runs("release_reread")) == 6
+
+    for ticker in ("AAA", "BBB"):  # new SEC figures: the releases are checked against them once
+        acquire.store_bytes(
+            store, ticker=ticker, source="sec_edgar", kind="sec_companyfacts_snapshot",
+            url=f"https://example.com/{ticker}.json", content=ticker.encode(), period_end=None,
+        )  # fmt: skip
+    store.set_portfolio(["AAA", "CCC", "DDD"])  # BBB is off the lists: no more work on it
+    store.commit()
+    daily(28)
+    assert calls[12:] == ["AAA", "scale", "ratios"]
     store.close()
 
 

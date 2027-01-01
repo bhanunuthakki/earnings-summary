@@ -855,6 +855,7 @@ def _release_facts(
         filed_at=filed_at, known=stored.known, filed=stored.filed,
     )  # fmt: skip
     if doc["period_end"]:
+        rows = release.with_guidance(rows, made=str(doc["period_end"])[:10])
         rows += release.facts_from_prose(
             prose, ticker=ticker, issuer_id=issuer_id, document_id=document_id,
             captured_at=captured_at, period_end=str(doc["period_end"])[:10], fye_month=fye_month,
@@ -912,7 +913,8 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
         _stored_figures(store, ticker, issuer_id),
     )  # fmt: skip
     store.ensure_metrics(release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in rows}))
-    store.insert_rows("facts", rows)
+    for ahead in (False, True):  # a claim has columns a result has not
+        store.insert_rows("facts", [r for r in rows if (r["kind"] == release.GUIDANCE) == ahead])
     derived = release.derive_quarters(store, issuer_id, fye_month)
     split = segments.table_rows(
         found, table_ids, ticker=ticker, issuer_id=issuer_id, document_id=document_id,
@@ -1173,29 +1175,27 @@ def _same_repair_value(old: Any, new: Any) -> bool:
     )
 
 
+def _agree(one: Any, other: Any) -> bool:
+    """Whether two prints of a figure differ by no more than rounding."""
+    return one is not None and other is not None and abs(one - other) <= 0.01 * abs(one)
+
+
 def _repair_hold(
     action: str,
     old: Any,
     new: Any,
     sec: Sequence[float],
-    others: Sequence[float],
     survives: bool,
     reason_code: object,
 ) -> str | None:
-    """Why a release change is not safe to apply. ``sec`` and ``others`` are the admitted figures
-    of its slot: the structured ones, and every release's."""
+    """Why a stored release figure is not to be set aside. ``sec`` holds the SEC's figures for
+    its slot."""
 
     def agrees(value: Any, reference: float) -> bool:
         return value is not None and abs(value - reference) <= 0.005 * abs(reference)
 
-    if action in {"double", "relabel"} or reason_code in _NEVER_A_RESULT:
+    if action in {"relabel", "guidance"} or reason_code in _NEVER_A_RESULT:
         return None
-    if action == "add":  # the reader itself refuses one that differs from ``sec``
-        return (
-            "another release states a different figure"
-            if not sec and others and not any(abs(new - v) <= 0.01 * abs(v) for v in others)
-            else None
-        )
     if action in {"withdraw", "demote"}:
         if survives:
             return None
@@ -1211,8 +1211,6 @@ def _repair_hold(
     if any(agrees(new, value) for value in sec):
         return None
     if old is not None and new is not None:
-        if abs(new - old) <= 0.01 * abs(old):
-            return None
         scale = False
         if old and new and (old > 0) == (new > 0):
             step = math.log(abs(new), 1000) - math.log(abs(old), 1000)
@@ -1352,17 +1350,14 @@ def repair_facts(
         structured[filed.metric, release.span(filed.kind), str(filed.unit)].append(
             (filed.end, filed.value)
         )
-    # every release's figure for a slot, as stored and as read now: (quarter end, value, document)
-    stated: dict[tuple[str, ...], list[tuple[str, float, int]]] = defaultdict(list)
+    # each release's figure for a slot as it reads now: (quarter end, value, document)
     proposed: dict[tuple[str, ...], list[tuple[str, float, int]]] = defaultdict(list)
     for (ext, _), rows in fresh.items():
         for row in rows:
             if ext != COMPANYFACTS_EXTRACTOR and row["status"] == "admitted":
                 metric, end, *rest = _repair_slot(row)
                 proposed[metric, *rest].append((end, float(row["value"]), int(row["document_id"])))
-    occupied: set[tuple[int | None, _RepairSlot]] = set()
     picked, rejected = facts.owner_decisions(store, issuer_id)
-    cited = store.cited_facts(issuer_id)
     refused = {(_repair_slot(row), row["value"]) for row in store.facts_by_id(sorted(rejected))}
     home = issuers.currency(canonical)
     for row in store.release_facts(issuer_id, (*_REPAIR_RELEASES, COMPANYFACTS_EXTRACTOR)):
@@ -1371,20 +1366,16 @@ def repair_facts(
         ext = str(row["extractor"])
         doc_id = row["document_id"] if ext != COMPANYFACTS_EXTRACTOR else None
         admitted[ext, doc_id].append(row)
-        slot = _repair_slot(row)
-        occupied.add((doc_id, slot))
-        if ext != COMPANYFACTS_EXTRACTOR and row["value"] is not None:
-            metric, end, *rest = slot
-            stated[metric, *rest].append((end, float(row["value"]), int(row["document_id"])))
 
     changes: list[dict[str, Any]] = []
     held: list[dict[str, Any]] = []
     to_apply: list[tuple[int | None, dict[str, Any] | None]] = []
     removals: list[tuple[sqlite3.Row, dict[str, Any] | None]] = []
+    additions: list[dict[str, Any]] = []
 
     def plan(
         action: str, old: sqlite3.Row | None, new: dict[str, Any] | None, *,
-        insert: bool = True, survives: bool = False,
+        insert: bool = True, survives: bool = False, why: str | None = None,
     ) -> bool:  # fmt: skip
         row = old if old is not None else new
         assert row is not None
@@ -1408,21 +1399,12 @@ def repair_facts(
         }
 
         # The snapshot is the structured source, not a second opinion on its own reread.
-        def elsewhere(
-            figures: Mapping[tuple[str, ...], list[tuple[str, float, int]]],
-        ) -> list[float]:
-            return [
-                v for e, v, source in figures.get((metric, dims, span, currency), ())
-                if source != row["document_id"] and facts.same_quarter(end, e)
-            ]  # fmt: skip
-
-        reason = None if row["extractor"] == COMPANYFACTS_EXTRACTOR else _repair_hold(
+        reason = why if old is None or row["extractor"] == COMPANYFACTS_EXTRACTOR else _repair_hold(
             action, before, after,
             [
                 v for e, v in structured[metric, span, currency]
                 if dims == "{}" and facts.same_quarter(end, e)
             ],
-            elsewhere(stated) or elsewhere(proposed),
             survives, new.get("reason_code") if new else None,
         )  # fmt: skip
         if reason:
@@ -1440,14 +1422,20 @@ def repair_facts(
         reads = fresh.get((ext, doc_id))
         found: dict[_RepairSlot, dict[str, Any]] = {}
         candidates: dict[_RepairSlot, dict[str, Any]] = {}
+        guidance: dict[_RepairSlot, dict[str, Any]] = {}  # by the slot of the result it is not
         for row in reads or []:
+            if row["kind"] == release.GUIDANCE:
+                kind = "FY" if json.loads(row["text_value"])["span"] == "year" else "Q1"
+                guidance[_repair_slot({
+                    **row, "metric_key": row["metric_key"].removeprefix(release.CLAIM),
+                    "dims_json": "{}", "period_type": kind,
+                })] = row  # fmt: skip
             if row["status"] == "admitted" and (_repair_slot(row), row["value"]) not in refused:
                 found.setdefault(_repair_slot(row), row)
             elif row["status"] == "candidate":
                 candidates.setdefault(_repair_slot(row), row)
 
         old_rows = admitted[ext, doc_id]
-        seen: set[tuple[object, ...]] = set()
         stored: set[_RepairSlot] = set()
         for old in old_rows:
             slot = _repair_slot(old)
@@ -1458,26 +1446,23 @@ def repair_facts(
                 and _same_repair_value(old["value"], new["value"])
             ):
                 stored.add(slot)
-        for old in sorted(  # of two copies, one the owner picked or a write-up cites stays
-            old_rows, key=lambda row: (int(row["id"]) not in picked, int(row["id"]) not in cited)
-        ):
+        for old in sorted(old_rows, key=lambda row: int(row["id"]) not in picked):
             slot = _repair_slot(old)
             if int(old["id"]) in rejected:
                 stored.add(slot)  # the owner's decision stands on this row
                 continue
-            key = (slot, old["period_type"], old["unit"], old["value"])
-            if key in seen and int(old["id"]) in cited:
-                continue
-            if ext != COMPANYFACTS_EXTRACTOR and key in seen:
-                plan("double", old, None)
-                continue
-            seen.add(key)
             if new := found.get(slot):
                 same = _same_repair_value(old["value"], new["value"])
-                if same and old["period_type"] == new["period_type"]:
+                near = ext != COMPANYFACTS_EXTRACTOR and _agree(old["value"], new["value"])
+                if (same or near) and old["period_type"] == new["period_type"]:
+                    stored.add(slot)  # a figure on file stands; another rounding adds nothing
                     continue
                 if plan("relabel" if same else "replace", old, new, insert=slot not in stored):
                     stored.add(slot)
+            elif claim := guidance.get(slot):
+                aim = _repair_slot(claim)
+                if plan("guidance", old, claim, insert=aim not in stored):
+                    stored.add(aim)
             elif candidate := candidates.get(slot):
                 if ext == COMPANYFACTS_EXTRACTOR:
                     plan("demote", old, candidate)
@@ -1487,9 +1472,8 @@ def repair_facts(
                 removals.append((old, None))
 
         if ext != COMPANYFACTS_EXTRACTOR:
-            for slot, new in found.items():
-                if (doc_id, slot) not in occupied and plan("add", None, new):
-                    occupied.add((doc_id, slot))
+            here = {_repair_slot(row) for row in old_rows}
+            additions += [new for slot, new in found.items() if slot not in here | stored]
 
     if removals:
         retiring = {int(old["id"]) for old, _ in removals} | {old_id for old_id, _ in to_apply}
@@ -1498,6 +1482,7 @@ def repair_facts(
             *(r for r in store.admitted_facts(issuer_id, sorted({str(o["metric_key"]) for o, _ in removals}))
               if int(r["id"]) not in retiring and r["kind"] != "derived"),
             *(r for _, r in to_apply if r and r["status"] == "admitted"),
+            *additions,
         ]:  # fmt: skip
             metric, end, dims, span, currency = _repair_slot(row)
             survivors[metric, dims, span].append((end, row["value"], currency))
@@ -1517,6 +1502,34 @@ def repair_facts(
                 for at, value, kept in survivors[metric, dims, span]
             )
             plan("demote" if candidate else "withdraw", old, candidate, survives=survives)
+
+    # Only what is missing is added: a slot any source already fills keeps its figure.
+    gone = {old_id for old_id, _ in to_apply}
+    on_file: dict[tuple[str, ...], list[tuple[str, float]]] = defaultdict(list)
+    for row in [
+        *(r for r in store.admitted_facts(issuer_id, sorted({str(a["metric_key"]) for a in additions}))
+          if int(r["id"]) not in gone
+          and (r["kind"] != "derived" or r["extractor"] == COMPANYFACTS_EXTRACTOR)),
+        *(r for _, r in to_apply if r and r["status"] == "admitted"),
+    ]:  # fmt: skip
+        if row["value"] is not None:
+            metric, end, *rest = _repair_slot(row)
+            on_file[metric, *rest].append((end, float(row["value"])))
+    for new in additions:
+        metric, end, *rest = _repair_slot(new)
+        key, value = (metric, *rest), float(new["value"])
+        held_now = [v for e, v in on_file[key] if facts.same_quarter(end, e)]
+        if any(_agree(v, value) for v in held_now):
+            continue
+        rivals = [
+            v for e, v, source in proposed[key]
+            if source != new["document_id"] and facts.same_quarter(end, e)
+        ]  # fmt: skip
+        clash = held_now or [v for v in rivals if not _agree(v, value)]
+        if plan(
+            "add", None, new, why="another source states a different figure" if clash else None
+        ):
+            on_file[key].append((end, value))
 
     if apply and (to_apply or recut):
         own = not store.in_transaction

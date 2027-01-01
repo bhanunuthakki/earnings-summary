@@ -87,6 +87,10 @@ _NEVER_NEGATIVE = frozenset(
     }
 )
 _MONEY = frozenset({"currency", "per_share"})
+CLAIM = "claim:"  # the metric a guidance claim is on follows
+GUIDANCE = "management_claim"
+OUTFLOWS = frozenset({"fin:capital_expenditure", "fin:common_stock_repurchased"})  # stored below 0
+_EARLIER = re.compile(r"(?i)\b(?:prior|previous|former)\b")  # guidance this table replaces
 CHECK_METRICS = (*_YEAR_FLOWS, *_BALANCE)  # the figures ``implausible`` compares with
 
 
@@ -575,6 +579,46 @@ def facts_from_tables(
     return rows
 
 
+def with_guidance(rows: Sequence[dict[str, Any]], *, made: str) -> list[dict[str, Any]]:
+    """``rows`` with each row of a table that looks ahead as one guidance claim, made in the
+    quarter that ended on ``made``: a low and a high column are a range, a single one is a target.
+    A row with more columns, or for another span, stays as it was read: no result, and no claim."""
+    ahead: dict[tuple[object, ...], list[dict[str, Any]]] = {}
+    for row in rows:
+        if row["reason_code"] == "period_after_filing_date" and row["value"] is not None:
+            at = json.loads(row["locator_json"])
+            if not _EARLIER.search(at["header"]):
+                key = (row["metric_key"], row["period_end"], row["period_type"], row["currency"])
+                ahead.setdefault((*key, at["table"], at["row"]), []).append(row)
+    claims: dict[tuple[object, ...], dict[str, Any]] = {}
+    told: set[int] = set()
+    for (*key, _, _), cells in sorted(ahead.items(), key=lambda item: -len(item[1])):
+        over = {"Q": "quarter", "FY": "year"}.get(span(str(cells[0]["period_type"])) or "")
+        if over is None or len(cells) > 2:
+            continue
+        told |= {id(cell) for cell in cells}
+        low, *high = sorted(cells, key=lambda cell: abs(cell["value"]))
+        bounds = {
+            "comparator": "range" if high else "eq", "low": abs(low["value"]),
+            "high": abs(high[0]["value"]) if high else None, "span": over, "formula": None,
+            "measure": low["raw_label"],
+        }  # fmt: skip
+        if min(c["value"] for c in cells) < 0 and low["metric_key"] not in OUTFLOWS:
+            bounds |= {"low": min(c["value"] for c in cells)}
+            bounds |= {"high": max(c["value"] for c in cells)} if high else {}
+        printed = " to ".join(cell["raw_value_text"] for cell in (low, *high))
+        header = json.loads(low["locator_json"])["header"]
+        claims.setdefault(tuple(key), {
+            **low, "period_type": None,
+            "metric_key": CLAIM + low["metric_key"], "dims_json": json.dumps({"made": made, "span": over}),
+            "value": bounds["low"], "text_value": json.dumps(bounds, sort_keys=True),
+            "unit": low["currency"] or low["unit"], "currency": None, "kind": GUIDANCE,
+            "raw_value_text": printed, "excerpt": f"{low['raw_label']} ({header}): {printed}",
+            "status": "admitted", "reason_code": None,
+        })  # fmt: skip
+    return [row for row in rows if id(row) not in told] + list(claims.values())
+
+
 def facts_from_prose(
     passages: Sequence[tuple[int, str]],
     *,
@@ -638,7 +682,16 @@ def metric_rows(ticker: str, issuer_id: int, keys: set[str]) -> list[dict[str, A
     out: list[dict[str, Any]] = []
     for key in sorted(keys):
         line = names.get(key)
-        if key.startswith("fin:"):
+        if key.startswith(CLAIM):
+            out.append(
+                {
+                    "key": key,
+                    "family": "kpi",
+                    "label": f"guidance: {key.removeprefix(CLAIM)}",
+                    "origin": EXTRACTOR,
+                }
+            )
+        elif key.startswith("fin:"):
             out.append(
                 {"key": key, "family": "financial", "label": key[4:], "origin": "xbrl_ladder"}
             )

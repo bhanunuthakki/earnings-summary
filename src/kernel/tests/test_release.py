@@ -11,7 +11,18 @@ from typing import Any
 import pytest
 
 from kernel import __main__ as cli
-from kernel import acquire, calc, extract, facts, issuers, loop, release, segments, tables
+from kernel import (
+    acquire,
+    calc,
+    commitments,
+    extract,
+    facts,
+    issuers,
+    loop,
+    release,
+    segments,
+    tables,
+)
 from kernel.store import KernelStore
 
 STATEMENT = """<html><body><p>Consolidated Statements of Operations (in millions, except per share)</p>
@@ -846,7 +857,10 @@ def test_a_release_is_checked_against_the_stored_quarters(tmp_path: Path) -> Non
             if r["document_id"] == got.document_id
         ]
 
-    assert read("a.htm") == [("FY", "candidate", "year_equals_one_quarter"), ("Q1", *FUTURE)]
+    assert read("a.htm") == [
+        ("FY", "candidate", "year_equals_one_quarter"),
+        (None, "admitted", None),  # the quarter ahead is a claim
+    ]
     for fact_id in ids[:2]:
         facts.override(store, fact_id, "reject", "misread")
     assert read("b.htm")[0] == ("FY", "admitted", None)
@@ -1338,7 +1352,7 @@ def test_repair_holds_an_addition_another_release_contradicts(tmp_path: Path) ->
     got = extract.repair_facts(store, "ACME", apply=True)
     assert got["counts"] == {}
     assert [(h["action"], h["reason"]) for h in got["held"]] == [
-        ("add", "another release states a different figure")
+        ("add", "another source states a different figure")
     ]
 
 
@@ -1395,16 +1409,16 @@ def test_repair_does_not_bring_back_a_figure_the_owner_rejected(tmp_path: Path) 
 def test_repair_works_out_a_saved_calculation_again(tmp_path: Path) -> None:
     store = KernelStore.create(tmp_path / "k.db")
     header = "Three Months Ended September 30, 2026"
-    page = _page("Results", header, "Total revenue | 90,500", "Net income | 30,000")
+    page = _page("Results", header, "Total revenue | 90", "Net income | 30", unit="USD in millions")
     doc = _keep_release(store, "release", page)
-    _repair_revenue(store, doc, 90e6)
+    _repair_revenue(store, doc, 90e9)  # a thousand times too large
     _repair_revenue(store, doc, 30e6, metric_key="fin:net_income")
     store.commit()
     before = calc.derive(store, "ACME", "net_margin@1", REPAIR_END, "Q3")
     assert not isinstance(before, calc.Failure)
     assert extract.repair_facts(store, "ACME", apply=True)["counts"] == {"replace": 1}
     (fact,) = facts.get(store, "ACME", ["calc:net_margin"]).facts
-    assert fact.fact_id != before[0] and fact.value == pytest.approx(100 * 30 / 90.5)
+    assert fact.fact_id != before[0] and fact.value == pytest.approx(100 * 30 / 90)
 
 
 def test_a_new_table_does_not_hide_the_one_it_moved_down(tmp_path: Path) -> None:
@@ -1424,21 +1438,12 @@ def test_a_new_table_does_not_hide_the_one_it_moved_down(tmp_path: Path) -> None
     assert moved not in extract.replaced_tables(store, doc)
 
 
-def test_repair_keeps_the_copy_a_write_up_cites_and_names_a_missing_file(tmp_path: Path) -> None:
+def test_repair_names_a_missing_file(tmp_path: Path) -> None:
     store = KernelStore.create(tmp_path / "k.db")
     header = "Three Months Ended September 30, 2026"
     doc = _keep_release(store, "release", _page("Results", header, "Total revenue | 90,000"))
     _repair_revenue(store, doc, 90e6)
-    cited = _repair_revenue(store, doc, 90e6)
-    store.insert_one("artifacts", {
-        "issuer_id": 1, "kind": "readout", "period_end": "2026-09-30", "input_sha256": "x",
-        "model": "m", "prompt_version": "v", "body_md": f"Revenue was $90 million [f:{cited}].",
-        "citations_json": "[]", "verification": "passed",
-        "created_at": "2026-10-01T00:00:00+00:00",
-    })  # fmt: skip
     store.commit()
-    (change,) = extract.repair_facts(store, "ACME", releases_only=True)["changes"]
-    assert change["action"] == "double" and change["old_fact_id"] != cited
     (sha,) = store.conn.execute("SELECT sha256 FROM documents WHERE id = ?", (doc,)).fetchone()
     store.blob(str(sha)).unlink()
     assert extract.repair_facts(store, "ACME", releases_only=True)["unread"] == [doc]
@@ -1470,27 +1475,39 @@ def test_a_quarter_computed_from_filings_allows_only_their_rounding(
     assert got["counts"] == ({} if kept else {"demote": 1}) and got["held"] == []
 
 
-def test_repair_keeps_each_documents_figure_and_supersedes_only_its_double(tmp_path: Path) -> None:
+def test_repair_adds_only_what_is_missing_and_leaves_what_stands(tmp_path: Path) -> None:
+    """Another copy, another rounding or a second source of a figure on file changes nothing."""
     store = KernelStore.create(tmp_path / "k.db")
     header = "Three Months Ended September 30, 2026"
-    rounded = _keep_release(store, "rounded", _page("Results", header, "Total revenue | 245,800"))
-    exact = _keep_release(store, "exact", _page("Results", header, "Total revenue | 245,834"))
-    one = _repair_revenue(store, rounded, 245.8e6)
-    double = _repair_revenue(store, rounded, 245.8e6)
-    other = _repair_revenue(store, exact, 245.834e6, period_type="Q1")
+    rows = ("Total revenue | 245,834", "Net income | 30,000")
+    doc = _keep_release(store, "one", _page("Results", header, *rows))
+    _keep_release(store, "two", _page("Results", header, *rows))
+    kept = [_repair_revenue(store, doc, 245.8e6), _repair_revenue(store, doc, 245.8e6)]
     store.commit()
-
     got = extract.repair_facts(store, "ACME", apply=True)
-    assert got["counts"] == {"double": 1, "relabel": 1} and got["held"] == []
-    assert {change["old_fact_id"] for change in got["changes"]} == {double, other}
-    assert store.facts_by_id([one])[0]["status"] == "admitted"
-    assert store.facts_by_id([double])[0]["status"] == "superseded"
-    issuer_id = store.issuer_id("ACME")
-    assert issuer_id is not None
-    assert {
-        (row["document_id"], row["period_type"], row["value"])
-        for row in store.admitted_facts(issuer_id, ["fin:revenue"])
-    } == {(rounded, "Q3", 245.8e6), (exact, "Q3", 245.834e6)}
+    assert got["counts"] == {"add": 1} and got["held"] == []
+    assert got["changes"][0]["metric_key"] == "fin:net_income"
+    assert {row["status"] for row in store.facts_by_id(kept)} == {"admitted"}
+    assert extract.repair_facts(store, "ACME")["counts"] == {}
+
+
+def test_a_table_that_looks_ahead_is_stored_as_guidance(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    ahead = "Range for Three Months Ending December 31, 2026"
+    page = _page(
+        "Targets", f"{ahead} | {ahead}", "Total revenue | 2,530 | 2,580", unit="USD in millions"
+    )
+    doc = _keep_release(store, "release", page)
+    _repair_revenue(store, doc, 2530e6, period_end="2026-12-31", period_type="Q4")  # as a result
+    store.commit()
+    assert extract.repair_facts(store, "ACME", apply=True)["counts"] == {"guidance": 1}
+    assert not facts.get(store, "ACME", ["fin:revenue"]).facts
+    (claim,) = commitments.claims(store, "ACME")
+    assert (claim.metric_key, claim.target, claim.made, claim.span, claim.comparator) == (
+        "fin:revenue", "2026-12-31", "2026-09-30", "quarter", "range",
+    )  # fmt: skip
+    assert (claim.low, claim.high, claim.unit) == (2530e6, 2580e6, "USD")
+    assert claim.passage_id is not None and "2,530 to 2,580" in claim.quote
     assert extract.repair_facts(store, "ACME")["counts"] == {}
 
 
@@ -1506,7 +1523,7 @@ def test_repair_keeps_each_documents_figure_and_supersedes_only_its_double(tmp_p
         (100_000, None, None, "withdraw", "no admitted figure preserves"),
         (100_000, None, 100_200, "withdraw", "supports the old"),
         (100_000, None, 110_000, "withdraw", None),
-        (None, 100_000, 100_400, "add", None),
+        (None, 100_000, None, "add", None),
     ],
 )
 def test_release_repair_safety_rules(
@@ -1611,12 +1628,12 @@ def test_daily_repair_rebuilds_quarters_and_ratios_without_writing_a_readout(
     issuer_id = store.issuer_id("ACME")
     assert issuer_id is not None
     _repair_revenue(store, doc, 100e6, period_end="2026-03-31", period_type="Q1")
-    change = _repair_revenue(store, doc, 250e6, period_end=end, period_type="6M")
+    change = _repair_revenue(store, doc, 251e9, period_end=end, period_type="6M")
     extract.document(store, income)
     (old_q2,) = store.release_facts(issuer_id, (release.DERIVE_FORMULA,))
     ratio = calc.derive(store, "ACME", "net_margin@1", end, "Q2")
     assert not isinstance(ratio, calc.Failure)
-    assert ratio[1].value == pytest.approx(20.0)
+    assert ratio[1].value == pytest.approx(100 * 30 / 250_900)
     readout = store.insert_one("artifacts", {
         "issuer_id": issuer_id, "kind": loop.KIND, "period_end": end,
         "body_md": f"Earlier readout [f:{old_q2['id']}]", "citations_json": "[]",
