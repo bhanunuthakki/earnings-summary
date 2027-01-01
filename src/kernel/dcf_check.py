@@ -7,14 +7,16 @@ valid and surfaces a warning for the owner.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import math
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, TypeGuard, cast
 
-from kernel import dcf_drivers, dcf_history
+from kernel import dcf_drivers, dcf_exit, dcf_history, dcf_terminal, issuers
 from kernel.store import KernelStore
 
 CLOSE = 1e-6
@@ -64,6 +66,27 @@ class Report:
 
 _FACT_CITE = re.compile(r"^\[f:(\d+)\]$")
 _PASSAGE_CITE = re.compile(r"^\[p:(\d+)\]$")
+_STRATEGIC = re.compile(r"\b(?:strategic[\s_-]+investments?|equity[\s_-]+stakes?)\b", re.I)
+_CURRENCY_SYMBOLS = {
+    "$": "USD",
+    "US$": "USD",
+    "NT$": "TWD",
+    "€": "EUR",
+    "£": "GBP",
+    "R$": "BRL",
+    "C$": "CAD",
+    "A$": "AUD",
+    "HK$": "HKD",
+    "¥": "JPY",
+    "NTD": "TWD",
+    "RMB": "CNY",
+}
+_MONEY_M = re.compile(
+    r"(?<![\w:$€£¥])(?:([A-Z]{0,3}[$€£¥]|(?-i:[A-Z]{3}))\s*)?"
+    r"(\d[\d,]*(?:\.\d+)?)(?:\s*(billions?|bn|b|millions?|mn|m))?"
+    r"\b(?![%\d]|[.,]\d)(?:\s+(?-i:([A-Z]{3}))\b)?",
+    re.I,
+)
 
 
 def _scenario_value(scenarios: Mapping[str, Any], case: str) -> float | None:
@@ -74,6 +97,48 @@ def _scenario_value(scenarios: Mapping[str, Any], case: str) -> float | None:
     return float(entry) if is_number(entry) else None
 
 
+def _note_text(value: Any, named: bool = False) -> Iterator[tuple[str, bool]]:
+    if isinstance(value, str):
+        for sentence in re.split(r"[;\n]|\.\s+", value):
+            yield sentence, named
+    elif isinstance(value, Mapping):
+        for key, child in cast(Mapping[str, Any], value).items():
+            yield from _note_text(child, named or key == "strategic_investments_m")
+    elif isinstance(value, list):
+        for child in cast(list[Any], value):
+            yield from _note_text(child, named)
+
+
+def _discloses_strategic(source: Mapping[str, Any], strategic: float, currency: str) -> bool:
+    assumption = cast(Mapping[str, Any], source.get("assumption_pass") or {})
+    notes = (
+        source.get("reasons"),
+        source.get("note"),
+        *(assumption.get(k) for k in ("prose", "reasoning", "narrative", "why", "records")),
+    )
+    for text, named in _note_text(list(notes)):
+        if not (named or _STRATEGIC.search(text)):
+            continue
+        for prefix, number, unit, suffix in _MONEY_M.findall(text):
+            if not (prefix or suffix or unit or named):
+                continue
+            if any(
+                _CURRENCY_SYMBOLS.get(mark.upper(), mark.upper()) != currency
+                for mark in (prefix, suffix)
+                if mark
+            ):
+                continue
+            if unit:
+                scale = 1_000.0 if unit.lower().startswith("b") else 1.0
+            else:
+                scale = 1.0 if named and not (prefix or suffix) else 1e-6
+            precision = len(number.partition(".")[2])
+            tolerance = min(scale / 2 / 10**precision, 0.05 * strategic)
+            if abs(float(number.replace(",", "")) * scale - strategic) <= tolerance:
+                return True
+    return False
+
+
 def _check_bridge(
     engine: str,
     inputs: Mapping[str, Any],
@@ -81,6 +146,7 @@ def _check_bridge(
     scenarios: Mapping[str, Any],
     source: Mapping[str, Any],
     stored_value: float,
+    reporting_currency: str,
 ) -> list[Finding]:
     """M1: value bridge adds up, case order holds, and owner overrides are preserved."""
     findings: list[Finding] = []
@@ -112,9 +178,9 @@ def _check_bridge(
                 "PV of flows plus PV of terminal value does not equal operating value",
             )
         )
+    strategic = float(inputs.get("strategic_investments_m") or 0.0) if engine != "fcff" else 0.0
     if is_number(op_val) and is_number(eq_val) and is_number(inputs.get("cash_m")):
         cash = float(inputs["cash_m"])
-        strategic = float(inputs.get("strategic_investments_m") or 0.0)
         debt = float(inputs.get("total_debt_m") or 0.0)
         if _apart(float(op_val) + cash + strategic - debt, float(eq_val)):
             findings.append(
@@ -148,6 +214,23 @@ def _check_bridge(
                         "Equity value divided by diluted shares does not equal value per share",
                     )
                 )
+            if (
+                eq_val > 0
+                and strategic / eq_val > 0.02
+                and not _discloses_strategic(source, strategic, reporting_currency)
+            ):
+                impact = strategic / shares_m * traded
+                currency = source.get("quote_currency") or "USD"
+                findings.append(
+                    Finding(
+                        "W8",
+                        "flag",
+                        ("run:inputs:strategic_investments_m", "run:outputs:equity_value_m"),
+                        f"Strategic investments add {strategic:,.6f}".rstrip("0").rstrip(".")
+                        + f"m {reporting_currency} ({strategic / eq_val:.2%} of base equity; "
+                        f"{currency} {impact:,.2f} per share), but no assumption note discloses the amount",
+                    )
+                )
     if engine in dcf_drivers.ENGINES:
         vals = [_scenario_value(scenarios, c) for c in _CASES]
         if all(v is not None for v in vals):
@@ -177,14 +260,120 @@ def _check_bridge(
     return findings
 
 
+def _exit_entry(outputs: Mapping[str, Any], case: str, horizon: str) -> Mapping[str, Any]:
+    cases = cast(Mapping[str, Any], outputs.get("exit") or {})
+    return cast(Mapping[str, Any], (cases.get(case) or {}).get(horizon) or {})
+
+
+def _year5_exit_value(
+    engine: str, inputs: Mapping[str, Any], outputs: Mapping[str, Any], exit5: Mapping[str, Any]
+) -> float | None:
+    ev, horizon, wacc = exit5.get("exit_ev_m"), exit5.get("holding_years"), outputs.get("wacc")
+    shares = inputs.get("diluted_shares_m")
+    rows = cast(list[dict[str, Any]], outputs.get("rows") or [])
+    if not (
+        len(rows) >= 5
+        and is_number(ev)
+        and is_number(horizon)
+        and is_number(wacc)
+        and wacc > -1
+        and is_number(shares)
+        and shares > 0
+    ):
+        return None
+    if engine in dcf_drivers.ENGINES:
+        flows = [r.get("owner_ufcf") for r in rows[:5]]
+        times = dcf_drivers._discount_years(inputs)[:5]  # pyright: ignore[reportPrivateUsage]
+        reported = dcf_drivers._reported(inputs)[0]  # pyright: ignore[reportPrivateUsage]
+    elif engine == "fcff":
+        flows = [r.get("fcf") for r in rows[:5]]
+        times = [horizon - 4 + k for k in range(5)]
+        reported = float(inputs.get("ytd:fcf_m") or 0.0)
+    else:
+        return None
+    values = [float(flow) for flow in flows if is_number(flow)]
+    if len(values) != 5:
+        return None
+    pv = sum(flow / (1 + wacc) ** t for t, flow in zip(times, values, strict=True))
+    pv -= reported / (1 + wacc) ** times[0]
+    equity, operating = outputs.get("equity_value_m"), outputs.get("operating_value_m")
+    if not (is_number(equity) and is_number(operating)):
+        return None
+    traded = float(inputs.get("adr_ratio") or 1.0) * float(inputs.get("fx_to_usd") or 1.0)
+    return (pv + ev / (1 + wacc) ** horizon + equity - operating) / shares * traded
+
+
+def _check_terminal_math(
+    engine: str, inputs: Mapping[str, Any], outputs: Mapping[str, Any]
+) -> list[Finding]:
+    if engine not in dcf_drivers.ENGINES and engine != "fcff":
+        return []
+    findings: list[Finding] = []
+    implied = cast(Mapping[str, Any], outputs.get("implied_g") or {})
+    for horizon in ("5", "10"):
+        bear = _exit_entry(outputs, "bear", horizon)
+        base = _exit_entry(outputs, "base", horizon)
+        bg = bear.get("implied_g", implied.get("bear") if horizon == "10" else None)
+        g = base.get("implied_g", implied.get("base") if horizon == "10" else None)
+        addr = f"run:exit:bear:{horizon}"
+        if is_number(bg) and is_number(g) and bg > g + dcf_terminal.BEAR_IMPLIED_G_TOLERANCE:
+            findings.append(
+                Finding(
+                    "W5",
+                    "flag",
+                    (addr, f"run:exit:base:{horizon}"),
+                    f"Year-{horizon} bear implied perpetual growth {bg:.2%} exceeds base {g:.2%}",
+                )
+            )
+        if horizon != "10" or not is_number(bg):
+            continue
+        growth = bear.get("revenue_growth")
+        if not is_number(growth) and engine in dcf_drivers.ENGINES:
+            with contextlib.suppress(KeyError, ValueError, ZeroDivisionError):
+                kind = dcf_drivers.ARCHETYPES[engine.removeprefix(dcf_drivers.PREFIX)]
+                f = dcf_drivers._check(inputs, kind)  # pyright: ignore[reportPrivateUsage]
+                rows = dcf_drivers._statement(f, kind, "bear")  # pyright: ignore[reportPrivateUsage]
+                growth = rows[-1]["revenue"] / rows[-2]["revenue"] - 1
+        if is_number(growth) and bg - growth > 0.005 and not math.isclose(bg - growth, 0.005):
+            findings.append(
+                Finding(
+                    "W6",
+                    "flag",
+                    (addr,),
+                    f"Bear implied perpetual growth {bg:.2%} exceeds Year-10 revenue growth "
+                    f"{growth:.2%} by {(bg - growth) * 100:.2f} pp",
+                )
+            )
+    headline = outputs.get("value_per_share")
+    exit5 = _exit_entry(outputs, "base", "5")
+    made_y5_assumption = engine != "fcff" or (
+        is_number(inputs.get("exit_multiple_y5")) and inputs.get("terminal_method") != "Perpetuity"
+    )
+    # Legacy entries without implied P/E may also have exit EV on the wrong earnings basis.
+    if made_y5_assumption and is_number(headline) and headline != 0 and "implied_exit_pe" in exit5:
+        value = _year5_exit_value(engine, inputs, outputs, exit5)
+        if value is not None:
+            gap = abs((value - headline) / headline)
+            if gap > 0.12 and not math.isclose(gap, 0.12):
+                findings.append(
+                    Finding(
+                        "W7",
+                        "flag",
+                        ("run:exit:base:5", "run:outputs:value_per_share"),
+                        f"Year-5 exit implies {value:,.2f} per share today versus headline "
+                        f"base DCF {headline:,.2f}, a {gap:.1%} difference",
+                    )
+                )
+    return findings
+
+
 def _check_wacc_and_exit(
     engine: str, inputs: Mapping[str, Any], outputs: Mapping[str, Any]
 ) -> list[Finding]:
     """M2: WACC/Ke match inputs, and any stored Exit IRR solves its own dated cash flows."""
-    if engine not in dcf_drivers.ENGINES:
-        return []
-    findings: list[Finding] = []
-    if is_number(outputs.get("wacc")):
+    driver = engine in dcf_drivers.ENGINES
+    findings = _check_terminal_math(engine, inputs, outputs)
+    if driver and is_number(outputs.get("wacc")):
         want_wacc = float(dcf_drivers.driver_wacc(inputs))
         if _apart(want_wacc, float(outputs["wacc"])):
             findings.append(
@@ -195,7 +384,7 @@ def _check_wacc_and_exit(
                     f"WACC {float(outputs['wacc']):.4%} does not match inputs ({want_wacc:.4%})",
                 )
             )
-    if is_number(outputs.get("cost_of_equity")):
+    if driver and is_number(outputs.get("cost_of_equity")):
         want_ke = float(dcf_drivers.cost_of_equity(inputs))
         if _apart(want_ke, float(outputs["cost_of_equity"])):
             findings.append(
@@ -206,14 +395,13 @@ def _check_wacc_and_exit(
                     f"Cost of equity {float(outputs['cost_of_equity']):.4%} disagrees with inputs",
                 )
             )
+    if not driver and engine not in ("fcff", "platform_fcfe"):
+        return findings
     exit_data = outputs.get("exit")
     if isinstance(exit_data, dict):
-        traded = float(inputs.get("adr_ratio") or 1.0) * float(inputs.get("fx_to_usd") or 1.0)
-        raw_price, raw_shares = inputs.get("price"), inputs.get("diluted_shares_m")
-        want_purchase = (
-            -(float(raw_price) / traded) * float(raw_shares)
-            if traded > 0 and is_number(raw_price) and is_number(raw_shares)
-            else None
+        fcfe = engine == "platform_fcfe"
+        want_purchase = dcf_exit.entry_purchase(
+            inputs, "shares" if fcfe else "diluted_shares_m", traded=not fcfe
         )
         for case, horizons in cast(dict[str, Any], exit_data).items():
             if not isinstance(horizons, dict):
@@ -421,7 +609,18 @@ def _check_history(
         sev_m4 = "block" if "opex_provision" in hist_map else "flag"
         for col in (*dcf_history.FY_COLS, "ltm"):
             rv = cast(dict[str, dict[str, Any]], rev_row["cells"]).get(col, {}).get("value")
-            gpv = cast(dict[str, dict[str, Any]], gp_row["cells"]).get(col, {}).get("value")
+            gp = cast(dict[str, dict[str, Any]], gp_row["cells"]).get(col, {})
+            if gp.get("basis_verified") is False:
+                continue
+            # Older history did not mark the fallback, but retained its component fact cites.
+            if gp.get("tier") == "derived" and any(
+                (m := _FACT_CITE.fullmatch(cite)) is not None
+                and (fact := known_facts.get(int(m[1]))) is not None
+                and fact["metric_key"] == "fin:cost_of_revenue"
+                for cite in cast(list[str], gp.get("cites") or [])
+            ):
+                continue
+            gpv = gp.get("value")
             ebv = cast(dict[str, dict[str, Any]], ebit_row["cells"]).get(col, {}).get("value")
             rdv = (
                 cast(dict[str, dict[str, Any]], rd_row["cells"]).get(col, {}).get("value")
@@ -791,8 +990,12 @@ def check_run(store: KernelStore, row: sqlite3.Row, *, on: str | None = None) ->
     source = cast(dict[str, Any], detail.get("source") or {})
     stored_value = float(row["value"])
     ticker = str(row["ticker"])
+    hist = cast(Mapping[str, Any], detail.get("history") or {})
+    reporting_currency = str(hist.get("currency") or issuers.currency(ticker)).upper()
     findings: list[Finding] = []
-    findings += _check_bridge(engine, inputs, outputs, scenarios, source, stored_value)
+    findings += _check_bridge(
+        engine, inputs, outputs, scenarios, source, stored_value, reporting_currency
+    )
     findings += _check_wacc_and_exit(engine, inputs, outputs)
     findings += _check_credit_sleeve(engine, inputs, outputs)
     findings += _check_credit_stub(engine, inputs, outputs)

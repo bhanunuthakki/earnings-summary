@@ -58,6 +58,8 @@ repository.
     opening net cash at exit, and exact valuation-date `XIRR`. Year-5 (`exit_multiple_y5`, when
     listed in the spec) and Year-10 (`exit_multiple`) multiples are picked deliberately from market
     comps, current/historical multiples, and business prospects at each exit horizon.
+    For `platform_fcfe`, the exit P/E (`exit_pe`, or `exit_pe_y5` for Year 5) is held constant
+    across bear, base and bull. The scenario multiple lever moves terminal ROE instead.
 13. A country risk premium is added in full to the cost of equity. It is an input cell of its own.
 14. A company with heavy investment shows its return on new capital: the profit added over the
     forecast for each unit of operating capital added. Below the return on new capital that the

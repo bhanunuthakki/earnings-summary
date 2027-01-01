@@ -22,6 +22,7 @@ from typing import Any, cast
 from kernel import (
     dcf,
     dcf_check,
+    dcf_exit,
     dcf_readiness,
     judge,
     loop,
@@ -240,7 +241,13 @@ def _emit_history(p: _Paper, hist: Mapping[str, Any], *, fields: dict[str, str] 
     """Compact historicals section printed once (drops ytd/prior_ytd internal slots)."""
     p.head("Historical record (tiers, definitions, breaks)")
     cols = cast(list[str], hist.get("columns") or [])
-    p.fact({"columns": cols, "breaks": hist.get("breaks") or []})
+    p.fact(
+        {
+            "columns": cols,
+            "breaks": hist.get("breaks") or [],
+            "warnings": hist.get("warnings") or [],
+        }
+    )
     if fields is not None:
         fields["run:history:columns"] = _json(cols)
     for row in cast(list[dict[str, Any]], hist.get("rows") or []):
@@ -296,9 +303,25 @@ def packet_run(store: KernelStore, row: sqlite3.Row, *, on: str, gate: bool = Tr
         for case_key, case_val in sorted(scenarios.items()):
             emit(f"run:scenarios:{case_key}", case_val)
 
-    if isinstance(outputs.get("exit"), dict):
+    exits = dict(cast(dict[str, Any], outputs.get("exit") or {}))
+    base = cast(dict[str, Any], exits.get("base") or {})
+    engine = detail.get("engine")
+    incomplete = {h for h in ("5", "10") if "implied_exit_pe" not in (base.get(h) or {})}
+    if engine in ("fcff", "platform_fcfe") and incomplete:
+        # Older runs may have forecasts but no complete paid-out base comparison.
+        rows = cast(list[dict[str, Any]], outputs.get("rows") or [])
+        wacc = outputs.get("wacc")
+        if engine == "fcff" and is_number(wacc):
+            computed = dcf_exit.paid_out_fcff(inputs, rows, float(wacc))
+        elif engine == "platform_fcfe":
+            computed = dcf_exit.paid_out_fcfe(inputs, rows)
+        else:
+            computed = {}
+        if computed:
+            exits["base"] = base | {h: entry for h, entry in computed.items() if h in incomplete}
+    if exits:
         p.head("Exit returns (paid_out, constant shares)")
-        for case, horizons in sorted(cast(dict[str, Any], outputs["exit"]).items()):
+        for case, horizons in sorted(exits.items()):
             if not isinstance(horizons, dict):
                 continue
             for h_key, entry in sorted(cast(dict[str, Any], horizons).items()):

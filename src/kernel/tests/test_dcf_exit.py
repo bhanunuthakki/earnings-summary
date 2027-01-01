@@ -76,6 +76,36 @@ def test_year5_exit_multiple_moves_y5_irr_without_changing_intrinsic_value() -> 
     assert higher_y5["exit"]["base"]["5"]["irr"] > with_y5["exit"]["base"]["5"]["irr"]
 
 
+def test_driver_paid_out_pe_uses_gaap_earnings_and_opening_interest_only() -> None:
+    inputs = {
+        **DOLLARS,
+        "price": 342.59,
+        "adr_ratio": 5.0,
+        "fx_to_usd": 0.1,
+        "cash_m": 500.0,
+        "strategic_investments_m": 600.0,
+        "total_debt_m": 250.0,
+        "cost_of_debt": 0.04,
+        "cash_yield": 0.03,
+        "cash_yield:10": 0.05,
+        "bear:exit_multiple_y5": 12.0,
+        "base:exit_multiple_y5": 15.0,
+        "bull:exit_multiple_y5": 18.0,
+    }
+    out = dcf_drivers.acv(inputs)
+    rows = [{**r, "cash": 50_000.0, "net_income": 10_000.0} for r in out["rows"]]
+    packet = dcf_exit.paid_out(inputs, rows, "base", out["wacc"])
+    for horizon, yield_ in ((5, 0.03), (10, 0.05)):
+        exit_ = packet[str(horizon)]
+        row = rows[horizon - 1]
+        equity = row["ebitda"] * exit_["exit_multiple"] + 500 + 600 - 250
+        earnings = (row["ebit"] + 500 * yield_ - 250 * 0.04) * (1 - row["tax_rate"])
+        assert exit_["exit_equity_m"] == pytest.approx(equity)
+        assert exit_["implied_exit_pe"] == pytest.approx(equity / earnings)
+        assert exit_["implied_exit_pe"] == out["exit"]["base"][str(horizon)]["implied_exit_pe"]
+        assert exit_["flows"][0] == pytest.approx([0, -342.59 / 0.5 * inputs["diluted_shares_m"]])
+
+
 def test_stub_year_holding_period_and_negative_exit_reasons() -> None:
     late = {
         **DOLLARS,
@@ -504,6 +534,7 @@ def test_paid_out_fcfe_exact_irr_moic_distinct_y5_and_guards() -> None:
     assert out["5"]["basis_label"] == "P/E" and out["5"]["exit_multiple"] == 10.0
     assert out["10"]["irr"] == pytest.approx(0.10, abs=1e-6)
     assert out["10"]["moic"] == pytest.approx(2.00, abs=1e-6)
+    assert out["5"]["implied_exit_pe"] == out["10"]["implied_exit_pe"] == 10.0
     # Verify NPV at returned IRR is zero
     for h in ("5", "10"):
         r = out[h]["irr"]
@@ -526,6 +557,17 @@ def test_paid_out_fcfe_exact_irr_moic_distinct_y5_and_guards() -> None:
     guarded = dcf_exit.paid_out_fcfe(inputs, neg_rows)
     assert guarded["5"]["irr"] is None and guarded["5"]["irr_reason"] == "non_positive_net_income"
     assert guarded["5"]["moic"] is None
+
+
+def test_platform_cases_hold_each_exit_pe_constant() -> None:
+    inputs = {**synthetic.PLATFORM, "exit_pe_y5": 12.0, "exit_pe": 15.0}
+    result = dcf.run("platform_fcfe", inputs)
+    exits = result["outputs"]["exit"]
+    assert set(exits) == {"bear", "base", "bull"}
+    for case in exits.values():
+        assert case["5"]["exit_multiple"] == 12.0
+        assert case["10"]["exit_multiple"] == 15.0
+    assert exits["bear"]["10"]["exit_equity_m"] < exits["bull"]["10"]["exit_equity_m"]
 
 
 def test_paid_out_fcff_exact_irr_fx_stub_sbc_and_perpetuity() -> None:
@@ -563,6 +605,8 @@ def test_paid_out_fcff_exact_irr_fx_stub_sbc_and_perpetuity() -> None:
     assert undated["5"]["moic"] == pytest.approx(1.50, abs=1e-6)
     assert undated["10"]["irr"] == pytest.approx(0.10, abs=1e-6)
     assert undated["10"]["moic"] == pytest.approx(2.00, abs=1e-6)
+    assert undated["5"]["implied_exit_pe"] == pytest.approx(2000 / (130 * 0.8 + 8))
+    assert undated["10"]["implied_exit_pe"] == pytest.approx(2000 / (130 * 0.8 + 8))
 
     # 2. Dated stub (0.5 yr left) + YTD FCF deduction + ex-SBC ramp (4% near -> 0% term -> 2.222% at Y5):
     val_day = dt.date(2026, 7, 2).toordinal()
@@ -580,6 +624,9 @@ def test_paid_out_fcff_exact_irr_fx_stub_sbc_and_perpetuity() -> None:
     # Y5 SBC rate = 0.04 + (0 - 0.04) * 4 / 9 = 0.022222..., ebit_post = 127.778, EBITDA = 177.778
     expected_y5_ev = 12.0 * (150.0 - (0.04 - 0.04 * 4 / 9) * 1000.0 + 50.0)
     assert dated["5"]["exit_ev_m"] == pytest.approx(expected_y5_ev, rel=1e-6)
+    assert dated["5"]["implied_exit_pe"] == pytest.approx(
+        (expected_y5_ev + 200) / ((expected_y5_ev / 12 - 50) * 0.8 + 8)
+    )
     assert dated["5"]["flows"][1][1] == pytest.approx(
         (192.0 - 92.0) + (183 / dcf_exit.DAYS) * 8.0, rel=1e-5
     )
