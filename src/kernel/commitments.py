@@ -130,7 +130,12 @@ _PART = re.compile(  # a measure that names a part of the company's line, or a c
     r"\b(?:segments?|contribut\w+|(?:tail|head)winds?|acqui\w+|divest\w+|impact|step[- ]up|savings)\b",
     re.IGNORECASE,
 )
-_CHANGE = re.compile(r"(\d[\d,.]*)\s*(?:basis points?|bps)\b", re.IGNORECASE)
+_EXCLUDED = re.compile(r"\b(?:excluding|before|net of|ex)\b.*", re.IGNORECASE | re.DOTALL)
+_CHANGE = re.compile(
+    r"(\d+(?:\.\d+)?)(?:\s*(?:-|\u2013|to)\s*\d+(?:\.\d+)?)?\s*(?:basis points?|bps)\b",
+    re.IGNORECASE,
+)
+_GLUED = re.compile(r"\d\s?(?:bn|mn|[bm])([A-Z]{3})\b")  # "50 bDKK"
 Writer = Callable[[str], str]
 
 
@@ -378,7 +383,8 @@ def _admitted_basis(said: object, measure: str, quote: str, text: str) -> str | 
         elif next(artifacts.figures(sentence), None) is None:
             general.append(sentence)
         at += len(sentence)
-    scopes = (_bases(words) for words in (measure, quote, " ".join(around), " ".join(general)))
+    named_in = measure if measure in quote else ""
+    scopes = (_bases(words) for words in (named_in, quote, " ".join(around), " ".join(general)))
     return named if named in next(filter(None, scopes), set[str]()) else None
 
 
@@ -420,6 +426,7 @@ def _of_part(measure: str, before: str, metric: str, members: Collection[str]) -
     family, _, name = metric.partition(":")
     if family not in {"fin", "calc"} or ":" in name:
         return False  # a KPI, a segment line or a formula over one names its own subject
+    measure = _EXCLUDED.sub("", measure)  # "operating income before acquisition costs"
     near = re.split(r"[^\w\s-]", before)[-1].split()[-2:]
     own = _subject(name.replace("_", " "))
     words = _subject(_BASIS_WORD.sub(" ", " ".join([*near, measure]))) - own
@@ -466,7 +473,10 @@ def admit(
         return None, "part_of_company"
     if not all(artifacts.states(v, quote, passage.text) for v in (low, high) if v is not None):
         return None, "number_not_in_quote"
-    points = {float(n.strip(",.").replace(",", "")) / 100 for n in _CHANGE.findall(quote)}
+    printed_in = set(_GLUED.findall(quote))
+    if printed_in and _CURRENCY.fullmatch(unit := str(raw.get("unit"))) and unit not in printed_in:
+        return None, "currency_not_in_quote"
+    points = {float(n) / 100 for n in _CHANGE.findall(quote)}
     if metric.endswith("_margin") and low in points:
         return None, "change_not_level"  # "80 basis points of margin expansion"
     target = facts.nearest_end(ends, target) or target
@@ -504,7 +514,7 @@ def _distinct(admitted: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
         return str(claim["metric"]), str(claim["target"]), str(claim["span"])
 
     def figure(claim: Mapping[str, Any]) -> tuple[object, ...]:
-        return (*slot(claim), claim["low"], claim["high"], claim["unit"])
+        return (*slot(claim), *(claim[k] for k in ("comparator", "low", "high", "unit")))
 
     best: dict[tuple[str, str, str, str | None], dict[str, Any]] = {}
     for claim in admitted:
@@ -668,7 +678,8 @@ def _standing(found: Sequence[tuple[Claim, bool]]) -> list[Claim]:
             held.append(claim)
 
     def figure(claim: Claim) -> tuple[object, ...]:
-        return (claim.metric_key, claim.target, claim.span, claim.low, claim.high, claim.unit)
+        bound = (claim.comparator, claim.low, claim.high, claim.unit)
+        return (claim.metric_key, claim.target, claim.span, *bound)
 
     standing = [claim for held in kept.values() for claim in held]
     based = {figure(c) for c in standing if c.basis is not None}
@@ -802,10 +813,10 @@ def judge(store: KernelStore, ticker: str, period_end: str) -> list[Outcome]:
 def _other_basis(claimed: str | None, key: str, stated: str | None) -> bool:
     """Whether a reported figure is on another basis than the claim. A ``fin:`` line is the
     statutory one unless it says otherwise; a company KPI carries its own definition."""
-    adjusted = bool(_bases((stated or "").replace("_", "-")) & {"non_gaap"})
+    held = _bases((stated or "").replace("_", "-"))
     if claimed == "non_gaap":
-        return key.startswith("fin:") and not adjusted
-    return adjusted
+        return held == {"gaap"} or (not held and key.startswith("fin:"))
+    return "non_gaap" in held
 
 
 def _reported(

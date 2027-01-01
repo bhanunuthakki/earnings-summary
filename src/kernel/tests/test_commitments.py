@@ -659,6 +659,7 @@ def test_two_eps_bases_are_kept_and_judged_only_against_their_own_actuals(
         ("fin:eps_diluted", "Non-GAAP", ADJUSTED, "met"),
         ("fin:eps_diluted", "Non-GAAP", None, "cannot_judge"),
         ("kpi:ACME:adjusted_eps", None, ADJUSTED, "met"),  # the company's own definition
+        ("kpi:ACME:adjusted_eps", "GAAP", ADJUSTED, "cannot_judge"),
     ],
 )
 def test_a_reported_figure_judges_only_guidance_on_its_basis(
@@ -1343,11 +1344,39 @@ def test_a_refused_claim_is_kept_whole_with_its_reason(store: KernelStore) -> No
     assert _extract(store, wrong)["refused"] == [{"reason": "number_not_in_quote", "claim": wrong}]
 
 
-def test_a_change_in_a_margin_is_not_its_level(store: KernelStore) -> None:
-    quote = "Our guide has increased to 80 basis points of operating margin expansion."
-    _passage(store, 2, quote)
-    change = _claim(
-        passage_id=2, quote=quote, measure="operating margin", metric="calc:operating_margin",
-        low=0.8, high=None, comparator="eq", unit="percent",
-    )  # fmt: skip
-    assert _extract(store, change)["rejected"] == {"change_not_level": 1}
+@pytest.mark.parametrize(
+    ("quote", "measure", "metric", "low", "unit", "reason"),
+    [
+        ("Our guide is now 80 basis points of margin expansion.", "margin",
+         "calc:operating_margin", 0.8, "percent", "change_not_level"),
+        ("We expect margin to expand by 80 to 100 bps.", "margin",
+         "calc:operating_margin", 0.8, "percent", "change_not_level"),
+        ("We expect revenue of around 50 bDKK.", "revenue",
+         "fin:revenue", 50e9, "USD", "currency_not_in_quote"),
+        ("We expect revenue of around 50 bDKK.", "revenue", "fin:revenue", 50e9, "DKK", None),
+        ("We expect revenue excluding acquisitions of $2 billion.", "revenue excluding acquisitions",
+         "fin:revenue", 2e9, "USD", None),
+    ],
+)  # fmt: skip
+def test_a_claim_is_a_level_in_the_currency_its_quote_prints(
+    quote: str, measure: str, metric: str, low: float, unit: str, reason: str | None
+) -> None:
+    passage = passages.Passage(1, 1, "transcript_turn", "Jane Roe", None, None, None, quote)
+    raw = {
+        "passage_id": 1, "quote": quote, "measure": measure, "metric": metric, "low": low,
+        "comparator": "eq", "unit": unit, "span": "year", "target_period_end": "2027-12-31",
+    }  # fmt: skip
+    claim, why = commitments.admit(raw, {1: passage}, {metric}, "2026-12-31")
+    assert why == reason and (claim is None) == (reason is not None)
+
+
+def test_a_measure_from_another_sentence_sets_no_basis() -> None:
+    text = "We expect GAAP diluted EPS of $2.1. Adjusted EPS of $7.2 is our target."
+    passage = passages.Passage(1, 1, "transcript_turn", "Jane Roe", None, None, None, text)
+    raw = {
+        "passage_id": 1, "quote": "Adjusted EPS of $7.2 is our target.", "basis": "gaap",
+        "measure": "GAAP diluted EPS", "metric": "fin:eps_diluted", "low": 7.2, "unit": "USD",
+        "comparator": "eq", "span": "year", "target_period_end": "2027-12-31",
+    }  # fmt: skip
+    claim, _ = commitments.admit(raw, {1: passage}, {"fin:eps_diluted"}, "2026-12-31")
+    assert claim is not None and claim["basis"] is None
