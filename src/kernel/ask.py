@@ -1,8 +1,8 @@
 """``kernel ask``: one owner question, answered from kernel evidence through the readout gate.
 
-Tool-less by design: the evidence is the readout bundle for the quarter (``loop.evidence``),
-every admitted quarterly fact of the issuer, and the passages that best match the question's
-words. One membership call writes the answer, or first asks for up to ``FOLLOW_UPS`` searches of
+Tool-less by design: the evidence is the readout bundle for the quarter (``loop.evidence``) with
+only those of its passages that best match the question, every admitted fact of the last
+``QUARTERS`` quarters, one line a metric, and the best matches from the issuer's other documents. One membership call writes the answer, or first asks for up to ``FOLLOW_UPS`` searches of
 the stored passages (``SEARCH: <query>``), each answered by one more call;
 ``artifacts.check`` verifies every figure and verdict; a refused answer gets one revision, then the failures are shown above the unverified draft.
 Each exchange is stored in ``conversations``/``messages``; a follow-up turn names its
@@ -15,6 +15,7 @@ the portfolio scope only).
 from __future__ import annotations
 
 import datetime as dt
+import html
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -22,14 +23,16 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from kernel import artifacts, facts, issuers, loop, passages, portfolio, tenets, thesis
-from kernel.store import KernelStore
+from kernel.store import FISCAL_WEEK_DAYS, KernelStore
 
-PROMPT_VERSION = "kernel-ask@6"  # 6: follow-up searches, calculation tokens; 5: fact tokens
+PROMPT_VERSION = "kernel-ask@7"  # 7: a line a metric, matching tables only; 6: follow-up searches, calculation tokens; 5: fact tokens
 PORTFOLIO = "PORTFOLIO"
 HISTORY_TURNS = 6  # earlier messages a follow-up shows the writer
 NO_EVIDENCE = "Not in the evidence:"
 QUARTERS = 6  # quarterly history offered to the writer
 SEARCH_LIMIT = 12
+TABLE_CHARS = 12_000  # the quarter's number tables: most of their figures are facts already
+TABLE_DIGITS = 0.15  # prose measured under this share of digits, tables over it
 FOLLOW_UPS, FOLLOW_UP_PASSAGES = 2, 8  # searches the writer may ask for, new passages of each
 _SEARCH = re.compile(r"[\s`*]*SEARCH(?:\s+([A-Za-z0-9.-]+))?\s*:[ \t]*([^\n`]*)")
 _STOP = frozenset(
@@ -117,24 +120,20 @@ def bundle(
         },
         reverse=True,
     )[:QUARTERS]
-    evidence["history"] = [
-        {
-            "cite": f.cite,
-            "metric": f.metric_key,
-            "label": f.metric_label,
-            "period_end": f.period_end,
-            "period_type": f.period_type,
-            "value": f.value,
-            "unit": f.unit,
-            "basis": f.basis,
-        }
-        for f in found.facts
-        if f.period_end in quarters
-        and f.dims == "{}"
-        and f.cite not in cited
-        and f.value is not None
-    ]
+    lines: dict[str, list[str]] = {}
+    for f in sorted(found.facts, key=lambda f: f.period_end, reverse=True):
+        if (
+            f.period_end in quarters
+            and f.dims == "{}"
+            and f.cite not in cited
+            and f.value is not None
+        ):
+            head = f"{f.metric_key} ({f.metric_label}), {f.unit}, {f.basis}"
+            cell = f"{f.period_end} {f.period_type} {round(f.value, 4):.15g} {f.cite}"
+            lines.setdefault(head, []).append(cell)
+    evidence["history"] = [f"{head}: " + "; ".join(cells) for head, cells in lines.items()]
     terms = _terms(question)
+    evidence["passages"] = _trimmed(store, evidence["passages"], terms, issuer_id, period_end)
     shown = {
         row["cite"]
         for name in ("passages", "later_announcements")
@@ -155,6 +154,37 @@ def bundle(
         if p.cite not in shown and (allowed_docs is None or p.document_id in allowed_docs)
     ]
     return evidence
+
+
+def _is_table(text: str) -> bool:
+    shown = [c for c in html.unescape(text) if not c.isspace()]
+    return sum(c.isdigit() for c in shown) >= TABLE_DIGITS * max(1, len(shown))
+
+
+def _trimmed(
+    store: KernelStore,
+    given: list[dict[str, Any]],
+    terms: str,
+    issuer_id: int,
+    period_end: str,
+) -> list[dict[str, Any]]:
+    """All that was said and written in the quarter, and the number tables that best match the
+    question, up to ``TABLE_CHARS``, in source order."""
+    match = passages.match_expression(terms, any_term=True)
+    day = dt.date.fromisoformat(period_end[:10])
+    first, last = (
+        (day + dt.timedelta(days=days)).isoformat()
+        for days in (-FISCAL_WEEK_DAYS, FISCAL_WEEK_DAYS)
+    )
+    ranked = store.search_issuer_passages(match, issuer_id, first, last, limit=200) if match else []
+    size = {row["cite"]: len(row["text"]) for row in given if _is_table(row["text"])}
+    kept, used = set[str](), 0
+    for row in ranked:
+        cite = f"[p:{row['id']}]"
+        if cite in size and used + size[cite] <= TABLE_CHARS:
+            kept.add(cite)
+            used += size[cite]
+    return [row for row in given if row["cite"] not in size or row["cite"] in kept]
 
 
 def _terms(question: str) -> str:
@@ -205,7 +235,7 @@ def prompt(
         else ""
     )
     return (
-        f"<skill>\n{loop.skill(skill)}\n</skill>\n\n<evidence>\n{json.dumps(evidence, indent=1, default=str)}\n"
+        f"<skill>\n{loop.skill(skill)}\n</skill>\n\n<evidence>\n{json.dumps(evidence, default=str, ensure_ascii=False)}\n"
         f"</evidence>\n\n{earlier}<question>\n{question}\n</question>\n\nReturn only the answer in Markdown"
         + (
             f", or one line to search the stored passages first ({searches} left): "
@@ -239,6 +269,13 @@ def _answer(reply: str) -> str:
     if _SEARCH.match(reply):
         return f"{NO_EVIDENCE} the follow-up searches did not find it."
     return reply.strip()
+
+
+def purpose(store: KernelStore, ticker: str, conversation_id: int | None = None) -> str:
+    """What ``harness.ROUTES`` calls this question: one about the whole portfolio shows what the
+    owner holds, and a conversation keeps the subject it began with."""
+    scope, _ = history(store, conversation_id)
+    return "portfolio" if (scope or ticker).upper() == PORTFOLIO else "ask"
 
 
 def ask(

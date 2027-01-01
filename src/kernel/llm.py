@@ -29,6 +29,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -41,6 +42,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlparse
 
 import requests
 
@@ -83,6 +85,15 @@ GEMINI_KEY_VAR = "GEMINI_API_KEY"  # pragma: allowlist secret
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 GEMINI_USD_PER_MILLION = (3.0, 15.0)  # input, output (thinking tokens are output)
 GEMINI_MAX_OUTPUT = 65_536  # thinking counts here: about 33k on a large prompt at "high"
+OLLAMA_TRANSPORT = "ollama_local"
+OLLAMA_PREFIX = "ollama:"
+OLLAMA_DEFAULT_URL = "http://127.0.0.1:11434"
+OLLAMA_DEFAULT_MODEL = "qwen3.8:27b"
+OLLAMA_DEFAULT_NUM_CTX = 32_768
+OLLAMA_CHARS_PER_TOKEN = 2.5  # measured on lines full of figures; prose is nearer 4
+_TAILNET = ipaddress.ip_network("100.64.0.0/10")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_THINK_BLOCK = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 _QUOTA = ("usage limit", "limit will reset", "weekly limit", "5-hour limit", "out of extra usage")
 _QUOTA += ("session limit", "resets ")
 # A plan without the model. The CLI's exact words are not verified, so the pattern is loose.
@@ -169,6 +180,10 @@ _PAUSES = {
     AGY_TRANSPORT: {"quota", "auth", "no_cli"},
     FACTORY_TRANSPORT: {"quota", "auth", "no_cli"},
 }
+
+
+# Factory could not give the model asked for, so ``claude -p`` is asked next.
+_DROID_SKIPS = {"model_unavailable", "tools_unverified", "model_substituted"}
 
 
 def deferrable(error: LLMError) -> bool:
@@ -392,7 +407,7 @@ def _claude_complete(
                 ),
             )
         except LLMError as error:
-            if not (deferrable(error) or error.reason in {"model_unavailable", "tools_unverified"}):
+            if not (deferrable(error) or error.reason in _DROID_SKIPS):
                 raise
             primary_error = f"{error.transport}:{error.reason}"
     try:
@@ -975,11 +990,14 @@ def droid_complete(
             raise fail(_droid_reason(seen, default))
         if not isinstance(result, str) or not result.strip():
             raise fail("bad_output")
+        served = _droid_answered(body, base_model)
+        if not served.startswith(base_model):  # Factory may route a call to another model
+            raise fail("model_substituted")
         usage = body.get("usage")
         tokens = cast("dict[str, Any]", usage) if isinstance(usage, dict) else {}
         return Completion(
             result.strip(),
-            _droid_answered(body, base_model),
+            served,
             transport=FACTORY_TRANSPORT,
             elapsed_ms=elapsed_ms,
             input_tokens=_num(tokens.get("input_tokens")),
@@ -1189,12 +1207,126 @@ def gemini(
     )
 
 
+def is_ollama(model: str) -> bool:
+    """Whether ``model`` addresses a local Ollama model (``ollama:<tag>``)."""
+    return model.startswith(OLLAMA_PREFIX)
+
+
+def ollama_model(model: str) -> str:
+    """Strip the ``ollama:`` transport prefix to get the Ollama model tag."""
+    return model.removeprefix(OLLAMA_PREFIX)
+
+
+def ollama_url(override: str | None = None) -> str:
+    """Configured Ollama base URL (``ES_OLLAMA_URL`` or local loopback default)."""
+    raw = (override or os.environ.get("ES_OLLAMA_URL") or OLLAMA_DEFAULT_URL).strip()
+    return (raw or OLLAMA_DEFAULT_URL).rstrip("/")
+
+
+def is_own_network(url: str) -> bool:
+    """Whether ``url`` is this machine or an address of the owner's Tailscale network, the only
+    places the local model is reached at (owner, 2026-12-31)."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    if host in _LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(host) in _TAILNET
+    except ValueError:
+        return False  # a name can be pointed anywhere
+
+
+def ollama_complete(
+    prompt: str,
+    *,
+    model: str = OLLAMA_DEFAULT_MODEL,
+    base_url: str | None = None,
+    num_ctx: int = OLLAMA_DEFAULT_NUM_CTX,
+    think: bool = True,
+    post: Callable[..., Any] = requests.post,
+    timeout_s: int = 600,
+) -> Completion:
+    """Run one prompt against Ollama ``/api/chat`` on the owner's own network; any other address is
+    refused. Ollama drops the start of a prompt that does not fit, so one that may not is refused
+    too, and so is an answer cut off at the end. Thinking is on: it is how the model was tested."""
+    tag = ollama_model(model)
+    recorded_model = model if is_ollama(model) else f"{OLLAMA_PREFIX}{tag}"
+    root = ollama_url(base_url)
+    start = time.monotonic()
+
+    def fail(reason: str) -> LLMError:
+        elapsed = int((time.monotonic() - start) * 1000)
+        return LLMError(
+            reason, model=recorded_model, elapsed_ms=elapsed, transport=OLLAMA_TRANSPORT
+        )
+
+    if not is_own_network(root):
+        raise fail("not_own_network")
+    if len(prompt) > OLLAMA_CHARS_PER_TOKEN * num_ctx:
+        raise fail("prompt_too_long")
+    body: dict[str, Any] = {
+        "model": tag,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        "think": think,
+        "options": {"num_ctx": num_ctx},
+    }
+    try:
+        response = post(f"{root}/api/chat", json=body, timeout=timeout_s, allow_redirects=False)
+    except requests.Timeout:
+        raise fail("timeout") from None
+    except requests.ConnectionError:
+        raise fail("ollama_unreachable") from None
+    except requests.RequestException as error:
+        raise fail(f"transport_{type(error).__name__}") from None
+    status = int(response.status_code)
+    if status == 404:
+        raise fail("model_not_found")
+    if status != 200:
+        raise fail(f"http_{status}")
+    try:
+        payload: object = response.json()
+    except ValueError:
+        raise fail("bad_output") from None
+    if not isinstance(payload, dict):
+        raise fail("bad_output")
+    got = cast("dict[str, Any]", payload)
+    if got.get("done_reason") == "length":
+        raise fail("answer_cut_off")
+    message = got.get("message")
+    raw_content = (
+        cast("dict[str, Any]", message).get("content") if isinstance(message, dict) else None
+    )
+    if not isinstance(raw_content, str):
+        raise fail("bad_output")
+    cleaned = _THINK_BLOCK.sub("", raw_content).strip()
+    if not cleaned:
+        raise fail("empty_answer")
+    return Completion(
+        cleaned,
+        recorded_model,
+        transport=OLLAMA_TRANSPORT,
+        elapsed_ms=int((time.monotonic() - start) * 1000),
+        input_tokens=_num(got.get("prompt_eval_count")),
+        output_tokens=_num(got.get("eval_count")),
+        cost_usd=0.0,
+    )
+
+
 def record(
-    store: KernelStore, outcome: Completion | LLMError, *, ticker: str, purpose: str, prompt: str
+    store: KernelStore,
+    outcome: Completion | LLMError,
+    *,
+    ticker: str,
+    purpose: str,
+    prompt: str,
+    lane: str | None = None,
 ) -> None:
     """Write one ``runs`` row (job ``llm_call``). The prompt is stored as a sha256 only."""
     ok = isinstance(outcome, Completion)
-    detail = {
+    detail: dict[str, Any] = {
         "ticker": ticker,
         "purpose": purpose,
         "model": outcome.model,
@@ -1207,6 +1339,8 @@ def record(
         "cost_usd": outcome.cost_usd,
         "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
     }
+    if lane is not None:
+        detail["lane"] = lane
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     own = not store.in_transaction
     if own:
@@ -1232,7 +1366,7 @@ def call(
     *,
     ticker: str,
     purpose: str,
-    model: str = MODEL,
+    model: str | None = None,
     fallback: bool = True,
     allow_api_key: bool = False,
     documents: Sequence[bytes] = (),
@@ -1241,8 +1375,18 @@ def call(
     allow_eval_evening: bool = False,
 ) -> Completion:
     """Single recorded LLM gateway: enforces PT protected windows, routes subscription or capped
-    metered-eval calls, controls cross-family fallback, and writes one ``llm_call`` row."""
-    if check_protected:
+    metered-eval calls, controls cross-family fallback, and writes one ``llm_call`` row.
+    ``harness.route`` names the model when ``model`` is not given. A private purpose is answered
+    by the local model alone, whatever ``model`` says."""
+    from kernel import harness
+
+    if purpose not in harness.ROUTES:
+        raise ValueError(f"no such purpose: {purpose}; name it in harness.ROUTES first")
+    set_to = harness.route(store, purpose)
+    lane = set_to.lane
+    if model is None or (lane == harness.PRIVATE and not is_ollama(model)):
+        model = set_to.model
+    if check_protected and not is_ollama(model):
         from kernel import loop
 
         if loop.in_protected_window(allow_eval_evening=allow_eval_evening):
@@ -1257,10 +1401,14 @@ def call(
                     else CLAUDE_TRANSPORT
                 ),
             )
-            record(store, blocked, ticker=ticker, purpose=purpose, prompt=prompt)
+            record(store, blocked, ticker=ticker, purpose=purpose, prompt=prompt, lane=lane)
             raise blocked
 
     def dispatch() -> Completion:
+        if is_ollama(model):
+            if documents:
+                raise LLMError("documents_unsupported", model=model, transport=OLLAMA_TRANSPORT)
+            return ollama_complete(prompt, model=model)
         if is_gemini(model) and spend_budget is not None and model != agy_model(model):
             if spend_budget.spent_usd >= spend_budget.cap_usd:
                 raise LLMError("spend_cap", model=model, transport=GEMINI_TRANSPORT)
@@ -1288,9 +1436,9 @@ def call(
     try:
         done = dispatch()
     except LLMError as error:
-        record(store, error, ticker=ticker, purpose=purpose, prompt=prompt)
+        record(store, error, ticker=ticker, purpose=purpose, prompt=prompt, lane=lane)
         raise
-    record(store, done, ticker=ticker, purpose=purpose, prompt=prompt)
+    record(store, done, ticker=ticker, purpose=purpose, prompt=prompt, lane=lane)
     return done
 
 
@@ -1298,7 +1446,7 @@ def writer(
     store: KernelStore,
     purpose: str,
     *,
-    model: str = MODEL,
+    model: str | None = None,
     fallback: bool = True,
     allow_api_key: bool = False,
     check_protected: bool = True,

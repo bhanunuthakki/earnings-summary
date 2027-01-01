@@ -38,6 +38,12 @@ def _noon_pt_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(loop, "_clock", lambda: noon_pt)
 
 
+@pytest.fixture(autouse=True)
+def _no_local_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test reaches a model that happens to run on this machine: nothing listens on port 9."""
+    monkeypatch.setenv("ES_OLLAMA_URL", "http://127.0.0.1:9")
+
+
 @pytest.fixture
 def semiannual_issuer(monkeypatch: pytest.MonkeyPatch) -> str:
     """The ticker of a synthetic HKEX issuer: USD reports twice a year, none of them at SEC."""

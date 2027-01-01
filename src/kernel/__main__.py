@@ -4,7 +4,7 @@ Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``decisions
 ``passages``, ``save``, ``roster``, ``commitments``, ``prebrief``, ``ask``, ``ask-eval``, ``serve``,
 ``market``, ``value``, ``dcf``, ``portfolio``, ``research``, ``feeds``, ``backup``,
 ``restore``, ``drill``, ``offsite``, ``decrypt``, ``migrate``, ``doctor``; and from ``lens_cli``: ``lens``, ``respond``,
-``tenets``, ``eval``; from ``chain``: ``chain``; and from ``review``: ``review``.
+``tenets``, ``eval``; from ``chain``: ``chain``; from ``review``: ``review``; and from ``harness``: ``harness``.
 """
 
 from __future__ import annotations
@@ -40,6 +40,7 @@ from kernel import (
     facts,
     gdrive,
     guards,
+    harness,
     insiders,
     ir_docs,
     journal,
@@ -448,6 +449,7 @@ def _command(argv: list[str] | None) -> int:
     lens_cli.register(commands)
     chain.register(commands)
     review.register(commands)
+    harness.register(commands)
     args = parser.parse_args(argv)
     if args.command == "decisions":
         return decisions.run(args)
@@ -457,6 +459,8 @@ def _command(argv: list[str] | None) -> int:
         return chain.run(args)
     if args.command == "review":
         return review.run(args)
+    if args.command == "harness":
+        return harness.run(args)
 
     if args.command in {"backup", "migrate"}:
         store = KernelStore.open(args.db, any_version=True)
@@ -515,17 +519,22 @@ def _command(argv: list[str] | None) -> int:
             if args.no_llm
             else llm.writer(store, "post_earnings_readout", allow_api_key=args.allow_api_key)
         )
-        grade = None if args.no_llm else llm.writer(store, "prediction_grade")
         result = loop.run_once(
             store,
             args.db,
             since=args.since,
             writer=writer,
-            model=llm.MODEL,  # the one asked for; a saved readout names the one that answered
+            model=harness.route(store, loop.KIND).model,
             sec=not args.no_sec,
             tracker=None
             if args.no_tracker
             else args.tracker or os.environ.get("PORTFOLIO_TRACKER_URL") or roster.TRACKER_URL,
+            brief_writer=None
+            if args.no_llm
+            else llm.writer(store, prebrief.KIND, allow_api_key=args.allow_api_key),
+            claims_writer=None
+            if args.no_llm
+            else llm.writer(store, "commitments", allow_api_key=args.allow_api_key),
             tone_writer=None
             if args.no_llm
             else llm.writer(store, "transcript_qa_judgment", allow_api_key=args.allow_api_key),
@@ -536,7 +545,6 @@ def _command(argv: list[str] | None) -> int:
             if args.no_llm
             else llm.writer(store, "deck_notes"),
             risk_source=None if args.no_sec else market.Yahoo(),
-            grade_writer=None if grade is None else lambda prompt: grade(prompt, "predictions"),
             root=args.root,
             cma_out=args.cma_out or args.db.with_name("book_cma.json"),
             only=args.ticker,
@@ -637,7 +645,7 @@ def _command(argv: list[str] | None) -> int:
             written = llm.writer(store, "call_kpis")
             done = call_kpis.run(
                 store, ticker, lambda asked: written(asked, ticker), quarters=args.quarters,
-                model=llm.MODEL,
+                model=harness.route(store, "call_kpis").model,
             )  # fmt: skip
         finally:
             store.close()
@@ -671,7 +679,7 @@ def _command(argv: list[str] | None) -> int:
                 args.ticker.upper(),
                 args.period,
                 lambda asked: written(asked, args.ticker.upper()),
-                model=llm.MODEL,
+                model=harness.route(store, "commitments").model,
             )
             print(json.dumps(done, indent=2))
             return 1 if done["status"].startswith("parse_failed") else 0
@@ -692,7 +700,7 @@ def _command(argv: list[str] | None) -> int:
                 ticker,
                 llm.writer(store, research.KIND),
                 today=today,
-                model=llm.MODEL,
+                model=harness.route(store, research.KIND).model,
                 plan_first=True,
             )
         finally:
@@ -715,7 +723,13 @@ def _command(argv: list[str] | None) -> int:
                     as_of = dt.date.fromisoformat(plan.due) if plan else dt.date.today()
                 else:
                     as_of = dt.date.fromisoformat(args.as_of) if args.as_of else dt.date.today()
-                got = prebrief.write(store, ticker, writer, as_of=as_of, model=llm.MODEL)
+                got = prebrief.write(
+                    store,
+                    ticker,
+                    writer,
+                    as_of=as_of,
+                    model=harness.route(store, prebrief.KIND).model,
+                )
                 results.append(asdict(got) | {"as_of": as_of.isoformat()})
         finally:
             store.close()
@@ -727,7 +741,10 @@ def _command(argv: list[str] | None) -> int:
             print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
             return 4
         store = KernelStore.open(args.db)
-        written = llm.writer(store, "ask")
+        asked_in = args.conversation if args.command == "ask" else None
+        about = (args.ticker or "") if args.command == "ask" else ""
+        asked_as = ask.purpose(store, about, asked_in)
+        written = llm.writer(store, asked_as)
 
         def answer_writer(prompt: str) -> str:
             return written(prompt, (args.ticker or "ask") if args.command == "ask" else "ask-eval")
@@ -743,7 +760,7 @@ def _command(argv: list[str] | None) -> int:
                     args.question,
                     answer_writer,
                     period_end=args.period,
-                    model=llm.MODEL,
+                    model=harness.route(store, asked_as).model,
                     conversation_id=args.conversation,
                 )
                 print(json.dumps(asdict(got), indent=2))
@@ -751,7 +768,9 @@ def _command(argv: list[str] | None) -> int:
             items = json.loads(args.items.read_text())["questions"]
             if args.only:
                 items = [item for item in items if item["id"] in set(args.only)]
-            report = ask.evaluate(store, items, answer_writer, model=llm.MODEL)
+            report = ask.evaluate(
+                store, items, answer_writer, model=harness.route(store, asked_as).model
+            )
             print(json.dumps(report, indent=2))
             return 0
         finally:
@@ -765,14 +784,15 @@ def _command(argv: list[str] | None) -> int:
         ) -> int | None:
             if loop.in_protected_window():
                 raise ValueError(loop.PROTECTED)
-            written = llm.writer(store, "ask")
+            asked_as = ask.purpose(store, ticker, conversation)
+            written = llm.writer(store, asked_as)
             try:
                 got = ask.ask(
                     store,
                     ticker,
                     question,
                     lambda p: written(p, ticker or "ask"),
-                    model=llm.MODEL,
+                    model=harness.route(store, asked_as).model,
                     conversation_id=conversation,
                 )
             except llm.LLMError as error:  # recorded in runs; the page gets the reason only
@@ -1044,7 +1064,11 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
             continue
         if args.feed == "factors":
             out[ticker] = factors.refresh(
-                store, ticker, lambda p, t=ticker: written(p, t), root=args.root, model=llm.MODEL
+                store,
+                ticker,
+                lambda p, t=ticker: written(p, t),
+                root=args.root,
+                model=harness.route(store, "business_factor_taxonomy").model,
             )
             continue
         if args.feed == "ir-docs":

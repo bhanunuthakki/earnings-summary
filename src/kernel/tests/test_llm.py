@@ -192,11 +192,11 @@ def test_record_stores_hash_not_prompt(tmp_path: Path) -> None:
         store,
         llm.Completion("out", "m", elapsed_ms=5),
         ticker="NU",
-        purpose="p",
+        purpose="ask",
         prompt=PRIVATE_PROMPT,
     )
     llm.record(
-        store, llm.LLMError("timeout", model="m"), ticker="NU", purpose="p", prompt=PRIVATE_PROMPT
+        store, llm.LLMError("timeout", model="m"), ticker="NU", purpose="ask", prompt=PRIVATE_PROMPT
     )
     rows = store.conn.execute("SELECT status, reason_code, detail_json FROM runs").fetchall()
     assert [(r[0], r[1]) for r in rows] == [("ok", None), ("failed", "timeout")]
@@ -259,7 +259,7 @@ def test_quota_with_permission_retries_on_claude_api_key(
     assert envs[1]["ANTHROPIC_API_KEY"] == PLACEHOLDER_KEY
     assert llm.API_KEY_VAR not in envs[1]
     store = KernelStore.create(tmp_path / "k.db")
-    llm.record(store, done, ticker="NU", purpose="p", prompt="p")
+    llm.record(store, done, ticker="NU", purpose="ask", prompt="p")
     detail = json.loads(store.conn.execute("SELECT detail_json FROM runs").fetchone()[0])
     assert detail["transport"] == "api_key_cli" and detail["cost_usd"] == 0.01
     assert PLACEHOLDER_KEY not in json.dumps(detail)
@@ -550,7 +550,7 @@ def test_the_eval_candidate_stops_at_the_spend_cap_and_its_cost_is_recorded(
 
     monkeypatch.setattr(llm, "agy_complete", agy)
     # with no cap, or under Antigravity's own name (the judge), a call is never metered
-    lens_cli.recorded(store, "lens")("p", "gemini-4-neon", "ACME")
+    lens_cli.recorded(store, "bear_case")("p", "gemini-4-neon", "ACME")
     complete("p", llm.AGY_MODEL, "ACME")
     assert asked == [llm.AGY_MODEL, llm.AGY_MODEL] and seen == ["p1", "p2"]
     store.close()
@@ -659,7 +659,7 @@ def test_double_fallback_preserves_chain_and_primary_error_in_runs(
     monkeypatch.setattr(llm.shutil, "which", _which)
     monkeypatch.setattr(llm.subprocess, "run", run)
     store = KernelStore.create(tmp_path / "k.db")
-    done = llm.call(store, "p", ticker="ACME", purpose="readout")
+    done = llm.call(store, "p", ticker="ACME", purpose="post_earnings_readout")
     assert done.model == llm.CLAUDE_FALLBACK_MODEL
     assert done.fallback_from == f"{llm.MODEL} -> {llm.FALLBACK_MODEL}"
     assert done.primary_error == "antigravity_cli:quota -> subscription_cli:model_unavailable"
@@ -736,7 +736,7 @@ def test_llm_call_enforces_pt_protected_window_and_fallback_flag(
     morning_pt = dt.datetime(2026, 12, 2, 4, 15, tzinfo=loop.PT)
     monkeypatch.setattr(loop, "_clock", lambda: morning_pt)
     with pytest.raises(llm.LLMError) as blocked:
-        llm.call(store, "p", ticker="ACME", purpose="readout")
+        llm.call(store, "p", ticker="ACME", purpose="post_earnings_readout")
     assert blocked.value.reason == "protected_window" and calls == []
     assert store.runs("llm_call")[-1]["reason_code"] == "protected_window"
 
@@ -744,7 +744,7 @@ def test_llm_call_enforces_pt_protected_window_and_fallback_flag(
     evening_day1_pt = dt.datetime(2026, 12, 1, 20, 30, tzinfo=loop.PT)
     monkeypatch.setattr(loop, "_clock", lambda: evening_day1_pt)
     with pytest.raises(llm.LLMError, match="protected_window"):
-        llm.call(store, "p", ticker="ACME", purpose="readout")
+        llm.call(store, "p", ticker="ACME", purpose="post_earnings_readout")
     done = llm.call(store, "p", ticker="ACME", purpose="model_eval", allow_eval_evening=True)
     assert done.model == llm.FALLBACK_MODEL and calls == ["/bin/agy", "/bin/claude"]
 
@@ -869,7 +869,7 @@ def test_gemini_documents_with_fallback_false_refuses_silent_family_switch(
             store,
             "p",
             ticker="ACME",
-            purpose="deck",
+            purpose="deck_notes",
             model=llm.MODEL,
             fallback=False,
             documents=[b"%PDF-1.4"],
@@ -900,7 +900,7 @@ def test_agy_recent_status_tracks_ok_auth_recovery_and_fallback(tmp_path: Path) 
             store,
             llm.Completion("ok", llm.MODEL, transport=llm.AGY_TRANSPORT),
             ticker="TSM",
-            purpose="readout",
+            purpose="post_earnings_readout",
             prompt="p1",
         )
         assert llm.agy_recent_status(store) == "ok"
@@ -910,7 +910,7 @@ def test_agy_recent_status_tracks_ok_auth_recovery_and_fallback(tmp_path: Path) 
             store,
             llm.LLMError("quota", model=llm.MODEL, transport=llm.AGY_TRANSPORT),
             ticker="TSM",
-            purpose="readout",
+            purpose="post_earnings_readout",
             prompt="p2",
         )
         assert llm.agy_recent_status(store) == "ok"
@@ -920,7 +920,7 @@ def test_agy_recent_status_tracks_ok_auth_recovery_and_fallback(tmp_path: Path) 
             store,
             llm.LLMError("auth", model=llm.MODEL, transport=llm.AGY_TRANSPORT),
             ticker="TSM",
-            purpose="judge",
+            purpose="owner_bar_grade",
             prompt="p3",
         )
         assert llm.agy_recent_status(store) == "auth_failed"
@@ -930,7 +930,7 @@ def test_agy_recent_status_tracks_ok_auth_recovery_and_fallback(tmp_path: Path) 
             store,
             llm.Completion("ok2", llm.MODEL, transport=llm.AGY_TRANSPORT),
             ticker="TSM",
-            purpose="readout",
+            purpose="post_earnings_readout",
             prompt="p4",
         )
         assert llm.agy_recent_status(store) == "ok"
@@ -946,7 +946,7 @@ def test_agy_recent_status_tracks_ok_auth_recovery_and_fallback(tmp_path: Path) 
                 primary_error=f"{llm.AGY_TRANSPORT}:auth",
             ),
             ticker="TSM",
-            purpose="readout",
+            purpose="post_earnings_readout",
             prompt="p5",
         )
         assert llm.agy_recent_status(store) == "auth_failed"
@@ -1426,7 +1426,9 @@ def test_broken_factory_hop_never_blocks_claude_or_breaks_eval_deferral(
 
     store = KernelStore.create(tmp_path / "k.db")
     try:
-        llm.record(store, paused.value, ticker="ACME", purpose="judge", prompt=PRIVATE_PROMPT)
+        llm.record(
+            store, paused.value, ticker="ACME", purpose="owner_bar_grade", prompt=PRIVATE_PROMPT
+        )
         assert llm.agy_recent_status(store) == "auth_failed"
     finally:
         store.close()

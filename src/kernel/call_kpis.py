@@ -171,6 +171,7 @@ def extract(
     key = artifacts.input_hash([PROMPT_VERSION, ticker, end, asked])
     head |= {"input_sha256": key}
     answer = writer(asked)
+    model = artifacts.answered_by(answer, model)
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     own = not store.in_transaction
     try:

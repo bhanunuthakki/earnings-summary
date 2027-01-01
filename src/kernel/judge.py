@@ -28,6 +28,7 @@ CITE_RE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 FULL_MODEL_ID_RE = re.compile(
     r"claude-[a-z]+-\d+(?:-\d+)*|gemini-\d+(?:\.\d+)*(?:-[a-z0-9.]+)*"
     r"|gpt-\d+(?:\.\d+)*(?:-[a-z0-9.]+)*|o\d+(?:-[a-z0-9.]+)*"
+    r"|ollama:[a-z0-9._-]+(?::[a-z0-9._-]+)*"
 )
 _MODEL_LINE_RE = re.compile(
     r"^(?:written[ \t]+by|authored[ \t]+by|model|generated[ \t]+by)[ \t]*[:\-].*$",
@@ -35,6 +36,8 @@ _MODEL_LINE_RE = re.compile(
 )
 _MODEL_ID_ANY_RE = re.compile(
     r"\b(?:claude-[a-z]+-\d[a-z0-9.-]*|gemini-\d[a-z0-9.-]*|gpt-\d[a-z0-9.-]*|"
+    r"ollama:[a-z0-9._-]+(?::[a-z0-9._-]+)*|"
+    r"(?:qwen|llama|gemma|deepseek|mistral|phi)\d*(?:\.\d+)?[:\-][a-z0-9._-]+|"
     r"gemini\s+\d+(?:\.\d+)?\s+[a-z]+|"
     r"(?:claude\s+)?(?:opus|sonnet|haiku|fable)\s+\d+(?:\.\d+)?)\b",
     re.IGNORECASE,
@@ -99,9 +102,18 @@ class Judge(NamedTuple):
 
 
 def family(model: str) -> str:
-    """``claude``, ``gemini`` or ``codex`` (OpenAI's); another model's family is its first word."""
-    name = model.rpartition("/")[2].lower()
-    return "codex" if re.match(r"gpt|codex|o\d", name) else name.partition("-")[0]
+    """Underlying model family (``claude``, ``gemini``, ``codex``, ``qwen``, ``llama``, etc.).
+
+    Strips transport/provider prefixes (``ollama:``, ``provider/``) so distinct local model
+    families remain independent rather than collapsing under the transport name.
+    """
+    raw = llm.ollama_model(model) if llm.is_ollama(model) else model
+    name = raw.strip().rpartition("/")[2].lower()
+    if re.match(r"gpt|codex|o\d", name):
+        return "codex"
+    head = re.split(r"[:\-]", name, maxsplit=1)[0]
+    alpha = re.match(r"[a-z]+", head)
+    return alpha.group(0) if alpha else head
 
 
 def canonical_id(name: str) -> str:
@@ -131,6 +143,10 @@ def model_markers(name: str) -> set[str]:
         out.add(f"claude {m[1]} {m[2]}.{m[3]}")
     if m := re.fullmatch(r"gemini-(\d+(?:\.\d+)?)-([a-z]+)(?:-[a-z]+)?", base):
         out.add(f"gemini {m[1]} {m[2]}")
+    if llm.is_ollama(base):
+        tag = llm.ollama_model(base)
+        if tag:
+            out.add(tag)
     return out
 
 

@@ -2245,8 +2245,12 @@ def test_run_statuses_are_plain(status: str, detail: dict[str, str | None], plai
 def test_a_failed_ai_call_is_not_called_a_stopped_step(store: KernelStore, tmp_path: Path) -> None:
     """The rows ``llm.record`` writes: their cause is in ``runs.reason_code``."""
     for reason in ("quota", "quota_no_api_key", "timeout"):
-        llm.record(store, llm.LLMError(reason), ticker="ACME", purpose="readout", prompt="x")
-    llm.record(store, llm.Completion("x", "m"), ticker="ACME", purpose="readout", prompt="x")
+        llm.record(
+            store, llm.LLMError(reason), ticker="ACME", purpose="post_earnings_readout", prompt="x"
+        )
+    llm.record(
+        store, llm.Completion("x", "m"), ticker="ACME", purpose="post_earnings_readout", prompt="x"
+    )
     log = _content(reader.trust_page(store, tmp_path)).split("<h2>Recent Step", 1)[1]
     rows = re.findall(r"<td class='name'>AI call</td><td>(.*?)</td><td class='num'>(\d+)", log)
     assert {(_words(status), int(n)) for status, n in rows} == {

@@ -13,7 +13,7 @@ One run, for every portfolio issuer:
    ``fetch_macro_series`` 05:35), ``portfolio.book_cma`` (realized book volatility, saved
    as a series and written to ``book_cma.json`` beside the database; legacy
    ``export_book_cma.py``), ``decisions.sync`` (unmatched material tracker fills recorded
-   for explanation; no LLM), ``risk.save_fits`` (each evaluation name's fit; legacy stage 0f),
+   for explanation; no LLM), ``harness.sync`` (the log of model routes), ``risk.save_fits`` (each evaluation name's fit; legacy stage 0f),
    ``scale.scan`` (figures off their own history by a scale step, marked suspect; legacy
    stage 3), ``extract.resection_issuer`` (reports of the last 8 quarters split again when a
    newer section parser would split them differently), ``core_ratios`` (margins, capital
@@ -68,6 +68,7 @@ from kernel import (
     facts,
     filings,
     guards,
+    harness,
     insiders,
     ir_docs,
     issuers,
@@ -1356,12 +1357,13 @@ def run_once(
     now: Callable[[], dt.datetime] = now_pt,
     sec: bool = True,
     tracker: str | None = None,
+    brief_writer: Writer | None = None,
+    claims_writer: Writer | None = None,
     tone_writer: Writer | None = None,
     kpi_writer: Writer | None = None,
     deck_writer: PdfWriter | None = None,
     root: Path = thesis.DEFAULT_ROOT,
     risk_source: market.Source | None = None,
-    grade_writer: Callable[[str], str] | None = None,
     cma_out: Path | None = None,
     only: Sequence[str] = (),
 ) -> dict[str, Any]:
@@ -1402,6 +1404,7 @@ def run_once(
     }
     try:
         _pass(store, detail, since=since, writer=writer, model=model, now=now, sec=sec,
+              brief_writer=brief_writer, claims_writer=claims_writer,
               tone_writer=tone_writer, kpi_writer=kpi_writer, deck_writer=deck_writer,
               root=root, only=only)  # fmt: skip
         detail["daily"] = (
@@ -1412,7 +1415,6 @@ def run_once(
                 now=now,
                 tracker=tracker,
                 risk_source=risk_source,
-                grade_writer=grade_writer,
                 cma_out=cma_out,
                 root=root,
             )
@@ -1561,6 +1563,8 @@ def _pass(
     model: str | None,
     now: Callable[[], dt.datetime],
     sec: bool,
+    brief_writer: Writer | None,
+    claims_writer: Writer | None,
     tone_writer: Writer | None,
     root: Path,
     kpi_writer: Writer | None = None,
@@ -1656,12 +1660,12 @@ def _pass(
             else:
                 with _timed(seconds, "commitments"):
                     detail["commitments"].append(
-                        _commitments(store, ticker, period_end, writer, model)
+                        _commitments(store, ticker, period_end, claims_writer or writer, model)
                     )
         if writer is not None and not protected(now()):
             with _timed(seconds, "prebriefs"):
                 detail["prebriefs"].append(
-                    prebrief_step(store, ticker, writer, now().date(), model, sec)
+                    prebrief_step(store, ticker, brief_writer or writer, now().date(), model, sec)
                 )
     if decks is not None:  # decks of quarters already reported, once every report is written
         with _timed(seconds, "deck_notes"):
@@ -1779,7 +1783,6 @@ def daily(
     now: Callable[[], dt.datetime],
     tracker: str | None,
     risk_source: market.Source | None,
-    grade_writer: Callable[[str], str] | None = None,
     cma_out: Path | None = None,
     root: Path = thesis.DEFAULT_ROOT,
 ) -> dict[str, Any]:
@@ -1787,7 +1790,6 @@ def daily(
     duty for the next pass. Each pass that runs one is a ``daily_duties`` run."""
     from kernel import decisions, risk, scale  # build on loop
 
-    del grade_writer  # kept in signature for caller compatibility; no daily LLM grading
     today = now().date()
     done = done_today(store, today)
     results: dict[str, Any] = {}
@@ -1862,6 +1864,8 @@ def daily(
         attempt("ratios", rated)
     if "guards" not in done:  # in code, no LLM: the thesis guards that cannot fire
         attempt("guards", lambda: (guards.record(store, covered(store, root), root), True))
+    if "routes" not in done:  # which model answers what, logged when it changes
+        attempt("routes", lambda: (harness.sync(store), True))
     if "dcf" not in done:  # a print newer than the run: rebuild it, the owner's assumptions kept
         attempt("dcf", lambda: (dcf_after_print(store, covered(store, root), today), True))
     if results:

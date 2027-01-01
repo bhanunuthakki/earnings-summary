@@ -18,7 +18,7 @@ prebrief, research, ask and the lenses. ``directives/model_policy.md`` owns the 
 - ``status`` lists the verdicts and whether a candidate is ready: three SWITCH_DOWN verdicts in
   a row (no-evidence HOLDs are neutral) whose pooled parity has a 95% Wilson lower bound of at
   least 0.70 (legacy ``apply_model_switches``). The kernel never switches its own model; the
-  owner changes the pin in ``llm.py``.
+  owner does, with ``kernel harness set``.
 """
 
 from __future__ import annotations
@@ -32,11 +32,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import artifacts, ask, lenses, llm, loop, prebrief, research, thesis
+from kernel import artifacts, ask, harness, lenses, llm, loop, prebrief, research, thesis
 from kernel.judge import CROSS as CROSS
+from kernel.judge import JUDGES, QUEUED, judge_model_for, parse_json, queue, record
 from kernel.judge import NO_THIRD as NO_THIRD
 from kernel.judge import PINNED_SAME as PINNED_SAME
-from kernel.judge import QUEUED, judge_model_for, parse_json, queue, record
 from kernel.judge import Judge as Judge
 from kernel.judge import family as family
 from kernel.store import KernelStore
@@ -386,21 +386,26 @@ def run(
     *,
     candidate: str,
     complete: Complete,
-    incumbent: str = llm.MODEL,
+    incumbent: str | None = None,
     judge: str | None = None,
     min_n: int = MIN_N,
     parity: float = PARITY,
     note: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Evaluate each purpose in the case set and record one verdict row per purpose. ``note``
+    """Evaluate each purpose in the case set and record one verdict row per purpose. The
+    incumbent is the model ``harness.route`` has for the purpose; when that is the candidate, the
+    other family's model is the candidate, so a switched purpose stays under test. ``note``
     (the candidate's price and spend cap) is kept in each verdict's detail. ``judge`` pins the
     judge; ``judge_model_for`` picks it otherwise. A pause queues its purpose and every later
     one, which would meet the same limit."""
-    chosen = judge_model_for([incumbent, candidate], pinned=judge)
     paused: llm.LLMError | None = None
     out: list[dict[str, Any]] = []
     for purpose in sorted({str(c["purpose"]) for c in cases}):
         group = [c for c in cases if c["purpose"] == purpose]
+        current, rival = incumbent or harness.route(store, KINDS[purpose]).model, candidate
+        if current == rival:
+            rival = next(m for f, m in JUDGES.items() if f != family(current))
+        chosen = judge_model_for([current, rival], pinned=judge)
         started = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
         tally = Tally()
         if paused is None:
@@ -408,23 +413,23 @@ def run(
                 tally = contest(
                     store,
                     group,
-                    incumbent=incumbent,
-                    candidate=candidate,
+                    incumbent=current,
+                    candidate=rival,
                     judge=chosen.model,
                     complete=complete,
                 )
             except llm.LLMError as error:  # only a pause is raised this far
                 paused = error
         if paused is not None:
-            sides = {"purpose": purpose, "incumbent": incumbent, "candidate": candidate}
+            sides = {"purpose": purpose, "incumbent": current, "candidate": rival}
             out.append(queue(store, JOB, paused, sides | chosen.detail() | {"policy": POLICY}))
             continue
         rec, label, reason = decide(tally, min_n=min_n, parity=parity)
         detail = (
             {
                 "purpose": purpose,
-                "incumbent": incumbent,
-                "candidate": candidate,
+                "incumbent": current,
+                "candidate": rival,
                 **chosen.detail(tally.judged_by),
                 "policy": POLICY,
                 "gate": artifacts.GATE_VERSION,
@@ -466,7 +471,8 @@ def status(store: KernelStore) -> list[dict[str, Any]]:
         if row["status"] == QUEUED:
             continue  # a pause measured nothing
         detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
-        if detail.get("incumbent") != llm.MODEL or detail.get("policy") != POLICY:
+        current = harness.route(store, KINDS.get(str(detail.get("purpose")), "")).model
+        if detail.get("incumbent") != current or detail.get("policy") != POLICY:
             continue  # evidence for another incumbent or policy is not comparable
         detail["run_id"] = int(row["id"])
         groups.setdefault((str(detail["purpose"]), str(detail["candidate"])), []).append(detail)
@@ -485,7 +491,7 @@ def status(store: KernelStore) -> list[dict[str, Any]]:
             {
                 "purpose": purpose,
                 "candidate": candidate,
-                "incumbent": llm.MODEL,
+                "incumbent": rows[0]["incumbent"],
                 "verdicts": [(r["run_id"], r["recommendation"], r["label"]) for r in rows[:6]],
                 "switch_streak": len(streak),
                 "pooled_parity_lower_bound": round(lower, 3),

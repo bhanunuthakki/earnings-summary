@@ -11,7 +11,18 @@ import pytest
 import requests
 
 from kernel import __main__ as cli
-from kernel import acquire, artifacts, extract, facts, llm, loop, market, passages, valuation
+from kernel import (
+    acquire,
+    artifacts,
+    extract,
+    facts,
+    harness,
+    llm,
+    loop,
+    market,
+    passages,
+    valuation,
+)
 from kernel.store import KernelStore
 
 
@@ -504,7 +515,6 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
             now=lambda: at,
             tracker="http://127.0.0.1:8000",
             risk_source=cast(market.Source, object()),
-            grade_writer=None,
             cma_out=tmp_path / "book_cma.json",
             root=tmp_path,
         )
@@ -518,7 +528,17 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     assert json.loads((tmp_path / "book_cma.json").read_text())["as_of"] == "2026-11-30"
     tracker_up["up"] = True
     later = daily(dt.datetime(2026, 11, 30, 9, 20))
-    first_done = ["book_cma", "dcf", "fit", "guards", "ratios", "risk", "scale", "sections"]
+    first_done = [
+        "book_cma",
+        "dcf",
+        "fit",
+        "guards",
+        "ratios",
+        "risk",
+        "routes",
+        "scale",
+        "sections",
+    ]
     assert later["done_earlier"] == first_done and "risk" not in later
     assert later["decisions"]["recorded"] == 1
     assert daily(dt.datetime(2026, 11, 30, 13, 20)) == {
@@ -530,6 +550,7 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
             "guards",
             "ratios",
             "risk",
+            "routes",
             "scale",
             "sections",
         ]
@@ -550,9 +571,9 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     assert str(tomorrow["risk"]).startswith("failed: ZeroDivisionError")
     runs = store.runs(loop.DAILY)
     assert [json.loads(r["detail_json"])["done"] for r in runs] == [
-        ["risk", "book_cma", "fit", "scale", "sections", "ratios", "guards", "dcf"],
+        ["risk", "book_cma", "fit", "scale", "sections", "ratios", "guards", "routes", "dcf"],
         ["decisions"],
-        ["book_cma", "decisions", "fit", "scale", "sections", "ratios", "guards", "dcf"],
+        ["book_cma", "decisions", "fit", "scale", "sections", "ratios", "guards", "routes", "dcf"],
     ]
     assert [r["status"] for r in runs] == ["partial", "ok", "partial"]
 
@@ -585,6 +606,8 @@ def test_the_loop_runs_the_daily_duties(tmp_path: Path) -> None:
         sec=False,
         root=tmp_path,
     )
+    routes = result["daily"].pop("routes")
+    assert {change["purpose"] for change in routes} == set(harness.ROUTES)
     assert result["daily"] == {  # no tracker or network
         "done_earlier": [],
         "fit": {"stored": []},
@@ -600,6 +623,7 @@ def test_the_loop_runs_the_daily_duties(tmp_path: Path) -> None:
         "sections",
         "ratios",
         "guards",
+        "routes",
         "dcf",
     }
     store.close()

@@ -1791,12 +1791,33 @@ def _quote_for_sync(
     return repr(latest_price), cite, f"Market close on {row['observed_on']} {cite}."
 
 
+def _ask(
+    store: KernelStore,
+    ticker: str,
+    purpose: str,
+    prompt: str,
+    complete: Callable[[str], llm.Completion] | None,
+) -> llm.Completion | llm.LLMError:
+    """One recorded call: the model ``harness.route`` names, or ``complete``."""
+    try:
+        if complete is None:
+            return llm.call(store, prompt, ticker=ticker, purpose=purpose)
+        done = complete(prompt)
+    except llm.LLMError as error:
+        if complete is None:
+            return error  # the gateway has recorded it
+        llm.record(store, error, ticker=ticker, purpose=purpose, prompt=prompt)
+        return error
+    llm.record(store, done, ticker=ticker, purpose=purpose, prompt=prompt)
+    return done
+
+
 def propose(
     store: KernelStore,
     ticker: str,
     *,
     on: str,
-    complete: Callable[[str], llm.Completion] = llm.complete,
+    complete: Callable[[str], llm.Completion] | None = None,
     review: bool = False,
 ) -> dict[str, Any]:
     """Propose ``--set`` edits with records, gated prose, conflicts, and a valued preview.
@@ -1831,11 +1852,7 @@ def propose(
         if spec is None
         else driver_prompt(ticker, text, engine, spec)
     )
-    try:
-        outcome: llm.Completion | llm.LLMError = complete(asked)
-    except llm.LLMError as error:
-        outcome = error
-    llm.record(store, outcome, ticker=ticker, purpose=PURPOSE, prompt=asked)
+    outcome = _ask(store, ticker, PURPOSE, asked, complete)
     if isinstance(outcome, llm.LLMError):
         raise dcf.DcfError(f"assumption pass failed: {outcome.reason}")
     got = _parse(outcome.text)
@@ -1950,13 +1967,7 @@ def propose(
         else:
             diagnostics, review_flags = _diagnose()
             pass2_prompt = _review_prompt(ticker, asked, got, diagnostics, review_flags, evidence)
-            try:
-                outcome2: llm.Completion | llm.LLMError = complete(pass2_prompt)
-            except llm.LLMError as error:
-                outcome2 = error
-            llm.record(
-                store, outcome2, ticker=ticker, purpose=f"{PURPOSE}_review", prompt=pass2_prompt
-            )
+            outcome2 = _ask(store, ticker, f"{PURPOSE}_review", pass2_prompt, complete)
             if isinstance(outcome2, llm.LLMError):
                 raise dcf.DcfError(f"assumption review pass failed: {outcome2.reason}")
             pass_provenance["pass2"] = {
@@ -1996,17 +2007,7 @@ def propose(
                             _summarize(store, ticker, on, preview, diagnostics, base),
                             review_flags,
                         )
-                        try:
-                            rec_out: llm.Completion | llm.LLMError = complete(rec_prompt)
-                        except llm.LLMError as error:
-                            rec_out = error
-                        llm.record(
-                            store,
-                            rec_out,
-                            ticker=ticker,
-                            purpose=f"{PURPOSE}_reconcile",
-                            prompt=rec_prompt,
-                        )
+                        rec_out = _ask(store, ticker, f"{PURPOSE}_reconcile", rec_prompt, complete)
                         rec_status = "error"
                         if not isinstance(rec_out, llm.LLMError):
                             try:
@@ -2168,11 +2169,7 @@ def propose(
             "Return ONLY one JSON object with optional keys: prose (dict), review_reasons (dict), "
             "revision_reason (str or null), repaired_records (list of record dicts for failing fields)."
         )
-        try:
-            rep_out: llm.Completion | llm.LLMError = complete(rep_prompt)
-        except llm.LLMError as error:
-            rep_out = error
-        llm.record(store, rep_out, ticker=ticker, purpose=f"{PURPOSE}_repair", prompt=rep_prompt)
+        rep_out = _ask(store, ticker, f"{PURPOSE}_repair", rep_prompt, complete)
         if not isinstance(rep_out, llm.LLMError):
             pass_provenance["repair"] = {
                 "model": rep_out.model,
