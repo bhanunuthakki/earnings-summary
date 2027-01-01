@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Counterread monthly model eval, day 1 20:00, candidate claude-opus-5-6 (Claude subscription CLI) against gemini-4-neon-high (src/kernel/schedule/registry.json: counterread_eval). The data folder is the argument %COUNTERREAD_HOME%: the cutover script registers the private path there, and a folder that does not exist makes the wrapper exit 2. No end date.</Description>
+    <Description>Counterread monthly writing-style check, day 1 20:00 (src/kernel/schedule/registry.json: counterread_eval). The data folder is the argument %COUNTERREAD_HOME%: the cutover script registers the private path there, and a folder that does not exist makes the wrapper exit 2. No end date.</Description>
     <URI>\earnings-summary\counterread_eval</URI>
   </RegistrationInfo>
   <Triggers>
@@ -44,7 +44,7 @@
   <Actions Context="Author">
     <Exec>
       <Command>%USERPROFILE%\.gemini\antigravity\runtime\kernel-shadow\src\kernel\schedule\run_kernel_eval.bat</Command>
-      <Arguments>&quot;-&quot; &quot;&quot; &quot;claude-opus-5-6&quot; &quot;%COUNTERREAD_HOME%&quot;</Arguments>
+      <Arguments>&quot;-&quot; &quot;&quot; &quot;-&quot; &quot;%COUNTERREAD_HOME%&quot;</Arguments>
     </Exec>
   </Actions>
 </Task>

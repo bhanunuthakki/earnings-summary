@@ -12,7 +12,6 @@ import requests
 
 from kernel import (
     ask,
-    call_kpis,
     cohesion,
     dcf_assume,
     dcf_judge,
@@ -220,70 +219,6 @@ def test_a_question_in_a_portfolio_conversation_stays_a_portfolio_question(tmp_p
     store.close()
 
 
-def test_every_tested_purpose_has_a_code_check() -> None:
-    tested = {p for p, r in harness.ROUTES.items() if r.lane in {harness.LOCAL, harness.TRIAL}}
-    assert tested == set(harness.tasks())
-
-
-class _Work:
-    """A purpose whose answers are one number each, already answered by the cloud."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, lane: str, cases: int = 24) -> None:
-        self.cases = [harness.Case(f"c{n}", f"ask {n}", {"kpi": float(n)}) for n in range(cases)]
-        self.patch = monkeypatch
-        self.route(lane, "2026-12-31")
-
-        def answered(_: KernelStore) -> list[harness.Case]:
-            return self.cases
-
-        task = harness.Task("v1", answered, self.read)
-        monkeypatch.setattr(harness, "tasks", lambda: {"work": task})
-
-    def route(self, lane: str, since: str) -> None:
-        self.patch.setattr(
-            harness,
-            "ROUTES",
-            {"work": harness.Route(harness.READING, lane, llm.MODEL, since, "test")},
-        )
-
-    @staticmethod
-    def read(_: str, answer: str) -> dict[str, float] | None:
-        return None if answer == "bad" else {"kpi": float(answer)} if answer else {}
-
-
-def _right(prompt: str) -> llm.Completion:
-    return _said(prompt.split()[1])
-
-
-def test_the_cloud_answers_what_code_refuses_from_the_local_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = _store(tmp_path)
-    _Work(monkeypatch, harness.LOCAL)
-
-    def sampled(prompt: str) -> bool:
-        return prompt == "sampled"
-
-    monkeypatch.setattr(llm, "complete", _answers("7", "claude-opus-5-6"))
-    monkeypatch.setattr(harness, "sampled", sampled)
-    for prompt, local, model in (
-        ("a", "7", "ollama:qwen3.8:27b"), ("b", "bad", "claude-opus-5-6"),
-        ("sampled", "7", "claude-opus-5-6"),
-    ):  # fmt: skip
-        monkeypatch.setattr(llm, "ollama_complete", _answers(local))
-        assert llm.call(store, prompt, ticker="ACME", purpose="work").model == model
-    calls = [
-        (r["reason_code"], json.loads(r["detail_json"])["lane"]) for r in store.runs("llm_call")
-    ]
-    assert calls == [
-        (None, "local"),
-        ("refused_by_code", "local"),
-        (None, "local"),
-        (None, "local"),
-    ]
-    store.close()
-
-
 def test_every_purpose_a_model_is_asked_about_is_in_the_table() -> None:
     """A purpose left out would run on the default model and could not be switched or audited."""
     src = Path(harness.__file__).parent
@@ -340,24 +275,22 @@ def test_a_switch_names_the_model_of_the_next_call_and_of_the_monthly_comparison
 
 
 @pytest.mark.parametrize(
-    ("purpose", "model", "to", "reason"),
+    ("purpose", "model", "reason"),
     [
-        ("portfolio", "claude-opus-5-6", None, "private"),
-        ("tenet_distill", None, harness.CLOUD, "private"),
-        ("owner_bar_grade", "claude-opus-5-6", None, "judge"),
-        ("research_memo", None, harness.LOCAL, "no code check"),
-        ("call_kpis", None, harness.LOCAL, "has not met the bar"),
-        ("ask", "glm-5.3", None, "not a cloud model"),
-        ("ask", "ollama:qwen3.8:27b", None, "not a cloud model"),
-        ("typo", "claude-opus-5-6", None, "no such purpose"),
+        ("portfolio", "claude-opus-5-6", "private"),
+        ("tenet_distill", "gemini-4-neon-high", "private"),
+        ("owner_bar_grade", "claude-opus-5-6", "judge"),
+        ("ask", "glm-5.3", "not a cloud model"),
+        ("ask", "ollama:qwen3.8:27b", "not a cloud model"),
+        ("typo", "claude-opus-5-6", "no such purpose"),
     ],
 )
 def test_a_switch_that_breaks_a_rule_is_refused(
-    tmp_path: Path, purpose: str, model: str | None, to: str | None, reason: str
+    tmp_path: Path, purpose: str, model: str, reason: str
 ) -> None:
     store = _store(tmp_path)
     with pytest.raises(ValueError, match=reason):
-        harness.switch(store, purpose, model=model, to=to, why="test")
+        harness.switch(store, purpose, model=model, why="test")
     assert not store.runs(harness.CHANGE)
     store.close()
 
@@ -411,74 +344,10 @@ def test_a_call_needs_a_listed_purpose_and_an_old_name_stays_in_the_audit(tmp_pa
 
 def test_a_route_change_is_logged_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = _store(tmp_path)
-    work = _Work(monkeypatch, harness.TRIAL)
-    assert [(c["from"], c["to"], c["by"]) for c in harness.sync(store)] == [(None, "trial", "code")]
-    assert harness.sync(store) == []
-    work.route(harness.LOCAL, "2027-01-20")
-    assert [(c["from"], c["to"]) for c in harness.sync(store)] == [("trial", "local")]
+    assert len(harness.sync(store)) == len(harness.ROUTES) and harness.sync(store) == []
+    edited = harness.ROUTES["ask"]._replace(model=llm.FALLBACK_MODEL, since="2027-01-20")
+    monkeypatch.setitem(harness.ROUTES, "ask", edited)
+    assert [(c["purpose"], c["from_model"], c["model"], c["by"]) for c in harness.sync(store)] == [
+        ("ask", llm.MODEL, llm.FALLBACK_MODEL, "code")
+    ]
     store.close()
-
-
-def test_a_trial_is_ready_for_the_owner_only_after_twenty_good_cases(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = _store(tmp_path)
-    _Work(monkeypatch, harness.TRIAL)
-    first = harness.retest(store, per_day=19, complete=_right, digest=lambda: "a")["work"]
-    assert (first["cases"], first["ready_for_owner"], first["left"]) == (19, False, 5)
-    second = harness.retest(store, per_day=19, complete=_right, digest=lambda: "a")["work"]
-    assert (second["cases"], second["recall"], second["ready_for_owner"]) == (24, 1.0, True)
-    assert harness.lane(store, "work") == harness.TRIAL  # ready is not moved
-    rebuilt = harness.retest(store, per_day=2, complete=_right, digest=lambda: "b")["work"]
-    assert rebuilt["cases"] == 2  # another build of the model starts again
-    store.close()
-
-
-def test_a_failing_local_purpose_returns_to_the_cloud_until_routes_says_again(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = _store(tmp_path)
-    work = _Work(monkeypatch, harness.LOCAL)
-    harness.sync(store)
-    missed = harness.retest(store, per_day=3, complete=_answers(""), digest=lambda: "a")
-    assert missed["work"]["lane"] == harness.LOCAL  # three misses are too few to judge on
-    harness.retest(store, per_day=1, complete=_answers("999"), digest=lambda: "a")
-    assert harness.lane(store, "work") == harness.CLOUD  # one wrong figure is enough
-    assert harness.sync(store) == []
-    assert harness.status(store)[0]["lane"] == harness.CLOUD
-    work.route(harness.LOCAL, "2027-02-01")
-    harness.sync(store)
-    assert harness.lane(store, "work") == harness.LOCAL
-    store.close()
-
-
-def test_an_unreachable_model_tests_and_moves_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = _store(tmp_path)
-    _Work(monkeypatch, harness.LOCAL)
-    assert harness.retest(store, digest=lambda: None) == {"status": "local_model_unreachable"}
-
-    def down(_: str) -> llm.Completion:
-        raise llm.LLMError("ollama_unreachable")
-
-    assert (
-        harness.retest(store, complete=down, digest=lambda: "a")["status"] == "ollama_unreachable"
-    )
-    assert not store.runs(harness.CASE) and not store.runs(harness.CHANGE)
-    store.close()
-
-
-def test_call_kpi_answers_are_read_back_from_the_prompt_alone() -> None:
-    from kernel.passages import Passage
-
-    turn = Passage(7, 1, "transcript_turn", "CFO", None, None, None, "Retention was over 119%.")
-    asked = call_kpis.prompt("ACME", "2026-09-30", [{"metric": "nrr", "ask": "retention"}], [turn])
-    claim = {
-        "metric": "nrr", "passage_id": 7, "quote": "Retention was over 119%",
-        "value_text": "over 119%", "value": 119, "kind": "management_claim",
-    }  # fmt: skip
-    assert call_kpis.figures(asked, json.dumps([claim])) == {"nrr": 119.0}
-    assert call_kpis.figures(asked, "[]") == {}
-    assert call_kpis.figures(asked, json.dumps([claim | {"value": 120}])) is None
-    assert call_kpis.figures(asked, "no figures") is None

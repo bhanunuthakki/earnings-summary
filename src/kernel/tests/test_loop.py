@@ -607,8 +607,7 @@ def test_the_loop_runs_the_daily_duties(tmp_path: Path) -> None:
         root=tmp_path,
     )
     routes = result["daily"].pop("routes")
-    assert {change["purpose"] for change in routes["changes"]} == set(harness.ROUTES)
-    assert routes["retest"] == {"status": "local_model_unreachable"}
+    assert {change["purpose"] for change in routes} == set(harness.ROUTES)
     assert result["daily"] == {  # no tracker or network
         "done_earlier": [],
         "fit": {"stored": []},

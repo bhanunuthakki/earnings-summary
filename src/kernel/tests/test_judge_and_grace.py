@@ -730,10 +730,10 @@ def test_each_portable_command_asks_for_what_its_windows_wrapper_does(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     given = {"db": "/k/counterread.db", "root": "/k/holdings", "backups": "/k/backups/daily"}
-    given |= {"scratch": "/k/drill-scratch", "cases": "/k/eval_cases", "month": "2026-12"}
+    given |= {"scratch": "/k/drill-scratch"}
     given |= {"clone": "/clone", "sec_contact": "a@example.com"}
     assert set(given) == set(_registry("placeholders"))
-    batch = {k.upper(): v for k, v in given.items()} | {"KHOME": "/k", "CANDIDATE": OPUS}
+    batch = {k.upper(): v for k, v in given.items()} | {"KHOME": "/k"}
     for name, spec in _registry().items():
         wrapper = (SCHEDULE / f"run_{name.replace('counterread', 'kernel')}.bat").read_text("utf-8")
         ran = re.findall(r'^"%PY%" -m kernel (.+?) >> ', wrapper, re.M)
@@ -745,7 +745,6 @@ def test_each_portable_command_asks_for_what_its_windows_wrapper_does(
             filled = re.sub(r"%(\w+)%", lambda m: batch[m[1]], line).replace("\\", "/")
             windows = _parsed(monkeypatch, filled)
             assert ours == windows, (name, step)
-    assert f'set "CANDIDATE={OPUS}"' in (SCHEDULE / "run_kernel_eval.bat").read_text("utf-8")
 
 
 def test_the_registry_names_the_environment_the_wrappers_set() -> None:

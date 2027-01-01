@@ -10,7 +10,6 @@ import ast
 import datetime as dt
 import json
 import re
-import shlex
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import cast
@@ -179,54 +178,12 @@ def test_every_scheduled_task_matches_the_machine_schedule_registry() -> None:
     )
 
 
-def _model_and_family(model: str) -> tuple[str, str]:
-    """The bare model name and its family, as ``kernel.judge.family`` reads them."""
-    name = model.strip().rpartition("/")[2].lower()
-    return name, "codex" if re.match(r"gpt|codex|o\d", name) else name.partition("-")[0]
-
-
-def _pinned_model() -> str:
-    for node in ast.parse((KERNEL / "llm.py").read_text(encoding="utf-8")).body:
-        if (
-            isinstance(node, ast.Assign)
-            and [t.id for t in node.targets if isinstance(t, ast.Name)] == ["MODEL"]
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-        ):
-            return node.value.value
-    raise AssertionError("src/kernel/llm.py must pin MODEL to one string literal")
-
-
-def test_scheduled_eval_candidate_is_not_the_incumbent_family() -> None:
-    schedule = KERNEL / "schedule"
-    registry = json.loads((schedule / "registry.json").read_text(encoding="utf-8"))
-    entrypoint = str(registry["tasks"]["counterread_eval"]["entrypoint"])
-    candidates = re.findall(r"--candidate[ =]+(\S+?)(?=;|\s|$)", entrypoint)
-    assert len(candidates) == 1, f"registry.json: one --candidate expected, got {candidates}"
-
-    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
-    task = ET.parse(schedule / "counterread_eval.task.xml").getroot()
-    # run_kernel_eval.bat RUNTIME_DIR CASES_DIR CANDIDATE_MODEL KERNEL_HOME
-    arguments = shlex.split(task.findtext(".//t:Exec/t:Arguments", default="", namespaces=ns))
-    assert len(arguments) == 4 and arguments[2], (
-        f"counterread_eval.task.xml: CANDIDATE_MODEL must be the third argument: {arguments}"
-    )
-
-    script = (schedule / "run_kernel_eval.bat").read_text(encoding="utf-8")
-    defaults = re.findall(r'(?im)^if "%CANDIDATE%"=="" set "CANDIDATE=([^"\s]+)"', script)
-    assert len(defaults) == 1, f"run_kernel_eval.bat: one default CANDIDATE expected: {defaults}"
-
-    pinned, pinned_family = _model_and_family(_pinned_model())
-    for source, candidate in (
-        ("run_kernel_eval.bat", defaults[0]),
-        ("registry.json", candidates[0]),
-        ("counterread_eval.task.xml", arguments[2]),
-    ):
-        name, family = _model_and_family(candidate)
-        assert name != pinned and family != pinned_family, (
-            f"{source}: the scheduled eval candidate {candidate!r} is the same model or family as "
-            f"MODEL {pinned!r} in src/kernel/llm.py, so the eval would compare it with itself"
-        )
+def test_no_schedule_compares_models() -> None:
+    """Owner decision 2026-12-31: two models are compared only when the owner asks."""
+    for path in (KERNEL / "schedule").iterdir():
+        text = path.read_text(encoding="utf-8")
+        runs = [line for line in text.splitlines() if not line.startswith("rem ")]
+        assert not re.search(r"eval (run|capture)|--candidate", "\n".join(runs)), path.name
 
 
 def test_a_link_target_held_in_a_variable_goes_through_the_reader_anchor() -> None:

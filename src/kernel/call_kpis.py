@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import artifacts, commitments, facts, harness, llm, loop, passages, release
+from kernel import artifacts, commitments, facts, llm, loop, passages, release
 from kernel.extract import TRANSCRIPT_KINDS
 from kernel.store import KernelStore
 from kernel.transcripts import is_call
@@ -142,72 +142,6 @@ def _record(store: KernelStore, status: str, stamp: str, detail: Mapping[str, An
     )  # fmt: skip
 
 
-def _asked_of(
-    store: KernelStore, ticker: str, end: str, document_id: int
-) -> tuple[str, list[passages.Passage]] | None:
-    """The prompt for one transcript and the turns it shows; ``None`` when no turn names a KPI."""
-    wanted = specs(ticker)
-    texts = [
-        p
-        for p in passages.document(store, document_id)
-        if any(term.lower() in p.text.lower() for s in wanted for term in s["terms"])
-    ]
-    return (prompt(ticker, end, wanted, texts), texts) if texts else None
-
-
-def _input_key(ticker: str, end: str, asked: str) -> str:
-    return artifacts.input_hash([PROMPT_VERSION, ticker, end, asked])
-
-
-def answered(store: KernelStore) -> list[harness.Case]:
-    """Each transcript a cloud model read under this prompt, newest first, with the figures it
-    gave. One whose prompt would differ now is left out."""
-    out: dict[int, harness.Case] = {}
-    for row in reversed(store.runs(JOB)):
-        ran = json.loads(row["detail_json"] or "{}")
-        if (
-            row["status"] != "ok"
-            or ran.get("prompt") != PROMPT_VERSION
-            or ran["document_id"] in out
-            or llm.is_ollama(str(ran.get("model") or ""))
-        ):
-            continue
-        ticker, end, document_id = str(ran["ticker"]), str(ran["period_end"]), ran["document_id"]
-        now, issuer_id = _asked_of(store, ticker, end, document_id), store.issuer_id(ticker)
-        if now is None or _input_key(ticker, end, now[0]) != ran["input_sha256"] or not issuer_id:
-            continue
-        gave = {
-            str(fact["metric_key"]): float(fact["value"])
-            for fact in store.release_facts(issuer_id, (EXTRACTOR,))
-            if fact["document_id"] == document_id and fact["extractor_version"] == PROMPT_VERSION
-        }
-        out[document_id] = harness.Case(f"{ticker} {end} d{document_id}", now[0], gave)
-    return list(out.values())
-
-
-def figures(asked: str, answer: str) -> dict[str, float] | None:
-    """The figures code admits from an answer to ``asked``; ``None`` when it refuses any."""
-    shown = json.loads(asked.partition("<passages>")[2].rpartition("</passages>")[0])
-    asks = json.loads(asked.partition("<metrics>")[2].partition("</metrics>")[0])
-    texts = {
-        int(p["passage_id"]): passages.Passage(
-            int(p["passage_id"]), 0, "transcript_turn", p["speaker"], None, None, None, p["text"]
-        )
-        for p in shown
-    }
-    try:
-        returned = commitments.parse(answer)
-    except commitments.UnreadableAnswerError:
-        return None
-    out: dict[str, float] = {}
-    for raw in returned:
-        found, _ = admit(raw, texts, {str(a["metric"]) for a in asks})
-        if found is None:
-            return None
-        out.setdefault(found["metric"], found["value"])
-    return out
-
-
 def extract(
     store: KernelStore, ticker: str, document: Any, writer: Writer, *, model: str | None
 ) -> dict[str, Any]:
@@ -226,11 +160,16 @@ def extract(
         return head | {"status": "reused"}
     if tried.count("parse_failed") >= commitments.MAX_PARSE_TRIES:
         return head | {"status": "parse_failed_unchanged"}
-    found_turns = _asked_of(store, ticker, end, int(document["id"]))
-    if found_turns is None:
+    texts = [
+        p
+        for p in passages.document(store, int(document["id"]))
+        if any(term.lower() in p.text.lower() for s in wanted for term in s["terms"])
+    ]
+    if not texts:
         return head | {"status": "no_passage"}
-    asked, texts = found_turns
-    head |= {"input_sha256": _input_key(ticker, end, asked)}
+    asked = prompt(ticker, end, wanted, texts)
+    key = artifacts.input_hash([PROMPT_VERSION, ticker, end, asked])
+    head |= {"input_sha256": key}
     answer = writer(asked)
     model = artifacts.answered_by(answer, model)
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")

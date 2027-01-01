@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from kernel import host, modeleval, safe_xml
+from kernel import host, safe_xml
 
 KERNEL = Path(__file__).resolve().parents[1]
 REPO = KERNEL.parents[1]
@@ -77,14 +77,6 @@ def test_gitattributes_checks_out_wrappers_with_crlf(path: Path) -> None:
         check=True,
     )
     assert done.stdout.strip() == f"{relative}: eol: crlf"
-
-
-def test_the_monthly_eval_captures_enough_cases_for_a_verdict() -> None:
-    """Under ``MIN_N`` judged cases every purpose ends as insufficient_data."""
-    text = (SCHEDULE / "run_kernel_eval.bat").read_text(encoding="utf-8")
-    (capture,) = [line for line in text.splitlines() if "kernel eval capture" in line]
-    asked = capture.split("--per-purpose ", 1)[1].split()[0]
-    assert int(asked) >= modeleval.MIN_N
 
 
 # Windows: the wrappers, with a stub kernel that records how it was started.
@@ -287,25 +279,14 @@ def test_backup_wrapper_runs_every_step_and_returns_the_first_failure(
 
 
 @windows
-def test_eval_wrapper_defaults_cases_and_candidate(tmp_path: Path) -> None:
-    clone = _clone(tmp_path)
-    home = tmp_path / "home"
+def test_eval_wrapper_grades_style_and_compares_no_models(tmp_path: Path) -> None:
+    clone, home = _clone(tmp_path), tmp_path / "home"
     home.mkdir()
-    code, records = _wrapper(clone, "run_kernel_eval.bat", ["-", "", "", str(home)], _env(tmp_path))
+    code, records = _wrapper(
+        clone, "run_kernel_eval.bat", ["-", "", "-", str(home)], _env(tmp_path)
+    )
     assert code == 0
-    assert [record["argv"][:2] for record in records] == [
-        ["eval", "capture"],
-        ["eval", "run"],
-        ["eval", "status"],
-        ["eval", "style"],
-    ]
-    capture = records[0]["argv"]
-    assert capture[capture.index("--per-purpose") + 1] == "4"
-    run = records[1]["argv"]
-    assert run[run.index("--candidate") + 1] == "claude-opus-5-6"
-    assert "--spend-cap" not in run
-    cases = Path(run[run.index("--cases") + 1])
-    assert _same(str(cases.parent), home / "eval_cases")
+    assert [record["argv"][:2] for record in records] == [["eval", "style"]]
 
 
 # Windows: Task Scheduler registration in a throwaway folder.

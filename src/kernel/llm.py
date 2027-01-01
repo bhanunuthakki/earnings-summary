@@ -1238,20 +1238,6 @@ def is_own_network(url: str) -> bool:
         return False  # a name can be pointed anywhere
 
 
-def ollama_digest() -> str | None:
-    """The build of ``OLLAMA_DEFAULT_MODEL`` installed, or ``None`` when it cannot be reached."""
-    root = ollama_url()
-    if not is_own_network(root):
-        return None
-    try:
-        response = requests.get(f"{root}/api/tags", timeout=5)
-        loaded: Any = response.json() if response.status_code == 200 else {"models": []}
-        models = cast("list[dict[str, Any]]", loaded["models"])
-        return next((str(m["digest"]) for m in models if m["name"] == OLLAMA_DEFAULT_MODEL), None)
-    except (requests.RequestException, ValueError, KeyError, TypeError):
-        return None
-
-
 def ollama_complete(
     prompt: str,
     *,
@@ -1391,34 +1377,15 @@ def call(
     """Single recorded LLM gateway: enforces PT protected windows, routes subscription or capped
     metered-eval calls, controls cross-family fallback, and writes one ``llm_call`` row.
     ``harness.route`` names the model when ``model`` is not given. A private purpose is answered
-    by the local model alone, whatever ``model`` says, and a local one falls through to the cloud
-    when code refuses the local answer."""
+    by the local model alone, whatever ``model`` says."""
     from kernel import harness
 
     if purpose not in harness.ROUTES:
         raise ValueError(f"no such purpose: {purpose}; name it in harness.ROUTES first")
     set_to = harness.route(store, purpose)
-    lane, named = set_to.lane, model
+    lane = set_to.lane
     if model is None or (lane == harness.PRIVATE and not is_ollama(model)):
         model = set_to.model
-    if (
-        lane == harness.LOCAL
-        and named is None
-        and fallback
-        and not documents
-        and not harness.sampled(prompt)
-    ):
-        try:
-            local = ollama_complete(prompt)
-            if harness.accepts(purpose, prompt, local.text):
-                record(store, local, ticker=ticker, purpose=purpose, prompt=prompt, lane=lane)
-                return local
-            raise LLMError(
-                "refused_by_code", model=local.model, elapsed_ms=local.elapsed_ms,
-                transport=OLLAMA_TRANSPORT,
-            )  # fmt: skip
-        except LLMError as error:
-            record(store, error, ticker=ticker, purpose=purpose, prompt=prompt, lane=lane)
     if check_protected and not is_ollama(model):
         from kernel import loop
 

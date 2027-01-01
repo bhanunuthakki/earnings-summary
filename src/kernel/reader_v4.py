@@ -3332,23 +3332,18 @@ AUTOMATIONS = (
     ),
     Automation(
         "counterread_eval",
-        "Monthly model comparison",
+        "Monthly style check",
         "Day 1 of each month, 20:00 PT",
-        "Tests whether a cheaper or newer AI model writes reports as well as the current one. It "
-        "never changes the model by itself.",
+        "Grades whether reports are drifting from the agreed writing style. It compares no AI "
+        "models: that runs only when asked.",
         (
-            ("Freeze cases", "saves up to three real cases for each kind of report."),
-            ("Write twice", "has the current model and the candidate write each case."),
-            ("Judge blind", "compares each pair twice without naming the model."),
-            (
-                "Cost",
-                "uses your subscriptions. The Windows task, while it is switched on, pays for the "
-                "candidate's calls instead, up to $25 a run.",
-            ),
+            ("Fixed cases", "checks in code that the writing rules still catch known faults."),
+            ("Style grade", "has one AI judge grade the latest style review against its rubric."),
+            ("Cost", "uses your subscriptions: one AI call, or none when there is no review."),
         ),
-        "Windows task counterread_eval (run_kernel_eval.bat, 3.5 hour limit) does the same work: "
-        "only one of the two should be switched on",
-        modeleval.JOB,
+        "Windows task counterread_eval (run_kernel_eval.bat) does the same work: only one of the "
+        "two should be switched on",
+        "style_drift_grade",
     ),
     Automation(
         "portfolio_tracker_api",
@@ -3397,7 +3392,6 @@ _STEPS = {
     guards.JOB: "Thesis rule audit",
     modeleval.JOB: "Model comparison",
     harness.CHANGE: "Model route change",
-    harness.CASE: "Local model test",
     ownerbar.JOB: "Report grade",
     "style_drift_grade": "Style review grade",
     "decision_clarity_eval": "Decision note test",

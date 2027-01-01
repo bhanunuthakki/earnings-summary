@@ -13,8 +13,7 @@ One run, for every portfolio issuer:
    ``fetch_macro_series`` 05:35), ``portfolio.book_cma`` (realized book volatility, saved
    as a series and written to ``book_cma.json`` beside the database; legacy
    ``export_book_cma.py``), ``decisions.sync`` (unmatched material tracker fills recorded
-   for explanation; no LLM), ``harness.daily`` (the log of model routes, and a few tests of the
-   local model; no cloud call), ``risk.save_fits`` (each evaluation name's fit; legacy stage 0f),
+   for explanation; no LLM), ``harness.sync`` (the log of model routes), ``risk.save_fits`` (each evaluation name's fit; legacy stage 0f),
    ``scale.scan`` (figures off their own history by a scale step, marked suspect; legacy
    stage 3), ``extract.resection_issuer`` (reports of the last 8 quarters split again when a
    newer section parser would split them differently), ``core_ratios`` (margins, capital
@@ -1865,8 +1864,8 @@ def daily(
         attempt("ratios", rated)
     if "guards" not in done:  # in code, no LLM: the thesis guards that cannot fire
         attempt("guards", lambda: (guards.record(store, covered(store, root), root), True))
-    if "routes" not in done:  # which model answers what, logged and tested (``harness``)
-        attempt("routes", lambda: (harness.daily(store), True))
+    if "routes" not in done:  # which model answers what, logged when it changes
+        attempt("routes", lambda: (harness.sync(store), True))
     if "dcf" not in done:  # a print newer than the run: rebuild it, the owner's assumptions kept
         attempt("dcf", lambda: (dcf_after_print(store, covered(store, root), today), True))
     if results:
