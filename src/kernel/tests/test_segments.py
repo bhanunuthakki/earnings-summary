@@ -345,9 +345,7 @@ def _widget(store: KernelStore, ticker: str) -> list[tuple[float | None, str | N
     return [(c.value, c.note) for c in cells]
 
 
-def test_totals_stored_as_a_segment_before_the_fix_are_not_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_totals_stored_as_a_segment_before_the_fix_are_not_read(tmp_path: Path) -> None:
     """Stored rows stay; the history leaves the total out, with no "removed" break where the
     filings read after the fix begin. A product's own figure wins over the one within the
     total, as in a new extraction, and a quarter derived across the fix uses it."""
@@ -365,10 +363,10 @@ def test_totals_stored_as_a_segment_before_the_fix_are_not_read(
         return end, filed, [*points, *extra]
 
     store = KernelStore.create(tmp_path / "k.db")
-    _before_the_fix(monkeypatch)
-    _load(store, "ACME", [with_total(f) for f in FILINGS[:3]])
-    assert "Reportable" in _table(store, "ACME")
-    monkeypatch.undo()
+    with pytest.MonkeyPatch.context() as before:
+        _before_the_fix(before)
+        _load(store, "ACME", [with_total(f) for f in FILINGS[:3]])
+        assert "Reportable" in _table(store, "ACME")
     _load(store, "ACME", [with_total(f) for f in FILINGS[3:4]])
     assert set(_table(store, "ACME")) == {"Alpha", "Beta"}
     assert _widget(store, "ACME") == [(30 * M, None)] * 3 + [(30 * M, "derived")]

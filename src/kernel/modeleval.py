@@ -96,10 +96,7 @@ class Tally:
 
 
 def _tickers(store: KernelStore) -> list[str]:
-    names = set(store.portfolio_tickers())
-    for name in ("evaluation", "watchlist"):
-        names |= {str(r["ticker"]) for r in store.owner_list(name)}
-    return sorted(names)
+    return loop.covered(store)
 
 
 def case_prompt(

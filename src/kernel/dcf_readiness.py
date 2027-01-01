@@ -754,7 +754,9 @@ def _guided_line(claim: commitments.Claim) -> tuple[str, bool] | None:
         return "non_gaap_operating_margin", False
     if line == "revenue" and _is_subscription(quote, claim.low):
         return "subscription_revenue", False
-    return None if line is None or _PART.match(key) else (line, True)
+    if line is None or _PART.match(key):
+        return None
+    return line, not (line == "revenue" and _claimed_basis(claim) == "non_gaap")
 
 
 def _is_subscription(quote: str, value: float) -> bool:

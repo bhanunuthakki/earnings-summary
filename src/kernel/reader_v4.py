@@ -1223,13 +1223,14 @@ _BOUNDS = {
 
 
 def said(claim: commitments.Claim) -> str:
-    """Guidance in words: ``at least 9.00B USD``, ``between 4.00% and 5.00%``. A claim stored
-    with no bound says so: its empty figure reads as 0."""
+    """Guidance in words, with its accounting basis when given."""
     low, unit = number(claim.low, claim.unit), _measure(claim.unit)
+    basis = commitments.claim_basis(claim)
+    tag = {"gaap": " (GAAP)", "non_gaap": " (non-GAAP)"}.get(basis or "", "")
     if claim.comparator == "range" and claim.high is not None:
-        return f"between {low} and {number(claim.high, claim.unit)}{unit}"
+        return f"between {low} and {number(claim.high, claim.unit)}{unit}{tag}"
     word = _BOUNDS.get(claim.comparator)
-    return f"{word} {low}{unit}" if word else "no bound on file"
+    return f"{word} {low}{unit}{tag}" if word else "no bound on file"
 
 
 def _latest(
@@ -1266,9 +1267,19 @@ def _latest(
             when += " · management's bound or estimate"
         out[slot] = (shown, when, " · ".join(str(v) for v in dims.values()))
     if any(letter == "M" for _, letter in wanted):
-        for claim in sorted(commitments.claims(store, company.ticker), key=lambda c: c.made):
+        clocks: dict[str, tuple[str, str, str]] = {}
+        claims = sorted(
+            commitments.claims(store, company.ticker), key=lambda c: (c.made, c.target, c.span)
+        )
+        for claim in claims:
+            slot = (claim.metric_key, "M")
+            clock = (claim.made, claim.target, claim.span)
             when = f"for the {claim.span} to {day(claim.target)}"
-            out[(claim.metric_key, "M")] = (said(claim), when, "")
+            value = said(claim)
+            if clocks.get(claim.metric_key) == clock:
+                value = f"{out[slot][0]}; {value}"
+            out[slot] = (value, when, "")
+            clocks[claim.metric_key] = clock
     return out
 
 
@@ -3396,6 +3407,7 @@ _STEPS = {
     "style_drift_grade": "Style review grade",
     "decision_clarity_eval": "Decision note test",
     extract.TEXT_ONLY_JOB: "Release with no table",
+    loop.RELEASE_REREAD: "Release figures read again",
     dcf_judge.JOB: "DCF workbook grade",
     dcf_judge.RUN_JOB: "DCF model grade",
     cohesion.JOB: "Cross-artifact cohesion grade",

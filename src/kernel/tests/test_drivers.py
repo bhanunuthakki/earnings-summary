@@ -1208,7 +1208,8 @@ def test_an_extracted_basis_reaches_the_drivers_table(store: KernelStore) -> Non
     said: dict[str, Any] = {"document_id": 9, "kind": "transcript_turn", "locator_json": "{}"}
     store.insert_one("passages", said | {"id": 90, "speaker": "CFO", "text": text})
     store.commit()
-    claim = {"passage_id": 90, "quote": "we expect operating margin of 31%", "low": 31.0, "high": None,
+    claim = {"passage_id": 90, "quote": "we expect operating margin of 31%",
+             "measure": "operating margin", "low": 31.0, "high": None,
              "metric": "calc:operating_margin", "comparator": "eq", "unit": "percent",
              "basis": "non_gaap", "target_period_end": "2026-12-31"}  # fmt: skip
 

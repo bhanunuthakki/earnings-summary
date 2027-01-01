@@ -5,7 +5,6 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
-import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -729,7 +728,7 @@ def test_repair_facts_applies_mixed_extractor_replacements_atomically(tmp_path: 
     """Mixed companyfacts and release_table replacements with different dict keys apply cleanly."""
     db = KernelStore.create(tmp_path / "repair_mixed.db")
     db.begin()
-    iid = db.ensure_issuer("SOFI")
+    iid = db.ensure_issuer("ACME")
     db.set_fiscal_year_end(iid, "1231")
 
     # 1. Companyfacts snapshot (replaces stale FY revenue)
@@ -823,7 +822,7 @@ def test_repair_facts_applies_mixed_extractor_replacements_atomically(tmp_path: 
                 "period_end": "2025-03-31",
                 "period_type": "Q1",
                 "dims_json": "{}",
-                "value": 60_000_000.0,
+                "value": 71_000.0,
                 "unit": "USD",
                 "currency": "USD",
                 "kind": "reported",
@@ -836,17 +835,15 @@ def test_repair_facts_applies_mixed_extractor_replacements_atomically(tmp_path: 
     )
     db.commit()
 
-    applied = extract.repair_facts(db, "SOFI", apply=True)
+    applied = extract.repair_facts(db, "ACME", apply=True)
     assert applied["applied"] is True
     assert applied["counts"] == {"replace": 2, "add": 1}  # the release also shows a year earlier
     # Idempotent after apply
-    assert extract.repair_facts(db, "SOFI", apply=False)["counts"] == {}
+    assert extract.repair_facts(db, "ACME", apply=False)["counts"] == {}
     db.close()
 
 
-def test_a_segment_table_never_gives_company_totals_and_repair_withdraws_them(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_repair_holds_unsupported_withdrawals_from_a_segment_table(tmp_path: Path) -> None:
     """A segment's own table repeats "Income (loss) from operations" for that segment alone."""
     header = (
         "<tr><td></td><td>Three Months Ended September 30, 2026</td>"
@@ -862,21 +859,19 @@ def test_a_segment_table_never_gives_company_totals_and_repair_withdraws_them(
     db = KernelStore.create(tmp_path / "segment.db")
     iid = db.ensure_issuer("ACME")
     db.set_fiscal_year_end(iid, "1231")
-    with monkeypatch.context() as old:  # as read before the rule
-        old.setattr(release, "_SEGMENT_TABLE", re.compile(r"(?!)"))
-        held = acquire.store_bytes(
-            db,
-            ticker="ACME",
-            source="sec_edgar",
-            kind="sec_earnings_filing",
-            url="https://www.sec.gov/x.htm",
-            content=page.encode(),
-            period_end="2026-09-30",
-            filed_at="2026-10-20T20:00:00+00:00",
-            accession="0001-26-1",
-        )
-        assert held.document_id is not None
-        extract.document(db, held.document_id)
+    held = acquire.store_bytes(
+        db,
+        ticker="ACME",
+        source="sec_edgar",
+        kind="sec_earnings_filing",
+        url="https://example.com/x.htm",
+        content=page.encode(),
+        period_end="2026-09-30",
+        filed_at="2026-10-20T20:00:00+00:00",
+        accession="0001-26-1",
+    )
+    assert held.document_id is not None
+    extract.document(db, held.document_id)
 
     def current() -> set[tuple[str, float]]:
         rows = db.release_facts(iid, (release.EXTRACTOR,))
@@ -884,8 +879,47 @@ def test_a_segment_table_never_gives_company_totals_and_repair_withdraws_them(
 
     net = {("fin:net_income", 4.404e9), ("fin:net_income", -1.054e9)}
     wrong = {("fin:operating_income", -7e6), ("fin:operating_income", 2.59e8)}
-    assert current() == net | wrong
-    assert extract.repair_facts(db, "ACME")["counts"] == {"withdraw": 2}
-    assert current() == net | wrong  # a preview writes nothing
-    extract.repair_facts(db, "ACME", apply=True)
     assert current() == net
+    db.ensure_metrics([{"key": "fin:operating_income", "family": "financial", "label": "income"}])
+    db.insert_rows("facts", [
+        {
+            "issuer_id": iid, "document_id": held.document_id, "metric_key": "fin:operating_income",
+            "period_end": end, "period_type": "Q3", "value": value, "unit": "USD",
+            "currency": "USD", "kind": "reported", "status": "admitted", "extractor": release.EXTRACTOR,
+        }
+        for end, value in (("2026-09-30", -7e6), ("2025-09-30", 2.59e8))
+    ])  # fmt: skip
+    db.commit()
+    assert current() == net | wrong
+    preview = extract.repair_facts(db, "ACME")
+    assert preview["counts"] == {}
+    assert [row["action"] for row in preview["held"]] == ["withdraw", "withdraw"]
+    assert current() == net | wrong  # a preview writes nothing
+    assert extract.repair_facts(db, "ACME", apply=True)["held"] == preview["held"]
+    assert current() == net | wrong
+
+
+def test_a_release_outranks_a_call_transcribed_later(tmp_path: Path) -> None:
+    """The same figure from both: the written one is used and the call's stays as an alternate."""
+    store = KernelStore.create(tmp_path / "k.db")
+    store.begin()
+    issuer_id = store.ensure_issuer("ACME")
+    store.ensure_metrics(
+        [{"key": "kpi:ACME:users", "family": "kpi", "label": "users", "origin": "t"}]
+    )
+    for n, (kind, filed, value) in enumerate(
+        [("ir_press_release", "2026-11-01", 21.0), ("earnings_call_transcript", "2026-11-09", 20.0)]
+    ):
+        document_id = store.insert_one("documents", {
+            "issuer_id": issuer_id, "kind": kind, "source": "ir_doc", "sha256": str(n) * 64,
+            "period_end": "2026-09-30", "filed_at": filed,
+        })  # fmt: skip
+        store.insert_rows("facts", [{
+            "issuer_id": issuer_id, "metric_key": "kpi:ACME:users", "period_end": "2026-09-30",
+            "period_type": "Q3", "value": value, "kind": "reported", "status": "admitted",
+            "document_id": document_id,
+        }])  # fmt: skip
+    store.commit()
+    (found,) = facts.get(store, "ACME", ["kpi:ACME:users"]).facts
+    assert (found.value, found.agreement) == (21.0, "conflict")
+    assert [a.value for a in found.alternates] == [20.0]

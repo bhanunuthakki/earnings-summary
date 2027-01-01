@@ -31,7 +31,7 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 
-from kernel import filings, issuers, tables
+from kernel import filings, issuers, roster, tables
 from kernel.store import KernelStore
 
 DEFAULT_USER_AGENT = "counterread-kernel/0.1 (+https://github.com/bhanunuthakki/earnings-summary)"
@@ -137,6 +137,12 @@ def _write_blob(store: KernelStore, digest: str, content: bytes) -> None:
         blob.write_bytes(content)
 
 
+def prescribed(store: KernelStore, ticker: str, kind: str) -> None:
+    """Raise before anything is fetched for a company whose list does not get this document."""
+    figures = kind in {COMPANYFACTS_KIND, INSTANCE_KIND}
+    roster.require(store, ticker, roster.FIGURES if figures else roster.DOCUMENTS)
+
+
 def store_bytes(
     store: KernelStore,
     *,
@@ -153,6 +159,7 @@ def store_bytes(
     """Keep ``content`` by hash and record one document row (idempotent on the hash). A 40-F's
     annual exhibit keeps its own row beside a 6-K's copy of the same bytes: one is read as the
     year's text and the other as the quarter's, so neither stands in for the other."""
+    prescribed(store, ticker, kind)
     issuer_id = store.ensure_issuer(ticker)
     digest = hashlib.sha256(content).hexdigest()
     existing = store.document_by_sha(issuer_id, digest)
@@ -220,6 +227,7 @@ def fetch(
     source: str = "ir_doc",
 ) -> Acquired:
     """``acquire.fetch``: one issuer document by URL."""
+    prescribed(store, ticker, kind)
     try:
         content = _get(url)
     except requests.RequestException as error:
@@ -566,6 +574,7 @@ def _submissions(
 ) -> tuple[str, dict[str, Any]] | Acquired:
     """The issuer's SEC submissions index, or a recorded failure. The fiscal year end and the
     name it states are kept on the issuer."""
+    prescribed(store, ticker, kind)
     try:
         cik = cik or cik_for(ticker)
         if cik is None:
@@ -882,6 +891,7 @@ def ir_releases(store: KernelStore, *, ticker: str, since: str, today: dt.date) 
     pages without ``{year}`` read the latest ended quarter only so a single-release index page
     is never filed under another quarter. A quarter already held is not fetched again. No
     matching link is a recorded failure."""
+    prescribed(store, ticker, "ir_press_release")
     issuer_id = store.ensure_issuer(ticker)
     stated = issuers.profile(ticker).get("fiscal_year_end")
     if stated:
@@ -956,6 +966,7 @@ def sec_sync(
     kind, now = COMPANYFACTS_KIND, dt.datetime.now(dt.UTC)
     if not issuers.is_sec_filer(ticker):
         return Acquired(None, False, "skipped", reason="non_sec_issuer")
+    prescribed(store, ticker, kind)
     try:
         cik = cik or cik_for(ticker)
         if cik is None:

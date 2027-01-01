@@ -1379,11 +1379,13 @@ def call(
     metered-eval calls, controls cross-family fallback, and writes one ``llm_call`` row.
     ``harness.route`` names the model when ``model`` is not given. A private purpose is answered
     by the local model alone, whatever ``model`` says."""
-    from kernel import harness
+    from kernel import harness, roster
 
     if purpose not in harness.ROUTES:
         raise ValueError(f"no such purpose: {purpose}; name it in harness.ROUTES first")
     set_to = harness.route(store, purpose)
+    if set_to.group in harness.COMPANY_WORK and purpose != "ask":  # a question is the owner's own
+        roster.require(store, ticker, roster.MODEL)
     lane = set_to.lane
     if model is None or (lane == harness.PRIVATE and not is_ollama(model)):
         model = set_to.model

@@ -29,18 +29,17 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import artifacts, calc, facts, loop, passages, sweep, thesis
+from kernel import artifacts, calc, facts, issuers, loop, passages, release, sweep, thesis
 from kernel.issuers import kernel_ticker
 from kernel.store import KernelStore
 
-PROMPT_VERSION = "kernel-commitments@4"
+PROMPT_VERSION = "kernel-commitments@5"
 EXTRACTOR = "kernel.commitments"
-CLAIM = "claim:"
+CLAIM = release.CLAIM
 COMPARATORS = ("ge", "gt", "le", "lt", "eq", "range")
 SPANS = {"quarter": "Q", "year": "FY"}  # the reported period type a claim is judged against
 EQ_TOLERANCE = 0.05  # legacy say_do: "deliver about X" is met within 5% of X
 BEAT_MARGIN = 0.10  # legacy say_do: a beat clears the target by 10% of it
-MAX_CLAIMS = 10
 MAX_PASSAGE_CHARS = loop.MAX_PASSAGE_CHARS
 MAX_PARSE_TRIES = 3  # unreadable answers over one input before the loop stops asking
 RECENT_TARGETS = 4  # past target quarters shown before the fold
@@ -56,9 +55,10 @@ MATERIAL = (
 )
 _LEGACY_OUTCOME = {"hit": "met", "beat": "beat", "miss": "missed"}
 # Cash-flow outflows are stored negative in `facts`, while guidance states spend positively.
-_OUTFLOW_METRICS = frozenset({"fin:capital_expenditure", "fin:common_stock_repurchased"})
+_OUTFLOW_METRICS = release.OUTFLOWS
 _TOP_OFFICER = re.compile(r"(?i)\b(?:c[ef]o|chief (?:executive|financial))\b")
 _CURRENCY = re.compile(r"[A-Z]{3}")
+_DECK_NOTE = "deck_note"  # ``deck_notes.KIND``
 _ARRAY = re.compile(r"\[\s*[{\]]")  # a JSON array of objects, or an empty one
 # A model retypes a source's typographic quotes and dashes as plain ones.
 _LOOKALIKES = (
@@ -71,6 +71,35 @@ _QUALIFIER = re.compile(
     r"consolidated|gaap|reported|usd|bn|common|diluted|growth|rate|change|decline|expansion|"
     r"yoy|qoq|sequential|year|quarter|over|full|fy|annualized|quarterly|ttm|q[1-4]|h[12]|20\d\d|"
     r"constant|currency|cc|cer|fx|fxn|neutral"
+)
+# Words in a segment's or product's name that the company's own line uses too.
+_GENERAL = frozenset(
+    [
+        "other",
+        "all",
+        "and",
+        "the",
+        "of",
+        "to",
+        "non",
+        "us",
+        "revenue",
+        "income",
+        "operating",
+        "net",
+        "total",
+        "company",
+        "group",
+        "service",
+        "product",
+        "business",
+        "operations",
+        "margin",
+        "earnings",
+        "share",
+        "cash",
+        "capital",
+    ]
 )
 # One wording for words any issuer may use, as ``sweep.measure_words`` returns them. An issuer's
 # own name for a line belongs in its section of ``thesis_rules.json``.
@@ -89,6 +118,7 @@ _SAME_WORDS = {
     "rpo": "remaining performance obligation",
     "crpo": "current remaining performance obligation",
     "rd": "r d",
+    "roe": "return equity",
 }
 # A second name inside a KPI name: "(NRR)", but not "(% of gross bookings)", how it is computed.
 _SECOND_NAME = re.compile(r"\(([^()%/]*)\)")
@@ -97,6 +127,16 @@ _SECOND_NAME = re.compile(r"\(([^()%/]*)\)")
 _BASIS_WORD = re.compile(  # a source may print any dash
     r"\bnon\W{0,2}gaap\b|\badjusted\b|\bpro[- ]?forma\b|\bgaap\b", re.IGNORECASE
 )
+_PART = re.compile(  # a measure that names a part of the company's line, or a change in it
+    r"\b(?:segments?|contribut\w+|(?:tail|head)winds?|acqui\w+|divest\w+|impact|step[- ]up|savings)\b",
+    re.IGNORECASE,
+)
+_EXCLUDED = re.compile(r"\b(?:excluding|before|net of|ex)\b.*", re.IGNORECASE | re.DOTALL)
+_CHANGE = re.compile(
+    r"(\d+(?:\.\d+)?)(?:\s*(?:-|\u2013|to)\s*\d+(?:\.\d+)?)?\s*(?:basis points?|bps)\b",
+    re.IGNORECASE,
+)
+_GLUED = re.compile(r"\d\s?(?:bn|mn|[bm])([A-Z]{3})\b")  # "50 bDKK"
 Writer = Callable[[str], str]
 
 
@@ -134,22 +174,38 @@ class Outcome:
 
 
 def _rank(passage: passages.Passage) -> int:
-    """Reading order: management's call turns, then release prose, then the operator's and
-    analysts' turns and the tables of figures."""
+    """Reading order: what the company wrote (release prose, a deck's guidance), then management's
+    call turns, then the operator's and analysts' turns and the tables of figures."""
     if passage.speaker_role in {"analyst", "operator"} or passage.kind == "table":
         return 2
-    if passage.kind == "transcript_turn" or passage.speaker:
-        return 0
+    if _spoken(passage):
+        return 1
     words = passage.text.split()
-    return 2 if sum(any(c.isdigit() for c in w) for w in words) > 0.3 * len(words) else 1
+    dense = sum(any(c.isdigit() for c in w) for w in words) > 0.3 * len(words)
+    return 2 if dense and passage.kind != _DECK_NOTE else 0
+
+
+def _spoken(passage: passages.Passage) -> bool:
+    return passage.kind == "transcript_turn" or bool(passage.speaker)
 
 
 def _texts(store: KernelStore, issuer_id: int, period_end: str) -> list[passages.Passage]:
-    """The quarter's passages in reading order, cut at ``MAX_PASSAGE_CHARS``."""
+    """The quarter's passages in reading order, cut at ``MAX_PASSAGE_CHARS``. Of a slide deck,
+    the guidance and targets ``deck_notes`` admitted."""
+    from kernel import deck_notes  # it builds on this module
+
     found: list[passages.Passage] = []
     for doc in store.period_documents(issuer_id, period_end):
         if doc["kind"] in loop.SOURCE_KINDS:
             found += passages.document(store, int(doc["id"]))
+    ahead = {
+        note["cite"]
+        for note in deck_notes.evidence(store, issuer_id, period_end)
+        if note["kind"] in {"guidance", "target"}
+    }
+    for doc in store.period_documents(issuer_id, period_end) if ahead else ():
+        if doc["kind"] in deck_notes.DECK_KINDS:
+            found += [p for p in passages.document(store, int(doc["id"])) if p.cite in ahead]
     out: list[passages.Passage] = []
     room = MAX_PASSAGE_CHARS
     for passage in sorted(found, key=_rank):
@@ -189,25 +245,62 @@ def targets(store: KernelStore, issuer_id: int, root: Path = thesis.DEFAULT_ROOT
     return sorted(_material(store, issuer_id, root))
 
 
+def _calendar(store: KernelStore, issuer_id: int) -> tuple[list[str], int]:
+    stored = store.fiscal_ends(issuer_id)
+    ticker = store.ticker(issuer_id)
+    ends = sorted(
+        {
+            facts.canonical_end(stored, end)
+            for end in (*[end for end, _ in stored], *issuers.calendar(ticker))
+        }
+    )
+    return ends, store.fiscal_year_end_month(issuer_id)
+
+
 def prompt(
-    ticker: str, period_end: str, keys: Sequence[str], texts: Sequence[passages.Passage]
+    ticker: str,
+    period_end: str,
+    keys: Sequence[str],
+    texts: Sequence[passages.Passage],
+    ends: Sequence[str] = (),
+    year_end_month: int = 12,
 ) -> str:
-    shown = [{"passage_id": p.passage_id, "speaker": p.speaker, "text": p.text} for p in texts]
+    shown = [
+        {"passage_id": p.passage_id, "source": "call" if _spoken(p) else "written",
+         "speaker": p.speaker, "text": p.text}
+        for p in texts
+    ]  # fmt: skip
+    step = issuers.period_months(ticker)
+
+    def coming(months: int) -> str:
+        wanted = facts.months_back(period_end, -months)
+        return facts.nearest_end(ends, wanted) or wanted
+
+    known = {end for end in ends if end > period_end and not facts.same_quarter(end, period_end)}
+    quarters = sorted(known | {coming(months) for months in range(step, 13, step)})
+    offset = (year_end_month - facts.effective_month_end(period_end).month) % 12 or 12
+    years = [coming(offset), coming(offset + 12)]
     return (
-        f"List the forward-looking numeric guidance and commitments {ticker}'s management gave "
+        f"List every forward-looking numeric guidance statement and commitment {ticker}'s management gave "
         f"in the quarter ended {period_end}: revenue or growth ranges, margin targets, unit or "
         "user goals, capital return amounts. Skip anything without a number, anything about a "
         "quarter already reported, and analysts' words. Return only a JSON array ([] when there "
-        f"is none), at most {MAX_CLAIMS} items, the most material first, each: "
+        "is none), one item for each metric, period, basis and figure. When a written passage and "
+        "the call both state it, give the written one, and the call's too if its figure differs: "
         '{"passage_id": int, "quote": exact words copied from that passage containing every '
-        'number, "metric": one key from the list, "comparator": one of ge gt le lt eq range, '
+        'number, "measure": exact words naming what the figure measures, including any segment, '
+        'product or other qualifier, "metric": one key from the list, '
+        '"comparator": one of ge gt le lt eq range, '
         '"low": number, "high": number or null (range only), "unit": "percent" or a currency '
         'code or "count", "span": "quarter" or "year" (a full fiscal-year figure or growth), '
         '"target_period_end": YYYY-MM-DD of the quarter or fiscal-year end it is about, '
         '"basis": "gaap" or "non_gaap" when that passage says which one this figure is on '
         "(adjusted, or before a charge or stock compensation, is non_gaap), else null}. "
         "Write money in units (1.3 billion = 1300000000) and percents as 12.5. "
-        "A metric that fits no key is left out.\n\n"
+        "A metric that fits no key is left out. Use a company-level key only for the whole company. "
+        "Use the exact fiscal end when known; dates below without an exact end are month ends.\n\n"
+        f"Coming fiscal {'half' if step == 6 else 'quarter'} ends: {', '.join(quarters)}.\n"
+        f"Coming fiscal year ends: {', '.join(years)}.\n\n"
         f"<metrics>\n{json.dumps(list(keys))}\n</metrics>\n\n"
         f"<passages>\n{json.dumps(shown, indent=1)}\n</passages>"
     )
@@ -235,17 +328,21 @@ def was_read(detail: Mapping[str, Any]) -> bool:
     return bool(detail.get("returned")) or "answer" in detail
 
 
-def _source_words(quote: str, text: str) -> str | None:
+def _source_words(quote: str, text: str, *, whole_words: bool = False) -> str | None:
     """The words of ``text`` that ``quote`` copies, exactly as the source prints them; typographic
     quotes, dashes and any run of white space match their plain form."""
-    if quote in text:
+    if not whole_words and quote in text:
         return quote
 
     def either(char: str) -> str:
         return next((f"[{re.escape(c)}]" for c in _LOOKALIKES if char in c), re.escape(char))
 
     words = ("".join(either(c) for c in word) for word in quote.split())
-    found = re.search(r"\s+".join(words), text)
+    pattern = r"\s+".join(words)
+    if whole_words:
+        edge = rf"[\w{re.escape(_LOOKALIKES[2])}]"
+        pattern = rf"(?<!{edge}){pattern}(?!{edge})"
+    found = re.search(pattern, text)
     return found.group(0) if found else None
 
 
@@ -293,10 +390,9 @@ def _bases(text: str) -> set[str]:
     return {"gaap" if w.lower() == "gaap" else "non_gaap" for w in _BASIS_WORD.findall(text)}
 
 
-def _admitted_basis(said: object, quote: str, text: str) -> str | None:
-    """The basis the model read, when its passage bears it out. The nearest words that name one
-    decide: the quote, its whole sentences, then a statement with no figure of its own ("All our
-    guidance is non-GAAP."). None when they name only the other, or nothing does."""
+def _admitted_basis(said: object, measure: str, quote: str, text: str) -> str | None:
+    """The model's basis if supported by the measure, then the quote, its sentences or a
+    passage-wide statement with no figure of its own."""
     named = re.sub(r"[\s_-]+", "_", str(said or "").strip().lower())
     first = text.find(quote)
     around: list[str] = []
@@ -309,7 +405,8 @@ def _admitted_basis(said: object, quote: str, text: str) -> str | None:
         elif next(artifacts.figures(sentence), None) is None:
             general.append(sentence)
         at += len(sentence)
-    scopes = (_bases(words) for words in (quote, " ".join(around), " ".join(general)))
+    named_in = measure if measure in quote else ""
+    scopes = (_bases(words) for words in (named_in, quote, " ".join(around), " ".join(general)))
     return named if named in next(filter(None, scopes), set[str]()) else None
 
 
@@ -326,11 +423,46 @@ def claim_basis(claim: Claim) -> str | None:
     return said.pop() if len(said) == 1 else None
 
 
+def _formula_id(metric: str) -> str:
+    family, _, args = metric.removeprefix("calc:").partition(":")
+    return f"{family}@1" + (f":{args}" if args else "")
+
+
+def parts(store: KernelStore, issuer_id: int) -> frozenset[str]:
+    """The words in the names of the issuer's own segments, products and regions."""
+    said = [
+        json.loads(dims)
+        for key in store.issuer_metric_keys(issuer_id)
+        if key.startswith("segment:")
+        for dims in set(store.metric_dims(issuer_id, key))
+    ]
+    names = {
+        str(d[kind]) for d in said for kind in ("segment", "product", "geography") if kind in d
+    }
+    return frozenset(word for name in names for word in _subject(name)) - _GENERAL
+
+
+def _of_part(measure: str, before: str, metric: str, members: Collection[str]) -> bool:
+    """Whether the words that name a company-level figure name only a part of the company:
+    "semiconductor revenue", "revenue contribution". ``before`` is the text right before them."""
+    family, _, name = metric.partition(":")
+    if family not in {"fin", "calc"} or ":" in name:
+        return False  # a KPI, a segment line or a formula over one names its own subject
+    measure = _EXCLUDED.sub("", measure)  # "operating income before acquisition costs"
+    near = re.split(r"[^\w\s-]", before)[-1].split()[-2:]
+    own = _subject(name.replace("_", " "))
+    words = _subject(_BASIS_WORD.sub(" ", " ".join([*near, measure]))) - own
+    return bool(_PART.search(measure) or words & set(members))
+
+
 def admit(
     raw: Mapping[str, Any],
     texts: Mapping[int, passages.Passage],
     keys: set[str],
     period_end: str,
+    *,
+    ends: Sequence[str] = (),
+    members: Collection[str] = (),
 ) -> tuple[dict[str, Any] | None, str | None]:
     """A claim the source supports, normalised, or the reason it is not admitted."""
     try:
@@ -352,9 +484,32 @@ def admit(
     quote = _source_words(said, passage.text) if said else None
     if quote is None:
         return None, "quote_not_in_passage"
+    measure = raw.get("measure")
+    if not isinstance(measure, str) or not measure.strip():
+        return None, "missing_measure"
+    printed = _source_words(measure.strip(), passage.text, whole_words=True)
+    if printed is not None:
+        scope = quote if printed in quote else passage.text
+        before = scope[: scope.index(printed)]
+    else:  # "revenue growth", of "Revenue is expected ..., representing growth of 17.7%"
+        printed = measure.strip()
+        words = [re.escape(word) for word in printed.lower().split()]
+        at = [re.search(rf"\b{word}\b", quote.lower()) for word in words]
+        if at[0] is None or None in at:
+            return None, "measure_not_in_passage"
+        before = quote[: at[0].start()]
+    if _of_part(printed, before, metric, members):
+        return None, "part_of_company"
     if not all(artifacts.states(v, quote, passage.text) for v in (low, high) if v is not None):
         return None, "number_not_in_quote"
-    if target <= period_end:
+    printed_in = set(_GLUED.findall(quote))
+    if printed_in and _CURRENCY.fullmatch(unit := str(raw.get("unit"))) and unit not in printed_in:
+        return None, "currency_not_in_quote"
+    points = {float(n) / 100 for n in _CHANGE.findall(quote)}
+    if metric.endswith("_margin") and low in points:
+        return None, "change_not_level"  # "80 basis points of margin expansion"
+    target = facts.nearest_end(ends, target) or target
+    if target <= period_end or facts.same_quarter(target, period_end):
         return None, "not_forward_looking"
     claim = {
         "metric": metric,
@@ -365,31 +520,40 @@ def admit(
         "high": high,
         "unit": str(raw.get("unit") or "") or None,
         "quote": quote,
-        "basis": _admitted_basis(raw.get("basis"), quote, passage.text),
+        "measure": printed,
+        "basis": _admitted_basis(raw.get("basis"), printed, quote, passage.text),
         "passage": passage,
     }
     return claim, None
 
 
 def _distinct(admitted: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One claim per metric, target and span: the CEO's or CFO's words before another speaker's,
-    then a range before a point before a bound, then the first given."""
+    """One claim per metric, target, span and basis, preferring what the company wrote, then top
+    officers and ranges."""
 
-    def strength(claim: Mapping[str, Any]) -> tuple[bool, bool, bool]:
+    def strength(claim: Mapping[str, Any]) -> tuple[bool, bool, bool, bool]:
         passage = cast(passages.Passage, claim["passage"])
         named = f"{passage.speaker or ''} {passage.speaker_title or ''}"
         return (
+            not _spoken(passage),
             bool(_TOP_OFFICER.search(named)),
             claim["high"] is not None,
             claim["comparator"] == "eq",
         )
 
-    best: dict[tuple[str, str, str], dict[str, Any]] = {}
+    def slot(claim: Mapping[str, Any]) -> tuple[str, str, str]:
+        return str(claim["metric"]), str(claim["target"]), str(claim["span"])
+
+    def figure(claim: Mapping[str, Any]) -> tuple[object, ...]:
+        return (*slot(claim), *(claim[k] for k in ("comparator", "low", "high", "unit")))
+
+    best: dict[tuple[str, str, str, str | None], dict[str, Any]] = {}
     for claim in admitted:
-        key = (str(claim["metric"]), str(claim["target"]), str(claim["span"]))
+        key = (*slot(claim), cast(str | None, claim["basis"]))
         if key not in best or strength(claim) > strength(best[key]):
             best[key] = claim
-    return list(best.values())
+    based = {figure(c) for c in best.values() if c["basis"] is not None}
+    return [c for c in best.values() if c["basis"] is not None or figure(c) not in based]
 
 
 def _row(issuer_id: int, made: str, claim: Mapping[str, Any], stamp: str) -> dict[str, Any]:
@@ -400,12 +564,16 @@ def _row(issuer_id: int, made: str, claim: Mapping[str, Any], stamp: str) -> dic
         "high": claim["high"],
         "span": claim["span"],
         "formula": claim["formula"],
+        "measure": claim["measure"],
     }
+    dims = {"made": made, "span": claim["span"]}
+    if claim["basis"] is not None:
+        dims["basis"] = claim["basis"]  # facts resolve separately by dimensions
     return {
         "issuer_id": issuer_id,
         "metric_key": CLAIM + str(claim["metric"]),
         "period_end": claim["target"],
-        "dims_json": json.dumps({"made": made, "span": claim["span"]}),
+        "dims_json": json.dumps(dims),
         "value": claim["low"],
         "text_value": json.dumps(bounds, sort_keys=True),
         "unit": claim["unit"],
@@ -436,6 +604,40 @@ def _record(store: KernelStore, status: str, started: str, detail: Mapping[str, 
     )
 
 
+def _slot(metric: object, target: object, span: object) -> tuple[str, str, str]:
+    return str(metric), str(target)[:10], str(span)
+
+
+def _earlier(store: KernelStore, issuer_id: int, made: str) -> list[dict[str, Any]]:
+    """What earlier reads of the quarter admitted, newest first, as an answer states it, for
+    ``admit`` to check again. Claims are append-only (owner, 2027-01-01): a model names a
+    different few of them on each read, so one it leaves out this time is not withdrawn. One the
+    owner rejected, or kept before ``measure`` was, does not come back."""
+    keys = [k for k in store.issuer_metric_keys(issuer_id) if k.startswith(CLAIM)]
+    _, rejected = facts.owner_decisions(store, issuer_id)
+    found: list[tuple[int, dict[str, Any]]] = []
+    for row in sorted(store.admitted_facts(issuer_id, keys), key=lambda r: -int(r["id"])):
+        if row["extractor"] != EXTRACTOR:
+            continue
+        if json.loads(row["dims_json"] or "{}").get("made") != made:
+            continue
+        bounds = cast(dict[str, Any], json.loads(row["text_value"] or "{}"))
+        said = {k: bounds.get(k) for k in ("comparator", "low", "high", "span", "measure")}
+        said |= {
+            "passage_id": row["passage_id"], "quote": row["raw_value_text"],
+            "metric": str(row["metric_key"]).removeprefix(CLAIM), "unit": row["unit"],
+            "target_period_end": str(row["period_end"]), "basis": row["basis"],
+        }  # fmt: skip
+        found.append((int(row["id"]), said))
+
+    def figure(said: Mapping[str, Any]) -> tuple[object, ...]:
+        slot = _slot(said["metric"], said["target_period_end"], said["span"])
+        return (*slot, said["low"], said["high"])
+
+    refused = {figure(said) for fact_id, said in found if fact_id in rejected}
+    return [said for _, said in found if figure(said) not in refused]
+
+
 def extract(
     store: KernelStore, ticker: str, period_end: str, writer: Writer, *, model: str | None
 ) -> dict[str, Any]:
@@ -449,7 +651,8 @@ def extract(
     if not texts:
         return {"ticker": ticker, "period_end": period_end, "status": "no_source"}
     keys = _material(store, issuer_id, thesis.DEFAULT_ROOT)
-    asked = prompt(ticker, period_end, sorted(keys), texts)
+    ends, year_end_month = _calendar(store, issuer_id)
+    asked = prompt(ticker, period_end, sorted(keys), texts, ends, year_end_month)
     key = artifacts.input_hash([PROMPT_VERSION, ticker, period_end, asked])
     head = {"ticker": ticker, "period_end": period_end, "input_sha256": key}
     runs = [
@@ -465,7 +668,7 @@ def extract(
     if tried.count("parse_failed") >= MAX_PARSE_TRIES:
         return head | {"status": "parse_failed_unchanged"}
     answer = writer(asked)
-    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="microseconds")
     own = not store.in_transaction
     try:
         returned = parse(answer)
@@ -481,19 +684,26 @@ def extract(
     supported: list[dict[str, Any]] = []
     rejected: dict[str, int] = {}
     refused: list[dict[str, Any]] = []  # kept whole, so a pattern in them can be seen
+    members = parts(store, issuer_id)
+    allowed = set(keys)
     for raw in returned:
-        claim, reason = admit(raw, by_id, set(keys), period_end)
+        claim, reason = admit(raw, by_id, allowed, period_end, ends=ends, members=members)
         if claim is None:
             rejected[str(reason)] = rejected.get(str(reason), 0) + 1
             refused.append({"reason": reason, "claim": raw})
         else:
             supported.append(claim | {"formula": keys[str(claim["metric"])]})
-    distinct = _distinct(supported)
-    admitted = distinct[:MAX_CLAIMS]
-    if len(supported) > len(distinct):
-        rejected["duplicate"] = len(supported) - len(distinct)
-    if len(distinct) > len(admitted):
-        rejected["over_cap"] = len(distinct) - len(admitted)
+    admitted = _distinct(supported)
+    if len(supported) > len(admitted):
+        rejected["duplicate"] = len(supported) - len(admitted)
+    told = {_slot(c["metric"], c["target"], c["span"]) for c in admitted}
+    still: list[dict[str, Any]] = []
+    for raw in _earlier(store, issuer_id, period_end):
+        claim, _ = admit(raw, by_id, allowed, period_end, ends=ends, members=members)
+        if claim and _slot(claim["metric"], claim["target"], claim["span"]) not in told:
+            still.append(claim | {"formula": keys[str(claim["metric"])]})
+    kept = _distinct(still)
+    admitted += kept
     if own:
         store.begin()
     store.ensure_metrics(
@@ -513,6 +723,7 @@ def extract(
     detail = head | {
         "returned": len(returned),
         "admitted": len(rows),
+        "kept": len(kept),
         "rejected": rejected,
         "refused": refused,
         "model": model,
@@ -525,22 +736,55 @@ def extract(
     return detail | {"status": "extracted"}
 
 
-def _standing(found: Sequence[tuple[Claim, bool]]) -> list[Claim]:
-    """The one claim that stands per metric, target and span: the kernel's own extraction (the
-    flag) before a carried legacy claim, then the latest quarter that made it. A figure in
-    another currency is another statement, so it stays."""
+def _source_rank(row: Any) -> int:
+    """3 for a claim in a release's or deck's own words, 2 in a release's table, 1 from a call,
+    0 for a carried legacy claim."""
+    if row["extractor"] == release.EXTRACTOR:
+        return 2
+    if row["extractor"] != EXTRACTOR:
+        return 0
+    return 1 if facts.spoken(row["doc_kind"]) else 3
+
+
+def _standing(found: Sequence[tuple[Claim, int]]) -> list[Claim]:
+    """The standing claim per metric, target, span, basis and currency: kernel before legacy
+    (0), then the newest quarter. Within a quarter what the company wrote, in prose (3) or a
+    table (2), stands over its call (1) (owner, 2027-01-01): a lower one counts only where it
+    names a basis or currency of its own."""
 
     def currency(claim: Claim) -> str | None:
         return claim.unit if claim.unit and _CURRENCY.fullmatch(claim.unit) else None
 
-    kept: dict[tuple[str, str, str], list[Claim]] = {}
-    ordered = sorted(found, key=lambda f: (f[1], f[0].made, f[0].fact_id), reverse=True)
+    def told(claim: Claim) -> tuple[str, ...]:
+        return claim.metric_key, claim.target, claim.span, claim.made
+
+    def own(claim: Claim, over: Claim) -> bool:
+        pairs = ((claim_basis(claim), claim_basis(over)), (currency(claim), currency(over)))
+        return any(mine is not None and mine != theirs for mine, theirs in pairs)
+
+    kept: dict[tuple[str, str, str, str | None], list[Claim]] = {}
+    quarter: dict[tuple[str, ...], list[tuple[Claim, int]]] = {}
+    for claim, rank in found:
+        quarter.setdefault(told(claim), []).append((claim, rank))
+    found = [
+        (claim, rank)
+        for claim, rank in found
+        if not rank or all(own(claim, over) for over, above in quarter[told(claim)] if above > rank)
+    ]
+    ordered = sorted(found, key=lambda f: (f[1] > 0, f[0].made, f[1], f[0].fact_id), reverse=True)
     for claim, _ in ordered:
-        held = kept.setdefault((claim.metric_key, claim.target, claim.span), [])
+        held = kept.setdefault((claim.metric_key, claim.target, claim.span, claim.basis), [])
         mine = currency(claim)
         if not held or (mine and all(currency(h) not in {None, mine} for h in held)):
             held.append(claim)
-    return [claim for held in kept.values() for claim in held]
+
+    def figure(claim: Claim) -> tuple[object, ...]:
+        bound = (claim.comparator, claim.low, claim.high, claim.unit)
+        return (claim.metric_key, claim.target, claim.span, *bound)
+
+    standing = [claim for held in kept.values() for claim in held]
+    based = {figure(c) for c in standing if c.basis is not None}
+    return [c for c in standing if c.basis is not None or figure(c) not in based]
 
 
 def _last_reads(store: KernelStore, ticker: str) -> dict[str, tuple[str, bool]]:
@@ -563,36 +807,51 @@ def _last_reads(store: KernelStore, ticker: str) -> dict[str, tuple[str, bool]]:
 def claims(
     store: KernelStore, ticker: str, *, target: str | None = None, every: bool = False
 ) -> list[Claim]:
-    """The issuer's claims, one per metric, target and span (``_standing``). ``every`` keeps the
+    """The issuer's standing claims (``_standing``). ``every`` keeps the
     earlier statements of the same guidance too, for a caller that reads when each was made."""
     issuer_id = store.issuer_id(ticker)
     if issuer_id is None:
         return []
     keys = [k for k in store.issuer_metric_keys(issuer_id) if k.startswith(CLAIM)]
-    found = facts.get(store, ticker, keys, periods=[target] if target else None).facts
-    stored = {int(row["id"]): row for row in store.facts_by_id([f.fact_id for f in found])}
+    periods = [target] if target else []
+    if target and (
+        published := facts.nearest_end(issuers.calendar(store.ticker(issuer_id)), target)
+    ):
+        periods.append(published)
+    found = facts.get(store, ticker, keys, periods=periods or None).facts
+    groups = {f.fact_id: [f.fact_id, *(a.fact_id for a in f.alternates)] for f in found}
+    stored = {
+        int(r["id"]): r for r in store.resolution_rows([i for g in groups.values() for i in g])
+    }
     reads = _last_reads(store, ticker) if found else {}
-    out: list[tuple[Claim, bool]] = []
+    out: list[tuple[Claim, int]] = []
+
+    def replaced(row: Any, made: str) -> bool:
+        # A re-read quarter replaces its earlier claims: it took over those that still hold
+        # (``_earlier``). A read's own claims
+        # carry its time, so at an equal time only a read that found none replaces them.
+        read = (str(row["captured_at"] or ""), False)
+        return row["extractor"] == EXTRACTOR and made in reads and read < reads[made]
+
     for fact in found:
         made = str(json.loads(fact.dims or "{}").get("made", ""))
-        # A re-read quarter replaces its earlier claims, whatever it found. A read's own claims
-        # carry its time, so at an equal time only a read that found none replaces them.
-        read = (str(fact.captured_at or ""), False)
-        if fact.extractor == EXTRACTOR and made in reads and read < reads[made]:
+        same = [stored[i] for i in groups[fact.fact_id]]
+        same = [r for r in (same[:1] if fact.override else same) if not replaced(r, made)]
+        if not same:
             continue
-        bounds = cast(dict[str, Any], json.loads(fact.text_value or "{}"))
-        row = stored[fact.fact_id]
+        row = max(same, key=_source_rank)  # the first of equals: the resolver's order
+        bounds = cast(dict[str, Any], json.loads(row["text_value"] or "{}"))
         claim = Claim(
-            fact.fact_id,
+            int(row["id"]),
             fact.metric_key.removeprefix(CLAIM),
             made,
             fact.period_end,
             str(bounds.get("comparator")),
             float(bounds.get("low") or 0.0),
             None if bounds.get("high") is None else float(bounds["high"]),
-            fact.unit,
-            fact.excerpt or "",
-            fact.speaker,
+            row["unit"],
+            row["excerpt"] or "",
+            row["speaker"],
             formula=bounds.get("formula"),
             legacy=bounds.get("legacy"),
             span=str(bounds.get("span") or "quarter"),
@@ -600,7 +859,7 @@ def claims(
             document_id=row["document_id"],
             basis=row["basis"],
         )
-        out.append((claim, fact.extractor == EXTRACTOR))
+        out.append((claim, _source_rank(row)))
     kept = [claim for claim, _ in out] if every else _standing(out)
     return sorted(kept, key=lambda c: (c.target, c.made, c.metric_key))
 
@@ -637,8 +896,13 @@ def judge_value(claim: Claim, reported: float) -> str:
 def judge(store: KernelStore, ticker: str, period_end: str) -> list[Outcome]:
     """Every claim about ``period_end`` against the reported (or derived) figure."""
     out: list[Outcome] = []
-    for claim in claims(store, ticker, target=period_end):
-        reported = _reported(store, ticker, claim)
+    said = [(claim, claim_basis(claim)) for claim in claims(store, ticker, target=period_end)]
+    based = {(c.metric_key, c.target, c.span) for c, basis in said if basis}
+    for claim, basis in said:
+        if basis is None and (claim.metric_key, claim.target, claim.span) in based:
+            out.append(Outcome(claim, "cannot_judge", reason="guidance does not name its basis"))
+            continue
+        reported = _reported(store, ticker, claim, basis)
         if (
             isinstance(reported, str)
             and claim.legacy
@@ -657,26 +921,39 @@ def judge(store: KernelStore, ticker: str, period_end: str) -> list[Outcome]:
     return out
 
 
-def _reported(store: KernelStore, ticker: str, claim: Claim) -> tuple[float, int] | str:
+def _other_basis(claimed: str | None, key: str, stated: str | None) -> bool:
+    """Whether a reported figure is on another basis than the claim. A ``fin:`` line is the
+    statutory one unless it says otherwise; a company KPI carries its own definition."""
+    held = _bases((stated or "").replace("_", "-"))
+    if claimed == "non_gaap":
+        return held == {"gaap"} or (not held and key.startswith("fin:"))
+    return "non_gaap" in held
+
+
+def _reported(
+    store: KernelStore, ticker: str, claim: Claim, basis: str | None
+) -> tuple[float, int] | str:
     """The reported figure a claim is judged against, or why there is none."""
     prefix = SPANS.get(claim.span, "Q")
+    no_basis_match = f"no reported figure on the {basis or 'unstated'} basis"
     if claim.metric_key.startswith("calc:"):
-        formula = claim.formula or next(
-            (f for f in (*loop.FORMULAS, *calc.FORMULAS) if calc.metric_key(f) == claim.metric_key),
-            None,
-        )
-        spec = calc.formula(formula) if formula else None
-        probe_key, probe_dims = calc.member(spec.inputs[0]) if spec else ("fin:revenue", "{}")
+        formula = claim.formula or _formula_id(claim.metric_key)
+        spec = calc.formula(formula)
+        if spec is None:
+            return "no reported figure: unknown_formula"
+        probe_key, probe_dims = calc.member(spec.inputs[0])
         spans = [
             f.period_type
             for f in facts.get(store, ticker, [probe_key], periods=[claim.target]).facts
             if f.dims == probe_dims and (f.period_type or "").startswith(prefix)
         ]
-        if formula is None or not spans:
+        if not spans:
             return f"no reported {claim.span} for the period"
         got = calc.derive(store, ticker, formula, claim.target, spans[0])
         if isinstance(got, calc.Failure):
             return f"no reported figure: {got.reason}"
+        if any(_other_basis(basis, f.metric_key, f.basis) for _, f in got[1].inputs):
+            return no_basis_match
         found_unit, value, fact_id = got[1].unit, got[1].value, got[0]
     else:
         key, dims = calc.member(claim.metric_key)
@@ -687,6 +964,8 @@ def _reported(store: KernelStore, ticker: str, claim: Claim) -> tuple[float, int
         ]
         if not found:
             return f"no reported {claim.span} figure for the period"
+        if _other_basis(basis, key, found[0].basis):
+            return no_basis_match
         found_unit = calc.measure(found[0].unit, found[0].currency)
         value, fact_id = float(found[0].value or 0.0), found[0].fact_id
         if key in _OUTFLOW_METRICS and claim.low > 0 and value < 0:
@@ -713,6 +992,7 @@ def evidence(outcomes: Sequence[Outcome]) -> list[dict[str, Any]]:
             "low": o.claim.low,
             "high": o.claim.high,
             "unit": o.claim.unit,
+            "basis": claim_basis(o.claim),
             "quote": stating(o.claim) or None,
             "speaker": o.claim.speaker,
             "outcome": o.status,

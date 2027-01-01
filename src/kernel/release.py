@@ -78,6 +78,25 @@ _MONEY_HEADING = re.compile(
 REVENUE, EQUITY = "fin:revenue", "fin:total_stockholders_equity"
 _BALANCE = ("fin:total_equity", "fin:total_assets", "fin:total_liabilities")
 _YEAR_FLOWS = (REVENUE, "fin:operating_income", "fin:net_income")
+_NEVER_NEGATIVE = frozenset(
+    {
+        "fin:stock_based_compensation",
+        "fin:weighted_avg_shares_diluted",
+        "fin:total_assets",
+        "fin:cash_and_equivalents",
+    }
+)
+_MONEY = frozenset({"currency", "per_share"})
+CLAIM = "claim:"  # the metric a guidance claim is on follows
+GUIDANCE = "management_claim"
+OUTFLOWS = frozenset({"fin:capital_expenditure", "fin:common_stock_repurchased"})  # stored below 0
+# A column that says it looks ahead, or dates its period's end. "FY2027 Third Quarter" does neither:
+# it is a result whose period was read as the year.
+_AHEAD = re.compile(
+    r"(?i)\b(?:ending|range|guidance|outlook|targets?|forecast|expected|projected)\b"
+    r"|\b(?:jan|feb|mar|apr|may|june?|july?|aug|sept?|oct|nov|dec)[a-z]*\.? \d{1,2}, 20\d\d"
+)
+_EARLIER = re.compile(r"(?i)\b(?:prior|previous|former)\b")  # guidance this table replaces
 CHECK_METRICS = (*_YEAR_FLOWS, *_BALANCE)  # the figures ``implausible`` compares with
 
 
@@ -114,6 +133,7 @@ class Figure(NamedTuple):
     kind: str | None
     unit: str | None
     value: float
+    computed: bool = False  # from two filed figures, so it carries the rounding of both
 
 
 class _Reading(NamedTuple):
@@ -224,6 +244,8 @@ def implausible(
     ``known`` does not fail."""
     if metric == REVENUE and value <= 0:
         return "revenue_not_positive"
+    if metric in _NEVER_NEGATIVE and value < 0:
+        return "never_negative"
     if metric == EQUITY:
         total, assets, owed = (_figure(known, key, end, unit) for key in _BALANCE)
         if total is not None and 0 < 1.2 * total < value:
@@ -267,6 +289,36 @@ def implausible_quarter(
     if magnitude and value < 0:
         return "negative_quarter_from_ytd"
     return implausible(metric, value, end, kind, unit)
+
+
+def span(kind: str | None) -> str:
+    """Q1 to Q4 are one span: a later fiscal year end only renames the quarter."""
+    return "Q" if kind in {"Q1", "Q2", "Q3", "Q4"} else str(kind or "")
+
+
+def _filed_step(value: float) -> float:
+    """The unit a filed figure was rounded to, as its zeros show it."""
+    return next((unit for unit in (1e6, 1e3) if value % unit == 0), 0.0)
+
+
+def _off_filing(reading: _Reading, filed: Sequence[Figure]) -> bool | None:
+    """Whether the figure differs from every one the issuer filed with the SEC for its period, by
+    more than 0.5% and its rounding. None when none is filed."""
+    line, _, _, cell, end, kind, value, scale, currency = reading
+    unit = currency if line.unit in _MONEY else line.unit
+    held = [
+        f
+        for f in filed
+        if (f.metric, f.unit, span(f.kind)) == (line.metric, unit, span(kind))
+        and same_quarter(f.end, end)
+    ]
+    step = scale * printed_step(cell.raw)
+    off = (
+        abs(value - f.value)
+        > max(0.005 * abs(f.value), 0.51 * step + (_filed_step(f.value) if f.computed else 0))
+        for f in held
+    )
+    return all(off) if held else None
 
 
 def _future(end: str, filed_at: str | None) -> str | None:
@@ -432,19 +484,34 @@ def facts_from_tables(
     ends: Ends = (),
     filed_at: str | None = None,
     known: Sequence[Figure] = (),
+    filed: Sequence[Figure] = (),
 ) -> list[dict[str, Any]]:
     """Fact rows for every mapped cell (pure). ``passage_ids[i]`` holds ``tables[i]``; ``ends``
     are the issuer's stored quarter ends (``_week_end``). A period that ends after ``filed_at``
     (today when absent), and a figure that is ``implausible`` beside the stored figures
-    ``known`` and the document's own, stay candidates."""
+    ``known`` and the document's own, stay candidates. So does one that differs from the figure
+    ``filed`` with the SEC for its period, and a row with only such figures (a department's stock
+    pay, a year to date under a quarter's label) gives its place to another."""
     checks = [(line, True) for line in _lines().get("*:check", [])]
     readings, totals = (
         _readings(tables, passage_ids, lines, ticker=ticker, fye_month=fye_month, ends=ends)
         for lines in (lines_for(ticker)[0], checks)
     )
+    off = {id(r.cell): _off_filing(r, filed) for r in readings}
+    home = issuers.currency(ticker)
+    at_home = {
+        (r.line.metric, r.end, r.kind, r.value)
+        for r in readings
+        if r.line.unit in _MONEY and r.currency == home
+    }
+    compared: dict[tuple[int, int, str], set[bool]] = {}
+    for r in readings:
+        if (differs := off[id(r.cell)]) is not None:
+            compared.setdefault((r.table.index, r.cell.row, r.line.metric), set()).add(differs)
     readings.sort(
         key=lambda r: (
-            not (r.line.prefer is not None and bool(r.line.prefer.search(normalize(r.cell.label))))
+            compared.get((r.table.index, r.cell.row, r.line.metric)) == {True},
+            not (r.line.prefer is not None and bool(r.line.prefer.search(normalize(r.cell.label)))),
         )
     )
     read_here = (
@@ -458,8 +525,18 @@ def facts_from_tables(
     rows: list[dict[str, Any]] = []
     first: dict[tuple[str, str, str, str | None], tuple[float, str, float, int]] = {}
     for line, table, passage_id, cell, end, kind, value, scale, currency in readings:
-        reason = _future(end, filed_at) or implausible(
-            line.metric, value, end, kind, currency, figures
+        reason = (
+            _future(end, filed_at)
+            or implausible(line.metric, value, end, kind, currency, figures)
+            or ("differs_from_filing" if off[id(cell)] else None)
+            # the same number in the issuer's own currency: this table's currency is misread
+            or (
+                "currency_misread"
+                if line.unit in _MONEY
+                and currency != home
+                and (line.metric, end, kind, value) in at_home
+                else None
+            )
         )
         key = (line.metric, end, kind, reason)  # a refused row never holds the metric's place
         section = normalize(cell.section)
@@ -506,6 +583,46 @@ def facts_from_tables(
         else:
             rows.append(row)
     return rows
+
+
+def with_guidance(rows: Sequence[dict[str, Any]], *, made: str) -> list[dict[str, Any]]:
+    """``rows`` with each row of a table that looks ahead as one guidance claim, made in the
+    quarter that ended on ``made``: a low and a high column are a range, a single one is a target.
+    A row with more columns, or for another span, stays as it was read: no result, and no claim."""
+    ahead: dict[tuple[object, ...], list[dict[str, Any]]] = {}
+    for row in rows:
+        if row["reason_code"] == "period_after_filing_date" and row["value"] is not None:
+            at = json.loads(row["locator_json"])
+            if _AHEAD.search(at["header"]) and not _EARLIER.search(at["header"]):
+                key = (row["metric_key"], row["period_end"], row["period_type"], row["currency"])
+                ahead.setdefault((*key, at["table"], at["row"]), []).append(row)
+    claims: dict[tuple[object, ...], dict[str, Any]] = {}
+    told: set[int] = set()
+    for (*key, _, _), cells in sorted(ahead.items(), key=lambda item: -len(item[1])):
+        over = {"Q": "quarter", "FY": "year"}.get(span(str(cells[0]["period_type"])) or "")
+        if over is None or len(cells) > 2:
+            continue
+        told |= {id(cell) for cell in cells}
+        low, *high = sorted(cells, key=lambda cell: abs(cell["value"]))
+        bounds = {
+            "comparator": "range" if high else "eq", "low": abs(low["value"]),
+            "high": abs(high[0]["value"]) if high else None, "span": over, "formula": None,
+            "measure": low["raw_label"],
+        }  # fmt: skip
+        if min(c["value"] for c in cells) < 0 and low["metric_key"] not in OUTFLOWS:
+            bounds |= {"low": min(c["value"] for c in cells)}
+            bounds |= {"high": max(c["value"] for c in cells)} if high else {}
+        printed = " to ".join(cell["raw_value_text"] for cell in (low, *high))
+        header = json.loads(low["locator_json"])["header"]
+        claims.setdefault(tuple(key), {
+            **low, "period_type": None,
+            "metric_key": CLAIM + low["metric_key"], "dims_json": json.dumps({"made": made, "span": over}),
+            "value": bounds["low"], "text_value": json.dumps(bounds, sort_keys=True),
+            "unit": low["currency"] or low["unit"], "currency": None, "kind": GUIDANCE,
+            "raw_value_text": printed, "excerpt": f"{low['raw_label']} ({header}): {printed}",
+            "status": "admitted", "reason_code": None,
+        })  # fmt: skip
+    return [row for row in rows if id(row) not in told] + list(claims.values())
 
 
 def facts_from_prose(
@@ -571,7 +688,16 @@ def metric_rows(ticker: str, issuer_id: int, keys: set[str]) -> list[dict[str, A
     out: list[dict[str, Any]] = []
     for key in sorted(keys):
         line = names.get(key)
-        if key.startswith("fin:"):
+        if key.startswith(CLAIM):
+            out.append(
+                {
+                    "key": key,
+                    "family": "kpi",
+                    "label": f"guidance: {key.removeprefix(CLAIM)}",
+                    "origin": EXTRACTOR,
+                }
+            )
+        elif key.startswith("fin:"):
             out.append(
                 {"key": key, "family": "financial", "label": key[4:], "origin": "xbrl_ladder"}
             )

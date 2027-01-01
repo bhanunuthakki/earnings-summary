@@ -534,6 +534,7 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
         "fit",
         "guards",
         "ratios",
+        "release_reread",
         "risk",
         "routes",
         "scale",
@@ -549,6 +550,7 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
             "fit",
             "guards",
             "ratios",
+            "release_reread",
             "risk",
             "routes",
             "scale",
@@ -570,10 +572,11 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     tomorrow = daily(dt.datetime(2026, 12, 1, 1, 20))
     assert str(tomorrow["risk"]).startswith("failed: ZeroDivisionError")
     runs = store.runs(loop.DAILY)
+    duties = ["fit", "sections", "release_reread", "scale", "ratios", "guards", "routes", "dcf"]
     assert [json.loads(r["detail_json"])["done"] for r in runs] == [
-        ["risk", "book_cma", "fit", "scale", "sections", "ratios", "guards", "routes", "dcf"],
+        ["risk", "book_cma", *duties],
         ["decisions"],
-        ["book_cma", "decisions", "fit", "scale", "sections", "ratios", "guards", "routes", "dcf"],
+        ["book_cma", "decisions", *duties],
     ]
     assert [r["status"] for r in runs] == ["partial", "ok", "partial"]
 
@@ -613,6 +616,12 @@ def test_the_loop_runs_the_daily_duties(tmp_path: Path) -> None:
         "fit": {"stored": []},
         "scale": {"marked": [], "already_decided": 0},
         "sections": {},
+        "release_reread": {
+            "reader": extract.reader_version(),
+            "complete": True,
+            "read": {},
+            "failed": {},
+        },
         "ratios": {"derived": 0, "failed": {}},
         "guards": {},
         "dcf": {"rebuilt": {}, "needs_review": {}, "current": 0},
@@ -621,11 +630,107 @@ def test_the_loop_runs_the_daily_duties(tmp_path: Path) -> None:
         "fit",
         "scale",
         "sections",
+        "release_reread",
         "ratios",
         "guards",
         "routes",
         "dcf",
     }
+    store.close()
+
+
+def test_daily_reread_resumes_after_budget_and_records_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kernel import scale
+
+    store = KernelStore.create(tmp_path / "k.db")
+    store.set_portfolio(["AAA", "BBB", "CCC", "DDD"])
+    for ticker in ("AAA", "BBB", "CCC", "DDD"):
+        kept = acquire.store_bytes(
+            store, ticker=ticker, source="issuer", kind="ir_press_release",
+            url=f"https://example.com/{ticker}.htm", content=b"<html>Results</html>",
+            period_end="2026-09-30",
+        )  # fmt: skip
+        assert kept.document_id is not None
+        if ticker != "DDD":
+            extract.document(store, kept.document_id)
+    store.commit()
+    version = ["v1"]
+    clock = [0.0]
+    calls: list[str] = []
+    held = [{"action": "replace", "reason": "structured figure supports only the old value"}]
+
+    def repair(
+        store: KernelStore, ticker: str, *, apply: bool, releases_only: bool
+    ) -> dict[str, Any]:
+        assert apply and releases_only
+        calls.append(ticker)
+        if ticker == "BBB" and version[0] == "v1":
+            store.begin()
+            store.ensure_issuer("ROLL")
+            raise ValueError("bad release")
+        if ticker == "AAA" and version[0] == "v1":
+            clock[0] += 300
+        return {"counts": {"add": 1}, "held": held, "tables": 0, "unread": []}
+
+    def scaled(*_: object) -> dict[str, Any]:
+        calls.append("scale")
+        return {}
+
+    def rated(*_: object) -> dict[str, Any]:
+        calls.append("ratios")
+        return {"failed": {}}
+
+    monkeypatch.setattr(loop.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(extract, "reader_version", lambda: version[0])
+    monkeypatch.setattr(extract, "repair_facts", repair)
+    monkeypatch.setattr(scale, "scan", scaled)
+    monkeypatch.setattr(loop, "core_ratios", rated)
+
+    def daily(day: int = 30) -> dict[str, Any]:
+        return loop.daily(
+            store, now=lambda: dt.datetime(2026, 11, day), tracker=None, risk_source=None,
+            root=tmp_path,
+        )  # fmt: skip
+
+    first = daily()
+    assert first["release_reread"]["complete"] is False and calls == ["AAA"]
+    assert not {"release_reread", "scale", "ratios"} & loop.done_today(store, dt.date(2026, 11, 30))
+    second = daily()
+    assert second["release_reread"]["complete"] is True
+    assert second["release_reread"]["failed"] == {"BBB": "failed: ValueError: bad release"}
+    assert calls == ["AAA", "BBB", "CCC", "scale", "ratios"]
+    assert store.issuer_id("ROLL") is None
+    assert "release_reread" not in daily() and len(calls) == 5
+    runs = store.runs("release_reread")
+    assert [row["status"] for row in runs] == ["ok", "failed", "ok"]
+    notes = [json.loads(row["detail_json"]) for row in runs]
+    assert [(note["ticker"], note["reader"]) for note in notes] == [
+        ("AAA", "v1+0"),
+        ("BBB", "v1+0"),
+        ("CCC", "v1+0"),
+    ]
+    assert notes[0]["counts"] == {"add": 1} and notes[0]["held"] == held
+    assert notes[1]["counts"] == {} and notes[1]["held"] == []
+
+    version[0] = "v2"
+    assert daily()["release_reread"]["reader"] == "v2"
+    assert calls[5:] == ["AAA", "BBB", "CCC", "scale", "ratios"]
+    assert "release_reread" not in daily()
+    daily(29)  # a different local day, same successful reader
+    assert calls[10:] == ["scale", "ratios"]
+    assert len(store.runs("release_reread")) == 6
+
+    for ticker in ("AAA", "BBB"):  # new SEC figures: the releases are checked against them once
+        acquire.store_bytes(
+            store, ticker=ticker, source="sec_edgar", kind="sec_companyfacts_snapshot",
+            url=f"https://example.com/{ticker}.json", content=ticker.encode(), period_end=None,
+        )  # fmt: skip
+    store.set_portfolio(["AAA", "CCC", "DDD"])  # BBB is off the lists: no more work on it
+    store.commit()
+    daily(28)
+    assert calls[12:] == ["AAA", "scale", "ratios"]
     store.close()
 
 

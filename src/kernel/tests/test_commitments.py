@@ -9,10 +9,23 @@ from pathlib import Path
 
 import pytest
 
-from kernel import artifacts, commitments, loop, prebrief, reader, sweep, thesis
+from kernel import (
+    artifacts,
+    commitments,
+    facts,
+    issuers,
+    loop,
+    passages,
+    prebrief,
+    reader,
+    sweep,
+    thesis,
+)
 from kernel.store import KernelStore
 
 GUIDE = "For the fourth quarter we expect revenue between $1.3 billion and $1.4 billion."
+
+GAAP, ADJUSTED = "gaap", "non_gaap"
 
 
 @pytest.fixture
@@ -74,6 +87,7 @@ def _claim(**overrides: object) -> dict[str, object]:
     return {
         "passage_id": 1,
         "quote": "we expect revenue between $1.3 billion and $1.4 billion",
+        "measure": "revenue",
         "metric": "fin:revenue",
         "comparator": "range",
         "low": 1.3e9,
@@ -517,7 +531,8 @@ def test_a_claim_on_a_rule_formula_is_judged_with_that_formula(ruled: KernelStor
     said = "We expect paid seats to grow 12% next quarter."
     _passage(ruled, 2, said)
     raw = _claim(
-        passage_id=2, quote=said, metric="calc:yoy:kpi:ACME:seats", comparator="ge", low=12.0,
+        passage_id=2, quote=said, measure="paid seats", metric="calc:yoy:kpi:ACME:seats",
+        comparator="ge", low=12.0,
         high=None, unit="percent",
     )  # fmt: skip
     assert _extract(ruled, raw)["admitted"] == 1
@@ -534,8 +549,7 @@ def test_a_claim_on_a_rule_formula_is_judged_with_that_formula(ruled: KernelStor
     assert (outcome.status, outcome.reported) == ("met", pytest.approx(12.5))
 
 
-def test_one_claim_per_metric_target_and_span_and_a_cap(store: KernelStore) -> None:
-    assert commitments.MAX_CLAIMS <= 10
+def test_duplicate_claims_prefer_the_cfo_and_keep_both_spans(store: KernelStore) -> None:
     _passage(store, 2, GUIDE, speaker="John Doe", locator_json='{"speaker_title": "Treasurer"}')
     _passage(
         store, 3, GUIDE, locator_json='{"speaker_title": "Chief Financial Officer, Acme Company"}'
@@ -553,11 +567,234 @@ def test_one_claim_per_metric_target_and_span_and_a_cap(store: KernelStore) -> N
         ("quarter", 3),  # the CFO's words
         ("year", 3),
     }
-    many = [_claim(target_period_end=f"20{n}-12-31") for n in range(30, 43)]
-    _passage(store, 5, "A new passage, so the quarter is read again.")
-    capped = _extract(store, *many)
-    assert capped["admitted"] == commitments.MAX_CLAIMS
-    assert capped["rejected"] == {"over_cap": 13 - commitments.MAX_CLAIMS}
+
+
+def test_every_supported_claim_is_read_and_kept(store: KernelStore) -> None:
+    many = [_claim(target_period_end=f"20{n}-12-31") for n in range(27, 40)]
+
+    def writer(prompt: str) -> str:
+        assert "List every" in prompt and "each metric, period, basis and figure" in prompt
+        assert "at most 10" not in prompt and "most material first" not in prompt
+        return json.dumps(many)
+
+    done = commitments.extract(store, "ACME", "2026-09-30", writer, model="fake")
+    assert (done["returned"], done["admitted"], done["rejected"]) == (13, 13, {})
+    assert [c.target for c in commitments.claims(store, "ACME")] == [
+        claim["target_period_end"] for claim in many
+    ]
+
+
+def test_company_claims_reject_partial_measures_and_record_why(store: KernelStore) -> None:
+    whole = "our reported full-year consolidated net revenue attributable to Acme Devices"
+    parts = [
+        "semiconductor revenue",
+        "Rivet revenue contribution",
+        "revenue tailwind from FX",
+        "Lending adjusted net revenue growth",
+    ]
+    store.ensure_metrics([{"key": "segment:revenue", "family": "financial", "label": "Revenue"}])
+    for name in ("Semiconductor Solutions", "Lending", "Net Revenue Services"):
+        row = _fact("segment:revenue", "2026-09-30", "Q3", 1e9)
+        store.insert_one("facts", row | {"dims_json": json.dumps({"segment": name})})
+    store.commit()
+    raw: list[dict[str, object]] = []
+    for i, measure in enumerate([whole, *parts], 1):
+        dollars = i != 5
+        metric = "fin:revenue" if dollars else "calc:revenue_yoy"
+        figure = f"${i} billion" if dollars else f"{i}%"
+        quote = f"We expect {measure} of {figure}."
+        _passage(store, i + 1, quote)
+        raw.append(
+            _claim(passage_id=i + 1, quote=quote, measure=measure, metric=metric, comparator="eq",
+                   low=i * (1e9 if dollars else 1), high=None, unit="USD" if dollars else "percent")
+        )  # fmt: skip
+    done = _extract(store, *raw, _claim(measure=None), _claim(measure="venue"))
+    assert done["admitted"] == 1
+    assert done["rejected"] == {
+        "part_of_company": len(parts),
+        "missing_measure": 1,
+        "measure_not_in_passage": 1,
+    }
+    detail = json.loads(store.runs("commitments")[0]["detail_json"])
+    assert [r["claim"]["measure"] for r in detail["refused"]] == [*parts, None, "venue"]
+    (claim,) = commitments.claims(store, "ACME")
+    assert claim.low == 1e9
+
+
+def test_two_eps_bases_are_kept_and_judged_only_against_their_own_actuals(
+    store: KernelStore,
+) -> None:
+    key, made, target = "fin:eps_diluted", "2026-09-30", "2026-12-31"
+    store.ensure_metrics([{"key": key, "family": "financial", "label": "Diluted EPS"}])
+    store.insert_one("facts", _fact(key, made, "Q3", 3.1) | {"basis": "GAAP"})
+    store.commit()
+    quote = "We expect GAAP diluted EPS of $2.1 to $2.4 and adjusted EPS of $7.2 to $7.8."
+    _passage(store, 2, quote)
+    gaap = _claim(
+        passage_id=2, quote=quote, measure="GAAP diluted EPS", metric=key,
+        low=2.1, high=2.4, basis=GAAP,
+    )  # fmt: skip
+    adjusted = gaap | {"measure": "adjusted EPS", "low": 7.2, "high": 7.8, "basis": ADJUSTED}
+    reread = gaap | {"basis": None}
+    done = _extract(store, reread, gaap, adjusted)
+    assert (done["admitted"], done["rejected"]) == (2, {"duplicate": 1})
+    assert {c.basis for c in commitments.claims(store, "ACME", every=True)} == {GAAP, ADJUSTED}
+
+    earlier = _claim_fact(1, key, target, "2026-06-30", "range", 2.1, "USD")
+    store.insert_one(
+        "facts", earlier | {"text_value": '{"comparator":"range","low":2.1,"high":2.4}'}
+    )
+    store.commit()
+    assert len(commitments.claims(store, "ACME", every=True)) == 3
+    assert {c.basis for c in commitments.claims(store, "ACME")} == {GAAP, ADJUSTED}
+
+    plan = prebrief.Schedule("ACME", target, made, "x", "2027-01-28", "2027-01-25")
+    brief = prebrief.bundle(store, plan, dt.date(2027, 1, 25))
+    assert {(c["basis"], c["low"]) for c in brief["open_claims"]} == {(GAAP, 2.1), (ADJUSTED, 7.2)}
+
+    store.insert_one("facts", _fact(key, target, "Q4", 2.2) | {"basis": "GAAP"})
+    store.commit()
+    assert {
+        o.claim.basis: (o.status, o.reported) for o in commitments.judge(store, "ACME", target)
+    } == {GAAP: ("met", 2.2), ADJUSTED: ("cannot_judge", None)}
+    due = loop.evidence(store, "ACME", target)["claims_due"]
+    assert {c["basis"]: c["outcome"] for c in due} == {GAAP: "met", ADJUSTED: "cannot_judge"}
+
+
+@pytest.mark.parametrize(
+    ("key", "stated", "claimed", "status"),
+    [
+        ("fin:eps_diluted", None, GAAP, "met"),  # a release's line: statutory unless it says
+        ("fin:eps_diluted", "IFRS", GAAP, "met"),
+        ("fin:eps_diluted", None, ADJUSTED, "cannot_judge"),
+        ("fin:eps_diluted", "Non-GAAP", ADJUSTED, "met"),
+        ("fin:eps_diluted", "Non-GAAP", None, "cannot_judge"),
+        ("kpi:ACME:adjusted_eps", None, ADJUSTED, "met"),  # the company's own definition
+        ("kpi:ACME:adjusted_eps", "GAAP", ADJUSTED, "cannot_judge"),
+    ],
+)
+def test_a_reported_figure_judges_only_guidance_on_its_basis(
+    store: KernelStore, key: str, stated: str | None, claimed: str | None, status: str
+) -> None:
+    target = "2026-12-31"
+    store.ensure_metrics(
+        [{"key": k, "family": "financial", "label": "EPS"} for k in (key, f"claim:{key}")]
+    )
+    store.insert_one("facts", _fact(key, target, "Q4", 2.2) | {"basis": stated})
+    claim = _claim_fact(1, key, target, "2026-09-30", "eq", 2.2, "USD") | {"basis": claimed}
+    store.insert_one("facts", claim)
+    store.commit()
+    (outcome,) = commitments.judge(store, "ACME", target)
+    assert outcome.status == status
+
+
+def test_a_derived_actual_cannot_judge_guidance_on_another_basis(store: KernelStore) -> None:
+    target = "2026-12-31"
+    profits = "fin:operating_income"
+    store.ensure_metrics([{"key": profits, "family": "financial", "label": "Operating income"}])
+    store.insert_rows(
+        "facts",
+        [
+            _fact(profits, target, "Q4", 40e6) | {"basis": "GAAP"},
+            _fact("fin:revenue", target, "Q4", 200e6) | {"basis": "GAAP"},
+        ],
+    )
+    store.commit()
+    quote = "We expect GAAP operating margin of 20% and adjusted operating margin of 31%."
+    _passage(store, 2, quote)
+    gaap = _claim(
+        passage_id=2, quote=quote, measure="GAAP operating margin", metric="calc:operating_margin",
+        low=20.0, high=None, comparator="eq", unit="percent", basis=GAAP,
+    )  # fmt: skip
+    adjusted = gaap | {"measure": "adjusted operating margin", "low": 31.0, "basis": ADJUSTED}
+    assert _extract(store, gaap, adjusted)["admitted"] == 2
+    assert {
+        o.claim.basis: (o.status, o.reported) for o in commitments.judge(store, "ACME", target)
+    } == {GAAP: ("met", 20.0), ADJUSTED: ("cannot_judge", None)}
+
+
+def test_fiscal_ends_are_in_the_prompt_and_quarter_end_aliases_snap_once(
+    store: KernelStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exact = "2027-04-03"
+
+    def calendar(_: str) -> dict[str, str]:
+        return {exact: "2027-05-01"}
+
+    monkeypatch.setattr(issuers, "calendar", calendar)
+    store.set_fiscal_year_end(1, "0403")
+    store.commit()
+    many = [
+        _claim(target_period_end=end, span=span)
+        for span in ("quarter", "year")
+        for end in ("2027-03-31", exact)
+    ]
+
+    def writer(prompt: str) -> str:
+        quarter_ends = prompt.split("Coming fiscal quarter ends: ")[1].splitlines()[0]
+        year_ends = prompt.split("Coming fiscal year ends: ")[1].splitlines()[0]
+        assert exact in quarter_ends and exact in year_ends and "2027-03-31" not in prompt
+        return json.dumps(many)
+
+    done = commitments.extract(store, "ACME", "2026-09-30", writer, model="fake")
+    assert (done["admitted"], done["rejected"]) == (2, {"duplicate": 2})
+    claims = commitments.claims(store, "ACME", target="2027-03-31")
+    assert {(c.target, c.span) for c in claims} == {(exact, "quarter"), (exact, "year")}
+    assert {row["period_end"] for row in store.facts_by_id([c.fact_id for c in claims])} == {exact}
+
+
+def test_compact_dkk_scale_is_admitted_from_the_quote(store: KernelStore) -> None:
+    quote = "We expect revenue of around 50 bDKK."
+    _passage(store, 2, quote)
+    claim = _claim(passage_id=2, quote=quote, low=50e9, high=None, comparator="eq", unit="DKK")
+    assert _extract(store, claim)["admitted"] == 1
+    (held,) = commitments.claims(store, "ACME")
+    assert (held.low, held.unit) == (50e9, "DKK")
+
+
+@pytest.mark.parametrize(
+    ("key", "measure"),
+    [
+        ("calc:yoy:fin:organic_revenue", "organic revenue growth"),
+        ("segment:revenue[product=Semiconductors]", "semiconductor revenue"),
+        ("kpi:ACME:lending_growth", "lending adjusted net revenue growth"),
+    ],
+)
+def test_scoped_measures_belong_on_their_own_keys(
+    store: KernelStore, key: str, measure: str
+) -> None:
+    quote = f"We expect {measure} of 12%."
+    _passage(store, 2, quote)
+    raw = _claim(passage_id=2, quote=quote, measure=measure, metric=key, comparator="eq",
+                 low=12.0, high=None, unit="percent")  # fmt: skip
+    texts = {p.passage_id: p for p in passages.document(store, 1)}
+    claim, reason = commitments.admit(raw, texts, {key}, "2026-09-30")
+    assert claim is not None and reason is None
+    assert commitments.admit(raw | {"measure": "unfounded"}, texts, {key}, "2026-09-30") == (
+        None,
+        "measure_not_in_passage",
+    )
+
+
+def test_a_measure_may_be_named_by_words_apart_in_its_own_quote(store: KernelStore) -> None:
+    growth = "representing year-over-year growth of 12%."
+    _passage(store, 2, f"Revenue is expected to be higher, {growth}")
+    _passage(store, 3, f"Cloud revenue is expected to be higher, {growth}")
+    texts = {p.passage_id: p for p in passages.document(store, 1)}
+
+    def said(passage_id: int, measure: str) -> tuple[bool, str | None]:
+        raw = _claim(passage_id=passage_id, quote=texts[passage_id].text, measure=measure,
+                     metric="calc:revenue_yoy", comparator="eq", low=12.0, high=None,
+                     unit="percent")  # fmt: skip
+        claim, reason = commitments.admit(
+            raw, texts, {"calc:revenue_yoy"}, "2026-09-30", members={"cloud"}
+        )
+        return claim is not None, reason
+
+    assert said(2, "revenue growth") == (True, None)
+    assert said(2, "subscription revenue growth") == (False, "measure_not_in_passage")
+    assert said(3, "revenue growth") == (False, "part_of_company")
 
 
 def test_a_retyped_quote_is_matched_and_stored_in_the_source_s_own_characters(
@@ -633,7 +870,7 @@ def test_unreadable_answers_do_not_make_a_guidance_stop(store: KernelStore) -> N
     assert got is not None and list(got[0]) == [got[1]]  # last looked in the quarter it guided
 
 
-def test_passages_are_read_management_first_and_cut_at_the_limit(
+def test_what_the_company_wrote_is_read_before_its_call_and_cut_at_the_limit(
     store: KernelStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     prose = {"kind": "document_text", "speaker": None}
@@ -653,9 +890,84 @@ def test_passages_are_read_management_first_and_cut_at_the_limit(
         body = prompts[-1].split("<passages>\n")[1].split("\n</passages>")[0]
         return [str(p["text"]) for p in json.loads(body)]
 
-    assert [t.split()[0] for t in shown()] == ["For", "Demand", "Acme", "Total", "Row", "How"]
-    monkeypatch.setattr(commitments, "MAX_PASSAGE_CHARS", len(GUIDE) + 6)
-    assert shown() == [GUIDE, "Demand"]
+    assert [t.split()[0] for t in shown()] == ["Acme", "For", "Demand", "Total", "Row", "How"]
+    monkeypatch.setattr(commitments, "MAX_PASSAGE_CHARS", len(GUIDE) + 33)
+    assert shown() == ["Acme expects a strong year.", GUIDE, "Demand"]
+
+
+WRITTEN = "For the fourth quarter Acme expects revenue of $1.35 billion."
+
+
+def _release_and_call(store: KernelStore) -> None:
+    """Passage 1 becomes the call's; passage 2 is the release's, filed before the call."""
+    store.begin()
+    store.insert_rows(
+        "documents",
+        [
+            {"id": 7, "issuer_id": 1, "kind": "earnings_call_transcript", "sha256": "c" * 64,
+             "source": "ir_doc", "period_end": "2026-09-30", "filed_at": "2026-11-09"}
+        ],
+    )  # fmt: skip
+    store.conn.execute("UPDATE passages SET document_id = 7 WHERE id = 1")
+    store.commit()
+    _passage(store, 2, WRITTEN, kind="document_text", speaker=None)
+
+
+def _written(**more: object) -> dict[str, object]:
+    return _claim(passage_id=2, quote=WRITTEN, comparator="eq", low=1.35e9, high=None) | more
+
+
+def test_written_guidance_stands_over_the_call_of_the_same_quarter(store: KernelStore) -> None:
+    _release_and_call(store)
+    _extract(store, _claim(), _written())
+    (claim,) = commitments.claims(store, "ACME")
+    assert (claim.low, claim.high, claim.document_id) == (1.35e9, None, 1)
+
+
+def test_a_call_counts_where_nothing_is_written_and_when_it_is_newer(store: KernelStore) -> None:
+    _release_and_call(store)
+    _extract(store, _claim())
+    (claim,) = commitments.claims(store, "ACME")
+    assert (claim.low, claim.document_id) == (1.3e9, 7)
+    later = _claim_fact(1, "fin:revenue", "2026-12-31", "2026-06-30", "eq", 1.1e9, "USD")
+    store.begin()
+    store.insert_rows("facts", [later | {"extractor": commitments.EXTRACTOR, "document_id": 1}])
+    store.commit()
+    (claim,) = commitments.claims(store, "ACME")  # an older written figure does not come back
+    assert (claim.low, claim.made) == (1.3e9, "2026-09-30")
+
+
+def test_a_deck_s_guidance_is_read_as_written(store: KernelStore) -> None:
+    _release_and_call(store)
+    deck = "Outlook\nFourth-quarter revenue of $1.36 billion"
+    store.begin()
+    store.insert_rows(
+        "documents",
+        [
+            {"id": 8, "issuer_id": 1, "kind": "ir_presentation", "sha256": "d" * 64,
+             "source": "aggregator:x", "period_end": "2026-09-30"}
+        ],
+    )  # fmt: skip
+    store.insert_rows(
+        "passages",
+        [
+            {"id": 30 + n, "document_id": 8, "kind": "deck_note", "text": text,
+             "locator_json": json.dumps({"note": note, "prompt": "p"})}
+            for n, (note, text) in enumerate([("guidance", deck), ("metric", "Users 5 million")])
+        ],
+    )  # fmt: skip
+    store.commit()
+    shown: list[str] = []
+
+    def writer(prompt: str) -> str:
+        shown.append(prompt)
+        said = _written(passage_id=30, quote="Fourth-quarter revenue of $1.36 billion", low=1.36e9)
+        return json.dumps([_claim(), said])
+
+    commitments.extract(store, "ACME", "2026-09-30", writer, model="fake")
+    assert "Users 5 million" not in shown[0]
+    (claim,) = commitments.claims(store, "ACME")
+    assert (claim.low, claim.document_id) == (1.36e9, 8)
 
 
 def test_the_latest_kernel_claim_stands_before_older_and_carried_ones(store: KernelStore) -> None:
@@ -916,8 +1228,30 @@ def _ran(store: KernelStore, status: str, started: str, **detail: object) -> Non
     store.commit()
 
 
-def test_a_newer_read_that_finds_no_claims_replaces_the_older_ones(store: KernelStore) -> None:
+def test_a_newer_read_keeps_what_it_left_out_and_still_holds(store: KernelStore) -> None:
+    """Append-only: only a new figure for the same item, or the owner, takes a claim away."""
+    year = _claim(target_period_end="2027-12-31", span="year")
+    assert _extract(store, _claim(), year)["admitted"] == 2
+    said = "For the fourth quarter we now expect revenue of $1.5 billion."
+    _passage(store, 2, said)
+    new = _claim(passage_id=2, quote=said, comparator="eq", low=1.5e9, high=None)
+    again = _extract(store, new)
+    assert (again["returned"], again["admitted"], again["kept"]) == (1, 2, 1)
+    assert [(c.target, c.low) for c in commitments.claims(store, "ACME")] == [
+        ("2026-12-31", 1.5e9),
+        ("2027-12-31", 1.3e9),
+    ]
+    (_, kept) = commitments.claims(store, "ACME")
+    facts.override(store, kept.fact_id, "reject", "not guidance")
+    _passage(store, 3, "More evidence, so the quarter is read again.")
+    assert _extract(store, new)["kept"] == 0
+
+
+def test_a_newer_read_that_finds_no_claims_replaces_unproven_ones(store: KernelStore) -> None:
     assert _extract(store, _claim())["admitted"] == 1
+    store.conn.execute(  # as prompt versions before 5 kept a claim: with no measure to check
+        "UPDATE passages SET text = ? WHERE id = 1", (GUIDE.replace("revenue", "sales"),)
+    )
     later = "2099-01-01T00:00:00+00:00"
     _ran(store, "parse_failed", later, answer="no array")
     _ran(store, "ok", later, returned=0, admitted=0)  # may be an old unreadable answer
@@ -933,7 +1267,11 @@ def test_a_newer_read_that_finds_no_claims_replaces_the_older_ones(store: Kernel
 
 
 def test_a_newer_read_replaces_older_claims_about_another_target_too(store: KernelStore) -> None:
-    old = {"extractor": commitments.EXTRACTOR, "captured_at": "2026-10-01T00:00:00+00:00"}
+    old = {
+        "extractor": commitments.EXTRACTOR,
+        "extractor_version": "kernel-commitments@4",
+        "captured_at": "2026-10-01T00:00:00+00:00",
+    }
     store.begin()
     _claim_metrics(store, "fin:revenue")
     store.insert_rows(
@@ -947,7 +1285,9 @@ def test_a_newer_read_replaces_older_claims_about_another_target_too(store: Kern
     first = _claim(passage_id=2, quote=said, comparator="eq", low=1.5e9, high=None,
                    target_period_end="2027-03-31")  # fmt: skip
     assert _extract(store, first)["admitted"] == 1
-    assert [c.target for c in commitments.claims(store, "ACME")] == ["2027-03-31"]
+    (claim,) = commitments.claims(store, "ACME", every=True)
+    assert claim.target == "2027-03-31"
+    assert store.facts_by_id([claim.fact_id])[0]["extractor_version"] == "kernel-commitments@5"
     assert commitments.open_claims(store, "ACME", "2026-12-31") == []
     assert commitments.judge(store, "ACME", "2026-12-31") == []
     assert len(commitments.open_claims(store, "ACME", "2027-03-31")) == 1
@@ -964,9 +1304,6 @@ def test_claims_found_after_an_empty_read_stand(store: KernelStore) -> None:
     _ran(store, "ok", "2026-01-01T00:00:00+00:00", returned=0, admitted=0, answer="[]")
     assert _extract(store, _claim())["admitted"] == 1
     assert len(commitments.claims(store, "ACME")) == 1
-
-
-GAAP, ADJUSTED = "gaap", "non_gaap"
 
 
 def _said(
@@ -1056,8 +1393,9 @@ def test_an_extracted_basis_is_stored_only_when_the_passage_bears_it_out(
     store: KernelStore, said: object, text: str, basis: str | None
 ) -> None:
     _passage(store, 2, text)
-    claim = _claim(passage_id=2, quote=MARGIN, metric="calc:operating_margin", comparator="eq",
-                   low=31.0, high=None, unit="percent", basis=said)  # fmt: skip
+    claim = _claim(passage_id=2, quote=MARGIN, measure="operating margin",
+                   metric="calc:operating_margin", comparator="eq", low=31.0, high=None,
+                   unit="percent", basis=said)  # fmt: skip
     assert _extract(store, claim)["admitted"] == 1  # an unsupported basis never costs the claim
     (held,) = commitments.claims(store, "ACME")
     (row,) = store.facts_by_id([held.fact_id])
@@ -1072,8 +1410,9 @@ def test_the_quotes_own_basis_decides_before_the_words_around_it(
 ) -> None:
     quote = "we expect adjusted operating margin of 31%"
     _passage(store, 2, f"GAAP results follow. On a GAAP basis we lose money, but {quote}.")
-    claim = _claim(passage_id=2, quote=quote, metric="calc:operating_margin", comparator="eq",
-                   low=31.0, high=None, unit="percent", basis=said)  # fmt: skip
+    claim = _claim(passage_id=2, quote=quote, measure="adjusted operating margin",
+                   metric="calc:operating_margin", comparator="eq", low=31.0, high=None,
+                   unit="percent", basis=said)  # fmt: skip
     assert _extract(store, claim)["admitted"] == 1
     (held,) = commitments.claims(store, "ACME")
     assert held.basis == (ADJUSTED if said == ADJUSTED else None)
@@ -1114,6 +1453,12 @@ ROW = "2,050,000 (11.4) 370,000 2.7 Year ending March 31, 2027 (forecast) 268.90
         ("60 cents a year ago.", "growth of 20", 0.2, False),
         # A rounded figure is not the figure.
         ("", "$7.0 billion", 7.04e9, False),
+        ("", "Around 50 bDKK", 50.0, False),
+        ("", "9 bnEUR", 9e9, True),
+        ("", "75mGBP", 75e6, True),
+        ("", "100 mnUSD", 100e6, True),
+        ("", "Between 40 and 50 bDKK", 40e9, True),
+        ("", "50 bWidgets", 50e9, False),
     ],
 )
 def test_a_quote_states_a_value_at_the_scale_printed_for_it(
@@ -1125,3 +1470,41 @@ def test_a_quote_states_a_value_at_the_scale_printed_for_it(
 def test_a_refused_claim_is_kept_whole_with_its_reason(store: KernelStore) -> None:
     wrong = _claim(low=1.5e9)
     assert _extract(store, wrong)["refused"] == [{"reason": "number_not_in_quote", "claim": wrong}]
+
+
+@pytest.mark.parametrize(
+    ("quote", "measure", "metric", "low", "unit", "reason"),
+    [
+        ("Our guide is now 80 basis points of margin expansion.", "margin",
+         "calc:operating_margin", 0.8, "percent", "change_not_level"),
+        ("We expect margin to expand by 80 to 100 bps.", "margin",
+         "calc:operating_margin", 0.8, "percent", "change_not_level"),
+        ("We expect revenue of around 50 bDKK.", "revenue",
+         "fin:revenue", 50e9, "USD", "currency_not_in_quote"),
+        ("We expect revenue of around 50 bDKK.", "revenue", "fin:revenue", 50e9, "DKK", None),
+        ("We expect revenue excluding acquisitions of $2 billion.", "revenue excluding acquisitions",
+         "fin:revenue", 2e9, "USD", None),
+    ],
+)  # fmt: skip
+def test_a_claim_is_a_level_in_the_currency_its_quote_prints(
+    quote: str, measure: str, metric: str, low: float, unit: str, reason: str | None
+) -> None:
+    passage = passages.Passage(1, 1, "transcript_turn", "Jane Roe", None, None, None, quote)
+    raw = {
+        "passage_id": 1, "quote": quote, "measure": measure, "metric": metric, "low": low,
+        "comparator": "eq", "unit": unit, "span": "year", "target_period_end": "2027-12-31",
+    }  # fmt: skip
+    claim, why = commitments.admit(raw, {1: passage}, {metric}, "2026-12-31")
+    assert why == reason and (claim is None) == (reason is not None)
+
+
+def test_a_measure_from_another_sentence_sets_no_basis() -> None:
+    text = "We expect GAAP diluted EPS of $2.1. Adjusted EPS of $7.2 is our target."
+    passage = passages.Passage(1, 1, "transcript_turn", "Jane Roe", None, None, None, text)
+    raw = {
+        "passage_id": 1, "quote": "Adjusted EPS of $7.2 is our target.", "basis": "gaap",
+        "measure": "GAAP diluted EPS", "metric": "fin:eps_diluted", "low": 7.2, "unit": "USD",
+        "comparator": "eq", "span": "year", "target_period_end": "2027-12-31",
+    }  # fmt: skip
+    claim, _ = commitments.admit(raw, {1: passage}, {"fin:eps_diluted"}, "2026-12-31")
+    assert claim is not None and claim["basis"] is None

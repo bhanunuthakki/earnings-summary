@@ -15,7 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from kernel import issuers, loop
+from kernel import issuers, loop, roster
+from kernel.store import KernelStore
 
 os.environ.pop("DCF_GSHEETS_FOLDER", None)  # the owner's Drive folder never reaches a test
 
@@ -42,6 +43,25 @@ def _noon_pt_clock(monkeypatch: pytest.MonkeyPatch) -> None:
 def _no_local_model(monkeypatch: pytest.MonkeyPatch) -> None:
     """No test reaches a model that happens to run on this machine: nothing listens on port 9."""
     monkeypatch.setenv("ES_OLLAMA_URL", "http://127.0.0.1:9")
+
+
+_real_group = roster.group
+
+
+@pytest.fixture(autouse=True)
+def _every_company_is_followed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A test's issuer counts as held unless the test lists it or asks for ``company_rules``."""
+
+    def group(store: KernelStore, ticker: str) -> str | None:
+        return _real_group(store, ticker) or "Portfolio"
+
+    monkeypatch.setattr(roster, "group", group)
+
+
+@pytest.fixture
+def company_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lists decide, as in production."""
+    monkeypatch.setattr(roster, "group", _real_group)
 
 
 @pytest.fixture

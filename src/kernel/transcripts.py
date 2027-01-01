@@ -160,6 +160,7 @@ def _issuer_grade(doc: Any) -> bool:
 def find(store: KernelStore, ticker: str, period_end: str, today: dt.date) -> Found:
     """Look for one quarter's call transcript; store and extract whatever is found. Prepared
     remarks are kept, but the search goes on to the aggregator for the full call."""
+    acquire.prescribed(store, ticker, ISSUER_KIND)
     issuer_id = store.ensure_issuer(ticker)
     held = [
         d

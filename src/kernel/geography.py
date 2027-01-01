@@ -226,6 +226,7 @@ def sync(store: KernelStore, tickers: Sequence[str], *, get: Any = acquire.get) 
         blob = store.blob(str(known["sha256"])) if known is not None and known["sha256"] else None
         document_id = int(known["id"]) if known is not None else None
         if blob is None or not blob.is_file():  # kept bytes are parsed again, not fetched
+            acquire.prescribed(store, t, acquire.INSTANCE_KIND)
             try:
                 content = get(url)
             except Exception as error:  # one filing's failure is that name's alone
