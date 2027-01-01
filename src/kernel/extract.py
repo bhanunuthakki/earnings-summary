@@ -885,6 +885,8 @@ def _stored_figures(store: KernelStore, ticker: str, issuer_id: int) -> _Stored:
             )
             if row["status"] == "admitted"
             and row["value"] is not None
+            # a computed nil is one year-to-date figure filed twice as often as a quiet quarter
+            and (row["value"] or row["kind"] == "reported")
             and (row["dims_json"] or "{}") == "{}"
         }.values()
     ]  # fmt: skip

@@ -1444,9 +1444,11 @@ def test_repair_keeps_the_copy_a_write_up_cites_and_names_a_missing_file(tmp_pat
     assert extract.repair_facts(store, "ACME", releases_only=True)["unread"] == [doc]
 
 
-@pytest.mark.parametrize(("printed", "kept"), [("33", True), ("25", False)])
+@pytest.mark.parametrize(
+    ("printed", "filed", "kept"), [("33", 32e6, True), ("25", 32e6, False), ("25", 0.0, True)]
+)
 def test_a_quarter_computed_from_filings_allows_only_their_rounding(
-    tmp_path: Path, printed: str, kept: bool
+    tmp_path: Path, printed: str, filed: float, kept: bool
 ) -> None:
     """A year less nine months, each in millions, can be 1 off the quarter a release states."""
     store = KernelStore.create(tmp_path / "k.db")
@@ -1458,7 +1460,7 @@ def test_a_quarter_computed_from_filings_allows_only_their_rounding(
     _repair_revenue(
         store,
         doc,
-        32e6,
+        filed,
         metric_key=metric,
         kind="derived",
         extractor=extract.COMPANYFACTS_EXTRACTOR,
