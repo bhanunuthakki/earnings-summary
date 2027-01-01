@@ -32,17 +32,18 @@ import functools
 import hashlib
 import io
 import json
+import math
 import re
 import sqlite3
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from html import unescape
 from html.parser import HTMLParser
 from importlib import resources
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
-from kernel import acquire, facts, geography, release, segments, tables
+from kernel import acquire, calc, facts, geography, release, segments, tables
 from kernel.store import KernelStore
 
 COMPANYFACTS_EXTRACTOR = "kernel.extract.companyfacts"
@@ -828,8 +829,15 @@ def _insert_table_passage(
     )
 
 
+class _Stored(NamedTuple):
+    """What a release is read beside: quarter ends, the figures that resolve, the SEC's own."""
+
+    ends: facts.Ends
+    known: Sequence[release.Figure]
+    filed: Sequence[release.Figure]
+
+
 def _release_facts(
-    store: KernelStore,
     found: Sequence[tables.Table],
     table_ids: Sequence[int],
     prose: Sequence[tuple[int, str]],
@@ -837,9 +845,25 @@ def _release_facts(
     ticker: str,
     issuer_id: int,
     fye_month: int,
+    stored: _Stored,
 ) -> list[dict[str, Any]]:
     document_id, captured_at = int(doc["id"]), str(doc["fetched_at"])
-    ends, filed_at = store.fiscal_ends(issuer_id), doc["filed_at"] or doc["fetched_at"]
+    filed_at = doc["filed_at"] or doc["fetched_at"]
+    rows = release.facts_from_tables(
+        found, table_ids, ticker=ticker, issuer_id=issuer_id,
+        document_id=document_id, captured_at=captured_at, fye_month=fye_month, ends=stored.ends,
+        filed_at=filed_at, known=stored.known, filed=stored.filed,
+    )  # fmt: skip
+    if doc["period_end"]:
+        rows += release.facts_from_prose(
+            prose, ticker=ticker, issuer_id=issuer_id, document_id=document_id,
+            captured_at=captured_at, period_end=str(doc["period_end"])[:10], fye_month=fye_month,
+            tables=found, ends=stored.ends, filed_at=filed_at,
+        )  # fmt: skip
+    return rows
+
+
+def _stored_figures(store: KernelStore, ticker: str, issuer_id: int) -> _Stored:
     known = [  # a derived Q4 comes from a stored year, so it is no check on a year
         release.Figure(fact.metric_key, fact.period_end, fact.period_type, fact.unit, fact.value)
         for fact in facts.get(store, ticker, release.CHECK_METRICS).facts
@@ -847,18 +871,16 @@ def _release_facts(
         and fact.dims == "{}"
         and not (fact.formula_id and fact.period_type == "Q4")
     ]
-    rows = release.facts_from_tables(
-        found, table_ids, ticker=ticker, issuer_id=issuer_id,
-        document_id=document_id, captured_at=captured_at, fye_month=fye_month, ends=ends,
-        filed_at=filed_at, known=known,
-    )  # fmt: skip
-    if doc["period_end"]:
-        rows += release.facts_from_prose(
-            prose, ticker=ticker, issuer_id=issuer_id, document_id=document_id,
-            captured_at=captured_at, period_end=str(doc["period_end"])[:10], fye_month=fye_month,
-            tables=found, ends=ends, filed_at=filed_at,
-        )  # fmt: skip
-    return rows
+    filed = [
+        release.Figure(
+            row["metric_key"], row["period_end"], row["period_type"], row["currency"], row["value"]
+        )
+        for row in store.release_facts(issuer_id, (COMPANYFACTS_EXTRACTOR,))
+        if row["status"] == "admitted"
+        and row["value"] is not None
+        and (row["dims_json"] or "{}") == "{}"
+    ]
+    return _Stored(store.fiscal_ends(issuer_id), known, filed)
 
 
 def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
@@ -875,7 +897,10 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
     table_ids = [_insert_table_passage(store, document_id, table) for table in found]
     ticker, captured_at = store.ticker(issuer_id), str(doc["fetched_at"])
     prose = [(pid, str(row["text"])) for pid, row in zip(page_ids, pages, strict=True)]
-    rows = _release_facts(store, found, table_ids, prose, doc, ticker, issuer_id, fye_month)
+    rows = _release_facts(
+        found, table_ids, prose, doc, ticker, issuer_id, fye_month,
+        _stored_figures(store, ticker, issuer_id),
+    )  # fmt: skip
     store.ensure_metrics(release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in rows}))
     store.insert_rows("facts", rows)
     derived = release.derive_quarters(store, issuer_id, fye_month)
@@ -903,7 +928,7 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
 
 @functools.cache
 def reader_version() -> str:
-    """A hash of the code and data that read a release: a text-only release is read again when
+    """A hash of the code and data that read a release: kept releases are read again when
     it changes. The issuer's stored year end, quarter ends and figures also bear on a read but
     are not in the hash, so a release read before they were stored waits for the next version."""
     root = resources.files("kernel")
@@ -1019,7 +1044,10 @@ def reread_release(store: KernelStore, document_id: int) -> int:
     table_ids = [by_table.get(table.index, -1 - table.index) for table in found]
     ticker, captured_at = store.ticker(issuer_id), str(doc["fetched_at"])
     prose = [(int(row["id"]), str(row["text"])) for row in kept if row["kind"] != "table"]
-    read = _release_facts(store, found, table_ids, prose, doc, ticker, issuer_id, fye_month)
+    read = _release_facts(
+        found, table_ids, prose, doc, ticker, issuer_id, fye_month,
+        _stored_figures(store, ticker, issuer_id),
+    )  # fmt: skip
     added = [row for row in read if row["metric_key"] not in have]
     split: list[dict[str, Any]] = []
     if fresh or not have:
@@ -1057,228 +1085,370 @@ def reread_release(store: KernelStore, document_id: int) -> int:
 
 
 def _fresh_release_rows(
-    store: KernelStore, doc: sqlite3.Row, ticker: str, issuer_id: int, fye_month: int
-) -> tuple[list[dict[str, Any]], dict[int, str]]:
+    store: KernelStore, doc: sqlite3.Row, ticker: str, issuer_id: int, fye_month: int,
+    beside: _Stored,
+) -> tuple[list[dict[str, Any]], dict[int, str]] | None:  # fmt: skip
     """The facts a kept release gives now, and the cells of each kept table whose text is the
     same but whose cells are read differently, such as one whose scale was not seen before."""
     blob = store.blob(str(doc["sha256"])) if doc["sha256"] else None
     if blob is None or not blob.is_file():
-        return [], {}
+        return None
     content = blob.read_bytes()
     if content[:5] == b"%PDF-":
         found = tables.text_tables(" ".join(" ".join(_pages(content)).split()), fye_month=fye_month)
     else:
         found = tables.parse(content.decode("utf-8", "replace"), fye_month=fye_month)
     kept = store.passages(document_id=int(doc["id"]))
+    replaced = replaced_tables(store, int(doc["id"]))
     by_idx = {
         idx: int(row["id"])
         for row in kept
         if row["kind"] == "table"
+        and int(row["id"]) not in replaced
         and isinstance(idx := json.loads(row["locator_json"] or "{}").get("table"), int)
     }
-    table_ids = [by_idx.get(table.index, 0) for table in found]
     stored = {int(row["id"]): row for row in kept}
+    table_ids = [
+        pid if (pid := by_idx.get(table.index)) and stored[pid]["text"] == table.text() else 0
+        for table in found
+    ]
     recut = {
         pid: cells
         for pid, table in zip(table_ids, found, strict=True)
         if pid
-        and str(stored[pid]["text"]) == table.text()
         and (cells := json.dumps(table.cells_json(), sort_keys=True)) != stored[pid]["cells_json"]
     }
     prose = [(int(row["id"]), str(row["text"])) for row in kept if row["kind"] != "table"]
-    rows = _release_facts(store, found, table_ids, prose, doc, ticker, issuer_id, fye_month)
+    rows = _release_facts(found, table_ids, prose, doc, ticker, issuer_id, fye_month, beside)
+    rows += segments.table_rows(
+        found, table_ids, ticker=ticker, issuer_id=issuer_id, document_id=int(doc["id"]),
+        captured_at=str(doc["fetched_at"]), fye_month=fye_month,
+    )  # fmt: skip
     for row in rows:
         if row.get("passage_id") == 0:
             row["passage_id"] = None
     return rows, recut
 
 
-def repair_facts(store: KernelStore, ticker: str, *, apply: bool = False) -> dict[str, Any]:
-    """Re-read kept companyfacts and releases for ``ticker`` and compare against currently
-    admitted rows. Preview-only unless ``apply=True``; applying marks replaced admitted rows
-    ``superseded`` and inserts replacement rows with ``supersedes_id``. A release row that the
-    release no longer gives is withdrawn: superseded with no replacement. A figure no stored
-    release row holds is added, and a kept table keeps its text and takes its cells as read now
-    (``tables`` counts them)."""
+_REPAIR_RELEASES = (release.EXTRACTOR, release.PROSE_EXTRACTOR, segments.TABLE_EXTRACTOR)
+_NEVER_A_RESULT = frozenset({"period_after_filing_date", "never_negative"})
+_RepairRow = Mapping[str, Any] | sqlite3.Row
+_RepairSlot = tuple[str, str, str, str, str]
+
+
+def _repair_slot(row: _RepairRow) -> _RepairSlot:
+    kind = str(row["period_type"] or "")
+    return (
+        str(row["metric_key"]),
+        str(row["period_end"] or "")[:10],
+        str(row["dims_json"] or "{}"),
+        "Q" if kind in {"Q1", "Q2", "Q3", "Q4"} else kind,
+        str(row["currency"] or row["unit"] or ""),
+    )
+
+
+def _same_repair_value(old: Any, new: Any) -> bool:
+    return old == new or (
+        old is not None and new is not None and math.isclose(old, new, rel_tol=1e-9)
+    )
+
+
+def _repair_hold(
+    action: str,
+    old: Any,
+    new: Any,
+    sec: Sequence[float],
+    others: Sequence[float],
+    survives: bool,
+    reason_code: object,
+) -> str | None:
+    """Why a release change is not safe to apply. ``sec`` and ``others`` are the admitted figures
+    of its slot: the structured ones, and every release's."""
+
+    def agrees(value: Any, reference: float) -> bool:
+        return value is not None and abs(value - reference) <= 0.005 * abs(reference)
+
+    if action in {"double", "relabel"} or reason_code in _NEVER_A_RESULT:
+        return None
+    if action == "add":  # the reader itself refuses one that differs from ``sec``
+        return (
+            "another release states a different figure"
+            if not sec and others and not any(abs(new - v) <= 0.01 * abs(v) for v in others)
+            else None
+        )
+    if action in {"withdraw", "demote"}:
+        if survives:
+            return None
+        if not sec:
+            return "no admitted figure preserves the value and no structured figure contradicts it"
+        return (
+            "structured figure supports the old value"
+            if any(agrees(old, value) for value in sec)
+            else None
+        )
+    if any(agrees(old, value) and not agrees(new, value) for value in sec):
+        return "structured figure supports only the old value"
+    if any(agrees(new, value) for value in sec):
+        return None
+    if old is not None and new is not None:
+        if abs(new - old) <= 0.01 * abs(old):
+            return None
+        scale = False
+        if old and new and (old > 0) == (new > 0):
+            step = math.log(abs(new), 1000) - math.log(abs(old), 1000)
+            scale = round(step) != 0 and math.isclose(step, round(step), abs_tol=1e-9)
+        if (scale or _same_repair_value(old, -new)) and not any(
+            agrees(old, value) for value in sec
+        ):
+            return None
+    return "replacement differs by more than 1% without structured support"
+
+
+def _refresh_repair_derivations(
+    store: KernelStore, issuer_id: int, fye_month: int,
+    retired: set[int], replacements: Sequence[dict[str, Any]], *, split: bool,
+) -> None:  # fmt: skip
+    """Keep the old rows citable, but do not resolve a computation on retired inputs."""
+    added: dict[tuple[str, str, str, str], list[str]] = defaultdict(list)
+    for row in replacements:
+        if row["status"] == "admitted":
+            metric, end, dims, span, currency = _repair_slot(row)
+            added[metric, dims, span, currency].append(end)
+
+    def overlaps(row: _RepairRow) -> bool:
+        metric, end, dims, span, currency = _repair_slot(row)
+        return any(
+            facts.same_quarter(end, e) for e in added.get((metric, dims, span, currency), ())
+        )
+
+    # An added figure can displace another document's input without superseding it.
+    changed = retired | {
+        int(row["id"])
+        for row in store.admitted_facts(issuer_id, sorted({metric for metric, *_ in added}))
+        if overlaps(row)
+    }
+    for row in store.release_facts(
+        issuer_id, (release.DERIVE_FORMULA, segments.DERIVE_FORMULA, calc.EXTRACTOR)
+    ):
+        if row["status"] != "admitted":
+            continue
+        spec = json.loads(row["inputs_json"] or "[]")
+        if isinstance(spec, dict):
+            spec = cast(dict[str, Any], spec).get("inputs", [])
+        inputs = cast(list[object], spec) if isinstance(spec, list) else []
+        if overlaps(row) or any(
+            cast(dict[str, Any], item).get("fact_id") in changed
+            for item in inputs
+            if isinstance(item, dict)
+        ):
+            fact_id = int(row["id"])
+            store.supersede_fact(fact_id, "reextracted_input")
+            changed.add(fact_id)
+    release.derive_quarters(store, issuer_id, fye_month)
+    if split:
+        segments.derive(store, issuer_id)
+        segments.record_breaks(store, issuer_id)
+
+
+def repair_facts(
+    store: KernelStore, ticker: str, *, apply: bool = False, releases_only: bool = False
+) -> dict[str, Any]:
+    """Preview or apply safe changes to kept release facts and, by hand, companyfacts."""
     issuer_id = store.issuer_id(ticker)
     if issuer_id is None:
         raise ValueError(f"unknown ticker: {ticker}")
     canonical = store.ticker(issuer_id)
     fye_month = store.fiscal_year_end_month(issuer_id)
-    fresh_by_ext: dict[str, list[dict[str, Any]]] = {}
-    snaps = store.documents(issuer_id=issuer_id, kinds=["sec_companyfacts_snapshot"])
-    for doc in snaps:
-        if doc["bytes_status"] == "copied" and doc["sha256"]:
-            blob = store.blob(str(doc["sha256"]))
-            if blob.is_file():
-                payload = cast(dict[str, Any], json.loads(blob.read_bytes()))
-                fresh_by_ext[COMPANYFACTS_EXTRACTOR] = companyfacts_rows(
-                    payload,
-                    issuer_id=issuer_id,
-                    document_id=int(doc["id"]),
-                    captured_at=str(doc["fetched_at"]),
-                    stated_fye_month=fye_month,
-                )
-                break
-    rel_rows: list[dict[str, Any]] = []
+    fresh: dict[tuple[str, int | None], list[dict[str, Any]]] = {}
+    if not releases_only:
+        for doc in store.documents(issuer_id=issuer_id, kinds=["sec_companyfacts_snapshot"]):
+            if doc["bytes_status"] == "copied" and doc["sha256"]:
+                blob = store.blob(str(doc["sha256"]))
+                if blob.is_file():
+                    payload = cast(dict[str, Any], json.loads(blob.read_bytes()))
+                    rows = companyfacts_rows(
+                        payload, issuer_id=issuer_id, document_id=int(doc["id"]),
+                        captured_at=str(doc["fetched_at"]), stated_fye_month=fye_month,
+                    )  # fmt: skip
+                    if rows:
+                        fresh[COMPANYFACTS_EXTRACTOR, None] = rows
+                    break
+
     recut: dict[int, str] = {}
-    reread: set[int] = set()  # releases whose tables gave facts again
+    beside = _stored_figures(store, canonical, issuer_id)
     for doc in store.documents(issuer_id=issuer_id, kinds=sorted(RELEASE_KINDS)):
-        if doc["bytes_status"] == "copied" and doc["sha256"]:
-            fresh, cells = _fresh_release_rows(store, doc, canonical, issuer_id, fye_month)
+        if doc["bytes_status"] != "copied":
+            continue
+        if releases_only and not store.document_has_content(int(doc["id"])):
+            continue  # leave the first extraction, including passages, to ``document``
+        read = _fresh_release_rows(store, doc, canonical, issuer_id, fye_month, beside)
+        if read is not None:
+            rows, cells = read
             recut |= cells
-            rel_rows.extend(fresh)
-            if any(r.get("extractor") == release.EXTRACTOR for r in fresh):
-                reread.add(int(doc["id"]))
-    if rel_rows:
-        fresh_by_ext[release.PROSE_EXTRACTOR] = [
-            r for r in rel_rows if r.get("extractor") == release.PROSE_EXTRACTOR
-        ]
-        fresh_by_ext[release.EXTRACTOR] = [
-            r for r in rel_rows if r.get("extractor") == release.EXTRACTOR
-        ]
+            for ext in _REPAIR_RELEASES:
+                fresh[ext, int(doc["id"])] = [row for row in rows if row["extractor"] == ext]
+
+    admitted: dict[tuple[str, int | None], list[sqlite3.Row]] = defaultdict(list)
+    structured: dict[tuple[str, str, str], list[tuple[str, float]]] = defaultdict(list)
+    stated: dict[tuple[str, str, str, str], list[tuple[str, float]]] = defaultdict(list)
+    occupied: set[tuple[int | None, _RepairSlot]] = set()
+    picked, _ = facts.owner_decisions(store, issuer_id)
+    for row in store.release_facts(issuer_id, (*_REPAIR_RELEASES, COMPANYFACTS_EXTRACTOR)):
+        if row["status"] != "admitted":
+            continue
+        ext = str(row["extractor"])
+        doc_id = row["document_id"] if ext != COMPANYFACTS_EXTRACTOR else None
+        admitted[ext, doc_id].append(row)
+        slot = _repair_slot(row)
+        occupied.add((doc_id, slot))
+        if ext == COMPANYFACTS_EXTRACTOR and row["value"] is not None:
+            metric, end, _, span, currency = slot
+            structured[metric, span, currency].append((end, float(row["value"])))
+        elif row["value"] is not None:
+            metric, end, dims, span, currency = slot
+            stated[metric, dims, span, currency].append((end, float(row["value"])))
 
     changes: list[dict[str, Any]] = []
+    held: list[dict[str, Any]] = []
     to_apply: list[tuple[int | None, dict[str, Any] | None]] = []
-    for ext, fresh_rows in fresh_by_ext.items():
-        if not fresh_rows:
-            continue
-        admitted = [
-            row for row in store.release_facts(issuer_id, (ext,)) if row["status"] == "admitted"
-        ]
+    removals: list[tuple[sqlite3.Row, dict[str, Any] | None]] = []
 
-        # Index fresh rows by (metric_key, period_end, dims_json, span, currency/unit) so Q1..Q4
-        # FYE relabels still match while Q vs 6M/9M/FY and USD vs TWD rows never collide.
-        def _period_span(period_type: object) -> str:
-            pt = str(period_type or "")
-            return "Q" if pt in {"Q1", "Q2", "Q3", "Q4"} else pt
+    def plan(
+        action: str, old: sqlite3.Row | None, new: dict[str, Any] | None, *,
+        insert: bool = True, survives: bool = False,
+    ) -> bool:  # fmt: skip
+        row = old if old is not None else new
+        assert row is not None
+        metric, end, dims, span, currency = _repair_slot(row)
+        old_id = int(old["id"]) if old is not None else None
+        before, after = old["value"] if old is not None else None, new["value"] if new else None
+        change = {
+            "action": action,
+            "document_id": row["document_id"],
+            "old_fact_id": old_id,
+            "metric_key": metric,
+            "period_end": end,
+            "dims_json": dims,
+            "currency": currency,
+            "old_period_type": old["period_type"] if old is not None else None,
+            "new_period_type": new["period_type"] if new else None,
+            "old_value": before,
+            "new_value": after,
+            "extractor": row["extractor"],
+            **({"reason_code": new.get("reason_code")} if action == "demote" and new else {}),
+        }
+        # The snapshot is the structured source, not a second opinion on its own reread.
+        reason = None if row["extractor"] == COMPANYFACTS_EXTRACTOR else _repair_hold(
+            action, before, after,
+            [v for e, v in structured[metric, span, currency] if facts.same_quarter(end, e)],
+            [v for e, v in stated[metric, dims, span, currency] if facts.same_quarter(end, e)],
+            survives, new.get("reason_code") if new else None,
+        )  # fmt: skip
+        if reason:
+            held.append({**change, "reason": reason})
+            for source in (old, new):
+                if source is not None:
+                    recut.pop(source["passage_id"] or 0, None)
+            return False
+        changes.append(change)
+        replacement = {**new, "supersedes_id": old_id} if new and insert else None
+        to_apply.append((old_id, replacement))
+        return True
 
-        def _slot(row: Mapping[str, Any] | sqlite3.Row) -> tuple[str, str, str, str, str]:
-            return (
-                str(row["metric_key"]),
-                str(row["period_end"] or ""),
-                str(row["dims_json"] or "{}"),
-                _period_span(row["period_type"]),
-                str(row["currency"] or row["unit"] or ""),
-            )
-
-        fresh_admitted: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
-        fresh_candidate: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
-        for row in fresh_rows:
-            s = _slot(row)
+    for ext, doc_id in dict.fromkeys((*fresh, *admitted)):
+        reads = fresh.get((ext, doc_id))
+        found: dict[_RepairSlot, dict[str, Any]] = {}
+        candidates: dict[_RepairSlot, dict[str, Any]] = {}
+        for row in reads or []:
             if row["status"] == "admitted":
-                fresh_admitted.setdefault(s, row)
+                found.setdefault(_repair_slot(row), row)
             elif row["status"] == "candidate":
-                fresh_candidate.setdefault(s, row)
+                candidates.setdefault(_repair_slot(row), row)
 
-        for old in admitted:
-            s = _slot(old)
-            old_id = int(old["id"])
-            old_val = float(old["value"]) if old["value"] is not None else None
-            old_pt = old["period_type"]
-            if s in fresh_admitted:
-                new = fresh_admitted[s]
-                new_val = float(new["value"]) if new["value"] is not None else None
-                new_pt = new["period_type"]
-                same_val = (
-                    old_val is not None
-                    and new_val is not None
-                    and abs(old_val - new_val) <= 1e-9 * max(1.0, abs(new_val))
-                ) or (old_val is None and new_val is None)
-                if same_val and old_pt == new_pt:
+        old_rows = admitted[ext, doc_id]
+        seen: set[tuple[object, ...]] = set()
+        stored: set[_RepairSlot] = set()
+        for old in old_rows:
+            slot = _repair_slot(old)
+            new = found.get(slot)
+            if (
+                new
+                and old["period_type"] == new["period_type"]
+                and _same_repair_value(old["value"], new["value"])
+            ):
+                stored.add(slot)
+        for old in sorted(old_rows, key=lambda row: int(row["id"]) not in picked):
+            slot = _repair_slot(old)
+            key = (slot, old["period_type"], old["unit"], old["value"])
+            if ext != COMPANYFACTS_EXTRACTOR and key in seen:
+                plan("double", old, None)
+                continue
+            seen.add(key)
+            if new := found.get(slot):
+                same = _same_repair_value(old["value"], new["value"])
+                if same and old["period_type"] == new["period_type"]:
                     continue
-                action = "relabel" if same_val else "replace"
-                changes.append(
-                    {
-                        "action": action,
-                        "old_fact_id": old_id,
-                        "metric_key": s[0],
-                        "period_end": s[1],
-                        "old_period_type": old_pt,
-                        "new_period_type": new_pt,
-                        "old_value": old_val,
-                        "new_value": new_val,
-                        "extractor": ext,
-                    }
-                )
-                to_apply.append((old_id, {**new, "supersedes_id": old_id}))
-            elif s in fresh_candidate:
-                cand = fresh_candidate[s]
-                changes.append(
-                    {
-                        "action": "demote",
-                        "old_fact_id": old_id,
-                        "metric_key": s[0],
-                        "period_end": s[1],
-                        "old_period_type": old_pt,
-                        "new_period_type": cand["period_type"],
-                        "old_value": old_val,
-                        "new_value": cand["value"],
-                        "reason_code": cand.get("reason_code"),
-                        "extractor": ext,
-                    }
-                )
-                to_apply.append((old_id, {**cand, "supersedes_id": old_id}))
-            elif ext == release.EXTRACTOR and int(old["document_id"]) in reread:
-                # The release was read again and this row is no longer one of its facts, such as a
-                # segment's operating income once kept as the company's.
-                changes.append(
-                    {
-                        "action": "withdraw",
-                        "old_fact_id": old_id,
-                        "metric_key": s[0],
-                        "period_end": s[1],
-                        "old_period_type": old_pt,
-                        "new_period_type": None,
-                        "old_value": old_val,
-                        "new_value": None,
-                        "extractor": ext,
-                    }
-                )
-                to_apply.append((old_id, None))
+                if plan("relabel" if same else "replace", old, new, insert=slot not in stored):
+                    stored.add(slot)
+            elif candidate := candidates.get(slot):
+                if ext == COMPANYFACTS_EXTRACTOR:
+                    plan("demote", old, candidate)
+                else:
+                    removals.append((old, candidate))
+            elif ext != COMPANYFACTS_EXTRACTOR and reads is not None:
+                removals.append((old, None))
 
-        held = {_slot(row) for row in admitted}
-        for s, new in fresh_admitted.items() if ext == release.EXTRACTOR else ():
-            if s not in held:
-                changes.append(
-                    {
-                        "action": "add",
-                        "old_fact_id": None,
-                        "metric_key": s[0],
-                        "period_end": s[1],
-                        "old_period_type": None,
-                        "new_period_type": new["period_type"],
-                        "old_value": None,
-                        "new_value": new["value"],
-                        "extractor": ext,
-                    }
-                )
-                to_apply.append((None, new))
+        if ext != COMPANYFACTS_EXTRACTOR:
+            for slot, new in found.items():
+                if (doc_id, slot) not in occupied and plan("add", None, new):
+                    occupied.add((doc_id, slot))
 
-    counts = dict(Counter(c["action"] for c in changes))
+    if removals:
+        retiring = {int(old["id"]) for old, _ in removals} | {old_id for old_id, _ in to_apply}
+        survivors: dict[tuple[str, str, str], list[tuple[str, Any]]] = defaultdict(list)
+        for row in [
+            *(r for r in store.admitted_facts(issuer_id, sorted({str(o["metric_key"]) for o, _ in removals}))
+              if int(r["id"]) not in retiring and r["kind"] != "derived"),
+            *(r for _, r in to_apply if r and r["status"] == "admitted"),
+        ]:  # fmt: skip
+            metric, end, dims, span, _ = _repair_slot(row)
+            survivors[metric, dims, span].append((end, row["value"]))
+        for old, candidate in removals:
+            metric, end, dims, span, _ = _repair_slot(old)
+            survives = any(
+                _same_repair_value(old["value"], value) and facts.same_quarter(end, elsewhere)
+                for elsewhere, value in survivors[metric, dims, span]
+            )
+            plan("demote" if candidate else "withdraw", old, candidate, survives=survives)
+
     if apply and (to_apply or recut):
         own = not store.in_transaction
         if own:
             store.begin()
         try:
-            replacements: list[dict[str, Any]] = []
-            for old_id, rep in to_apply:
-                if old_id is not None:
-                    store.supersede_fact(old_id, "reextracted_repair")
-                if rep is not None:
-                    replacements.append(rep)
+            retired = {old for old, _ in to_apply if old is not None}
+            for old_id in retired:
+                store.supersede_fact(old_id, "reextracted_repair")
+            replacements = [new for _, new in to_apply if new is not None]
             if replacements:
                 store.ensure_metrics(
-                    release.metric_rows(
-                        canonical, issuer_id, {r["metric_key"] for r in replacements}
-                    )
-                )
+                    release.metric_rows(canonical, issuer_id, {
+                        r["metric_key"] for r in replacements if r["extractor"] != segments.TABLE_EXTRACTOR
+                    })
+                )  # fmt: skip
+                if any(row["extractor"] == segments.TABLE_EXTRACTOR for row in replacements):
+                    store.ensure_metrics(segments.METRIC_ROWS)
                 batches: dict[tuple[str, ...], list[dict[str, Any]]] = {}
                 for row in replacements:
                     keys = tuple(sorted(row))
                     batches.setdefault(keys, []).append({k: row[k] for k in keys})
                 for batch in batches.values():
                     store.insert_rows("facts", batch)
+            if to_apply:
+                _refresh_repair_derivations(
+                    store, issuer_id, fye_month, retired, replacements,
+                    split=any(c["extractor"] == segments.TABLE_EXTRACTOR for c in changes),
+                )  # fmt: skip
             for passage_id, cells in recut.items():
                 store.set_cells(passage_id, cells)
             if own:
@@ -1290,9 +1460,10 @@ def repair_facts(store: KernelStore, ticker: str, *, apply: bool = False) -> dic
     return {
         "ticker": canonical,
         "applied": apply,
-        "counts": counts,
+        "counts": dict(Counter(c["action"] for c in changes)),
         "tables": len(recut),
         "changes": changes,
+        "held": held,
     }
 
 

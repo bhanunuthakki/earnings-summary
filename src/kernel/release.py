@@ -78,6 +78,14 @@ _MONEY_HEADING = re.compile(
 REVENUE, EQUITY = "fin:revenue", "fin:total_stockholders_equity"
 _BALANCE = ("fin:total_equity", "fin:total_assets", "fin:total_liabilities")
 _YEAR_FLOWS = (REVENUE, "fin:operating_income", "fin:net_income")
+_NEVER_NEGATIVE = frozenset(
+    {
+        "fin:stock_based_compensation",
+        "fin:weighted_avg_shares_diluted",
+        "fin:total_assets",
+        "fin:cash_and_equivalents",
+    }
+)
 CHECK_METRICS = (*_YEAR_FLOWS, *_BALANCE)  # the figures ``implausible`` compares with
 
 
@@ -224,6 +232,8 @@ def implausible(
     ``known`` does not fail."""
     if metric == REVENUE and value <= 0:
         return "revenue_not_positive"
+    if metric in _NEVER_NEGATIVE and value < 0:
+        return "never_negative"
     if metric == EQUITY:
         total, assets, owed = (_figure(known, key, end, unit) for key in _BALANCE)
         if total is not None and 0 < 1.2 * total < value:
@@ -267,6 +277,27 @@ def implausible_quarter(
     if magnitude and value < 0:
         return "negative_quarter_from_ytd"
     return implausible(metric, value, end, kind, unit)
+
+
+def span(kind: str | None) -> str:
+    """Q1 to Q4 are one span: a later fiscal year end only renames the quarter."""
+    return "Q" if kind in {"Q1", "Q2", "Q3", "Q4"} else str(kind or "")
+
+
+def _off_filing(reading: _Reading, filed: Sequence[Figure]) -> bool | None:
+    """Whether the figure differs from every one the issuer filed with the SEC for its period, by
+    more than 0.5% and its own rounding. None when none is filed."""
+    line, _, _, cell, end, kind, value, scale, currency = reading
+    unit = currency if line.unit in {"currency", "per_share"} else None
+    held = [
+        f.value
+        for f in filed
+        if (f.metric, f.unit, span(f.kind)) == (line.metric, unit, span(kind))
+        and same_quarter(f.end, end)
+    ]
+    step = scale * printed_step(cell.raw)
+    off = (abs(value - v) > max(0.005 * abs(v), 0.51 * step) for v in held)
+    return all(off) if held else None
 
 
 def _future(end: str, filed_at: str | None) -> str | None:
@@ -432,19 +463,28 @@ def facts_from_tables(
     ends: Ends = (),
     filed_at: str | None = None,
     known: Sequence[Figure] = (),
+    filed: Sequence[Figure] = (),
 ) -> list[dict[str, Any]]:
     """Fact rows for every mapped cell (pure). ``passage_ids[i]`` holds ``tables[i]``; ``ends``
     are the issuer's stored quarter ends (``_week_end``). A period that ends after ``filed_at``
     (today when absent), and a figure that is ``implausible`` beside the stored figures
-    ``known`` and the document's own, stay candidates."""
+    ``known`` and the document's own, stay candidates. So does one that differs from the figure
+    ``filed`` with the SEC for its period, and a row with only such figures (a department's stock
+    pay, a year to date under a quarter's label) gives its place to another."""
     checks = [(line, True) for line in _lines().get("*:check", [])]
     readings, totals = (
         _readings(tables, passage_ids, lines, ticker=ticker, fye_month=fye_month, ends=ends)
         for lines in (lines_for(ticker)[0], checks)
     )
+    off = {id(r.cell): _off_filing(r, filed) for r in readings}
+    compared: dict[tuple[int, int, str], set[bool]] = {}
+    for r in readings:
+        if (differs := off[id(r.cell)]) is not None:
+            compared.setdefault((r.table.index, r.cell.row, r.line.metric), set()).add(differs)
     readings.sort(
         key=lambda r: (
-            not (r.line.prefer is not None and bool(r.line.prefer.search(normalize(r.cell.label))))
+            compared.get((r.table.index, r.cell.row, r.line.metric)) == {True},
+            not (r.line.prefer is not None and bool(r.line.prefer.search(normalize(r.cell.label)))),
         )
     )
     read_here = (
@@ -458,8 +498,10 @@ def facts_from_tables(
     rows: list[dict[str, Any]] = []
     first: dict[tuple[str, str, str, str | None], tuple[float, str, float, int]] = {}
     for line, table, passage_id, cell, end, kind, value, scale, currency in readings:
-        reason = _future(end, filed_at) or implausible(
-            line.metric, value, end, kind, currency, figures
+        reason = (
+            _future(end, filed_at)
+            or implausible(line.metric, value, end, kind, currency, figures)
+            or ("differs_from_filing" if off[id(cell)] else None)
         )
         key = (line.metric, end, kind, reason)  # a refused row never holds the metric's place
         section = normalize(cell.section)

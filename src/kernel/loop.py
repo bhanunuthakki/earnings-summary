@@ -16,7 +16,8 @@ One run, for every portfolio issuer:
    for explanation; no LLM), ``harness.sync`` (the log of model routes), ``risk.save_fits`` (each evaluation name's fit; legacy stage 0f),
    ``scale.scan`` (figures off their own history by a scale step, marked suspect; legacy
    stage 3), ``extract.resection_issuer`` (reports of the last 8 quarters split again when a
-   newer section parser would split them differently), ``core_ratios`` (margins, capital
+   newer section parser would split them differently), ``release_reread`` (kept releases
+   read again when their reader changes), ``core_ratios`` (margins, capital
    intensity, stock pay, cash conversion and tax rate of the last 8 quarters), ``guards.record``
    (thesis guards that cannot fire on the last 8 quarters; in code) and ``dcf_after_print``
    (a name whose newest quarter was filed after its DCF run's basis is rebuilt, a new run; a
@@ -138,6 +139,7 @@ UNPRICED = "the print date of this past quarter is not on file, so no price or c
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown body
 PdfWriter = Callable[[str, str, Sequence[bytes]], str]  # (prompt, ticker, PDFs) -> text
 DAILY = "daily_duties"
+RELEASE_REREAD = "release_reread"
 FAILED = frozenset({"failed", "refused", "parse_failed"})  # a pass's item that did not finish
 FINISHED = frozenset({"saved", "reused", "kept", "extracted"})  # and one that did
 
@@ -1689,6 +1691,66 @@ def done_today(store: KernelStore, today: dt.date) -> set[str]:
     return done
 
 
+def release_reread(
+    store: KernelStore, tickers: Sequence[str], today: dt.date
+) -> tuple[dict[str, Any], bool]:
+    """Apply release repairs for the current reader, at most five minutes of starts."""
+    deadline = time.monotonic() + 300
+    reader = extract.reader_version()
+    date = today.isoformat()
+    latest: dict[str, str] = {}
+    tried: set[str] = set()
+    for row in store.runs(RELEASE_REREAD):
+        note = json.loads(row["detail_json"] or "{}")
+        ticker = note["ticker"]
+        if row["status"] == "ok":
+            latest[ticker] = note["reader"]
+        if note["date"] == date and note["reader"] == reader:
+            tried.add(ticker)
+
+    read: dict[str, dict[str, int]] = {}
+    failed: dict[str, str] = {}
+    complete = True
+    for ticker in tickers:
+        if latest.get(ticker) == reader or ticker in tried:
+            continue
+        issuer_id = store.issuer_id(ticker)
+        if issuer_id is None or not any(
+            doc["bytes_status"] == "copied"
+            and doc["sha256"]
+            and store.document_has_content(int(doc["id"]))
+            for doc in store.documents(issuer_id=issuer_id, kinds=sorted(extract.RELEASE_KINDS))
+        ):
+            continue
+        if time.monotonic() >= deadline:
+            complete = False
+            break
+        started = _now()
+        detail: dict[str, Any] = {
+            "ticker": ticker, "date": date, "reader": reader, "counts": {}, "held": [],
+        }  # fmt: skip
+        try:
+            got = extract.repair_facts(store, ticker, apply=True, releases_only=True)
+            detail.update(counts=got["counts"], held=got["held"], tables=got["tables"])
+            read[ticker] = {**got["counts"], "held": len(got["held"]), "tables": got["tables"]}
+        except Exception as error:
+            failed[ticker] = _failure(store, error)
+            detail["reason"] = failed[ticker]
+        store.begin()
+        store.insert_one(
+            "runs",
+            {
+                "job": RELEASE_REREAD,
+                "started_at": started,
+                "ended_at": _now(),
+                "status": "failed" if ticker in failed else "ok",
+                "detail_json": json.dumps(detail, sort_keys=True),
+            },
+        )
+        store.commit()
+    return {"reader": reader, "read": read, "failed": failed, "complete": complete}, complete
+
+
 def core_ratios(store: KernelStore, tickers: Sequence[str], today: dt.date) -> dict[str, Any]:
     """``CORE_RATIOS`` stored for each name's last ``RATIO_PERIODS`` periods with revenue. A
     ratio its inputs do not support is left out. One name's failure does not stop the others."""
@@ -1848,6 +1910,9 @@ def daily(
         got = core_ratios(store, covered(store, root), today)
         return got, not got["failed"]
 
+    def reread() -> tuple[Any, bool]:
+        return release_reread(store, covered(store, root), today)
+
     if "risk" not in done and risk_source is not None:
         attempt("risk", priced)
     if "book_cma" not in done and cma_out is not None:
@@ -1856,11 +1921,19 @@ def daily(
         attempt("decisions", synced_decisions)
     if "fit" not in done:
         attempt("fit", fitted)
-    if "scale" not in done:
-        attempt("scale", scanned)
     if "sections" not in done:  # a newer section parser reaches the window's kept reports
         attempt("sections", sectioned)
-    if "ratios" not in done:  # after the scale marks: no ratio rests on a suspect figure
+    attempt(RELEASE_REREAD, reread)  # a reader change can land even after today's duties ran
+    got = results[RELEASE_REREAD]
+    repaired = cast(dict[str, Any], got) if isinstance(got, dict) else {}
+    complete = bool(repaired.get("complete"))
+    attempted = complete and bool(repaired["read"] or repaired["failed"])
+    if complete and not attempted and RELEASE_REREAD in done:
+        del results[RELEASE_REREAD]
+        finished.remove(RELEASE_REREAD)
+    if complete and ("scale" not in done or attempted):
+        attempt("scale", scanned)
+    if complete and ("ratios" not in done or attempted):  # after scale marks
         attempt("ratios", rated)
     if "guards" not in done:  # in code, no LLM: the thesis guards that cannot fire
         attempt("guards", lambda: (guards.record(store, covered(store, root), root), True))

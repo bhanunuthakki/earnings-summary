@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from kernel import __main__ as cli
 from kernel import acquire, calc, extract, facts, loop, release, segments, tables
 from kernel.store import KernelStore
 
@@ -1240,11 +1243,18 @@ def test_repair_adds_what_the_reader_gained_and_recuts_the_kept_table(
     )  # fmt: skip
     assert got.document_id is not None
 
-    def unseen(_: str) -> None:
-        return None
+    parse = tables.parse
+
+    def unseen(html: str, *, fye_month: int = 12) -> list[tables.Table]:
+        found = parse(html, fye_month=fye_month)
+        for table in found:
+            table.scale = None
+            for cell in table.cells:
+                cell.scale = 1.0
+        return found
 
     with monkeypatch.context() as blind:  # a reader that missed the scale
-        blind.setattr(tables, "_find_scale", unseen)
+        blind.setattr(tables, "parse", unseen)
         assert extract.document(store, got.document_id).facts == 0
     store.commit()
 
@@ -1260,3 +1270,239 @@ def test_repair_adds_what_the_reader_gained_and_recuts_the_kept_table(
     assert kept() == (before[0], before[1], {1e3})
     again = extract.repair_facts(store, "ACME")
     assert (again["counts"], again["tables"]) == ({}, 0)
+
+
+REPAIR_END = "2026-09-30"
+
+
+def _keep_release(store: KernelStore, name: str, page: str) -> int:
+    got = acquire.store_bytes(
+        store, ticker="ACME", source="issuer", kind="sec_earnings_filing",
+        url=f"https://example.com/{name}.htm", content=page.encode(), period_end=REPAIR_END,
+        filed_at="2026-10-30T00:00:00+00:00",
+    )  # fmt: skip
+    assert got.document_id is not None
+    return got.document_id
+
+
+def _repair_revenue(store: KernelStore, doc: int, value: float, **fields: Any) -> int:
+    issuer_id = store.issuer_id("ACME")
+    metric = fields.get("metric_key", "fin:revenue")
+    store.ensure_metrics([{"key": metric, "family": "financial", "label": metric[4:]}])
+    row = {
+        "issuer_id": issuer_id, "document_id": doc, "metric_key": "fin:revenue",
+        "period_end": REPAIR_END, "period_type": "Q3", "dims_json": "{}",
+        "value": value, "unit": "USD", "currency": "USD", "kind": "reported",
+        "status": "admitted", "extractor": release.EXTRACTOR,
+    }  # fmt: skip
+    return store.insert_one("facts", row | fields)
+
+
+def test_a_row_that_differs_from_the_filing_gives_its_place_to_the_one_that_agrees() -> None:
+    """A department's stock pay comes first in the release; last year's total is on file."""
+    metric = "fin:stock_based_compensation"
+    head = "| Three Months Ended September 30, 2026 | Three Months Ended September 30, 2025"
+    page = "".join(
+        _page(title, head.removeprefix("|"), f"Stock-based compensation | {now} | {then}")
+        for title, now, then in (
+            ("Research and development", "40,000", "35,000"),
+            ("Cash flows", "100,000", "90,000"),
+        )
+    )
+    found = tables.parse(page, fye_month=12)
+    filed = [release.Figure(metric, "2025-09-30", "Q3", "USD", 90e6)]
+    rows = release.facts_from_tables(
+        found, [1, 2], ticker="ACME", issuer_id=1, document_id=1, captured_at="x", fye_month=12,
+        filed_at="2026-10-30", filed=filed,
+    )  # fmt: skip
+    assert {(r["period_end"], r["value"], r["reason_code"]) for r in rows} == {
+        ("2026-09-30", 100e6, None),
+        ("2025-09-30", 90e6, None),
+        ("2026-09-30", 40e6, "conflicting_row_in_document"),
+        ("2025-09-30", 35e6, "differs_from_filing"),
+    }
+
+
+def test_stock_pay_is_never_negative() -> None:
+    reason = release.implausible("fin:stock_based_compensation", -5.0, "2026-09-30", "Q3", "USD")
+    assert reason == "never_negative"
+
+
+def test_repair_holds_an_addition_another_release_contradicts(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    header = "Three Months Ended September 30, 2026"
+    first = _keep_release(store, "first", _page("Results", header, "Total revenue | 245,800"))
+    _keep_release(store, "second", _page("Results", header, "Total revenue | 122,000"))
+    _repair_revenue(store, first, 245.8e6)
+    store.commit()
+    got = extract.repair_facts(store, "ACME", apply=True)
+    assert got["counts"] == {}
+    assert [(h["action"], h["reason"]) for h in got["held"]] == [
+        ("add", "another release states a different figure")
+    ]
+
+
+def test_repair_keeps_each_documents_figure_and_supersedes_only_its_double(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    header = "Three Months Ended September 30, 2026"
+    rounded = _keep_release(store, "rounded", _page("Results", header, "Total revenue | 245,800"))
+    exact = _keep_release(store, "exact", _page("Results", header, "Total revenue | 245,834"))
+    one = _repair_revenue(store, rounded, 245.8e6)
+    double = _repair_revenue(store, rounded, 245.8e6)
+    other = _repair_revenue(store, exact, 245.834e6, period_type="Q1")
+    store.commit()
+
+    got = extract.repair_facts(store, "ACME", apply=True)
+    assert got["counts"] == {"double": 1, "relabel": 1} and got["held"] == []
+    assert {change["old_fact_id"] for change in got["changes"]} == {double, other}
+    assert store.facts_by_id([one])[0]["status"] == "admitted"
+    assert store.facts_by_id([double])[0]["status"] == "superseded"
+    issuer_id = store.issuer_id("ACME")
+    assert issuer_id is not None
+    assert {
+        (row["document_id"], row["period_type"], row["value"])
+        for row in store.admitted_facts(issuer_id, ["fin:revenue"])
+    } == {(rounded, "Q3", 245.8e6), (exact, "Q3", 245.834e6)}
+    assert extract.repair_facts(store, "ACME")["counts"] == {}
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "sec", "action", "reason"),
+    [
+        (100_000, 100_900, 100_200, "demote", "supports the old"),
+        (100_000, 110_000, None, "replace", "more than 1%"),
+        (100_000, 110_000, 110_300, "replace", None),
+        (100_000, 100, None, "replace", None),
+        (100_000, -100_000, None, "replace", None),
+        (100_000, -100_000, 100_200, "demote", "supports the old"),
+        (100_000, None, None, "withdraw", "no admitted figure preserves"),
+        (100_000, None, 100_200, "withdraw", "supports the old"),
+        (100_000, None, 110_000, "withdraw", None),
+        (None, 100_000, 100_400, "add", None),
+    ],
+)
+def test_release_repair_safety_rules(
+    tmp_path: Path, old: int | None, new: int | None, sec: int | None,
+    action: str, reason: str | None,
+) -> None:  # fmt: skip
+    store = KernelStore.create(tmp_path / "k.db")
+    metric = "fin:net_income"
+    row = f"Net income | {new}" if new is not None else "None | 0"
+    doc = _keep_release(store, "release", _page("Results", "Three Months Ended Sep 30, 2026", row))
+    old_id = _repair_revenue(store, doc, old * 1000, metric_key=metric) if old is not None else None
+    if sec is not None:
+        sec_doc = acquire.store_bytes(
+            store, ticker="ACME", source="sec_edgar", kind="sec_companyfacts_snapshot",
+            url="https://example.com/facts.json", content=b'{"facts":{}}', period_end=REPAIR_END,
+        )  # fmt: skip
+        assert sec_doc.document_id is not None
+        _repair_revenue(
+            store, sec_doc.document_id, sec * 1000, extractor=extract.COMPANYFACTS_EXTRACTOR,
+            period_end="2026-09-28", metric_key=metric,
+        )  # fmt: skip
+        for slot in (
+            {"currency": "CHF", "unit": "CHF"},
+            {"period_type": "9M"},
+            {"period_end": "2026-09-15"},
+        ):
+            _repair_revenue(
+                store, sec_doc.document_id, 999_000_000, extractor=extract.COMPANYFACTS_EXTRACTOR,
+                metric_key=metric, **slot,
+            )  # fmt: skip
+    store.commit()
+    issuer_id = store.issuer_id("ACME")
+    assert issuer_id is not None
+
+    def values() -> list[float]:
+        return [
+            r["value"] for r in store.admitted_facts(issuer_id, [metric])
+            if r["document_id"] == doc
+        ]  # fmt: skip
+
+    preview = extract.repair_facts(store, "ACME")
+    old_values = [old * 1000] if old is not None else []
+    assert values() == old_values
+    applied = extract.repair_facts(store, "ACME", apply=True)
+    assert applied == preview | {"applied": True}
+    if reason:
+        (held,) = applied["held"]
+        assert (held["action"], held["old_fact_id"], held["document_id"]) == (action, old_id, doc)
+        assert reason in held["reason"]
+        assert applied["counts"] == {} and values() == old_values
+    else:
+        assert applied["counts"] == {action: 1} and applied["held"] == []
+        assert values() == ([new * 1000] if new is not None else [])
+
+
+def test_facts_repair_cli_applies_only_safe_changes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "k.db"
+    store = KernelStore.create(db)
+    header = "Three Months Ended September 30, 2026"
+    doc = _keep_release(store, "different", _page("Results", header, "Total revenue | 220,000"))
+    _repair_revenue(store, doc, 200e6)
+    swiss = _keep_release(
+        store, "swiss", _page("Results", header, "Total revenue | 90", unit="CHF in millions")
+    )
+    _repair_revenue(store, swiss, 90e6)
+    store.commit()
+    args = ["facts", "repair", "--db", str(db), "--ticker", "ACME"]
+    assert cli.main(args) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["applied"] is False and preview["counts"] == {"add": 1, "withdraw": 1}
+    assert cli.main([*args, "--apply"]) == 0
+    applied = json.loads(capsys.readouterr().out)
+    assert applied == preview | {"applied": True}
+    assert [change["document_id"] for change in applied["held"]] == [doc]
+    issuer_id = store.issuer_id("ACME")
+    assert issuer_id is not None
+    assert {(row["document_id"], row["currency"]) for row in store.admitted_facts(
+        issuer_id, ["fin:revenue"]
+    )} == {(doc, "USD"), (swiss, "CHF")}  # fmt: skip
+
+
+def test_daily_repair_rebuilds_quarters_and_ratios_without_writing_a_readout(
+    tmp_path: Path,
+) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    end = "2026-06-30"
+    doc = _keep_release(store, "quarter", _page(
+        "Results", "Three Months Ended March 31, 2026 | Six Months Ended June 30, 2026",
+        "Total revenue | 100,000 | 251,000",
+    ))  # fmt: skip
+    income = _keep_release(store, "income", _page(
+        "Results", "Three Months Ended June 30, 2026", "Net income | 30,000",
+    ))  # fmt: skip
+    store.set_portfolio(["ACME"])
+    issuer_id = store.issuer_id("ACME")
+    assert issuer_id is not None
+    _repair_revenue(store, doc, 100e6, period_end="2026-03-31", period_type="Q1")
+    change = _repair_revenue(store, doc, 250e6, period_end=end, period_type="6M")
+    extract.document(store, income)
+    (old_q2,) = store.release_facts(issuer_id, (release.DERIVE_FORMULA,))
+    ratio = calc.derive(store, "ACME", "net_margin@1", end, "Q2")
+    assert not isinstance(ratio, calc.Failure)
+    assert ratio[1].value == pytest.approx(20.0)
+    readout = store.insert_one("artifacts", {
+        "issuer_id": issuer_id, "kind": loop.KIND, "period_end": end,
+        "body_md": f"Earlier readout [f:{old_q2['id']}]", "citations_json": "[]",
+        "input_sha256": "original", "verification": "passed", "created_at": "2026-08-01",
+    })  # fmt: skip
+    store.commit()
+
+    result = loop.daily(
+        store, now=lambda: dt.datetime(2026, 11, 30), tracker=None, risk_source=None,
+        root=tmp_path,
+    )  # fmt: skip
+    assert result["release_reread"]["read"]["ACME"]["replace"] == 1
+    assert result["ratios"]["failed"] == {}
+    assert all(
+        row["status"] == "superseded" for row in store.facts_by_id([change, old_q2["id"], ratio[0]])
+    )
+    (q2,) = facts.get(store, "ACME", ["fin:revenue"], periods=[end], period_type="Q2").facts
+    (margin,) = facts.get(store, "ACME", ["calc:net_margin"], periods=[end], period_type="Q2").facts
+    assert q2.value == 151e6 and margin.value == pytest.approx(30 / 151 * 100)
+    assert [row["id"] for row in store.artifacts_for(issuer_id, loop.KIND)] == [readout]
+    artifact = store.artifact_by_id(readout)
+    assert artifact is not None and artifact["body_md"] == f"Earlier readout [f:{old_q2['id']}]"

@@ -3396,6 +3396,7 @@ _STEPS = {
     "style_drift_grade": "Style review grade",
     "decision_clarity_eval": "Decision note test",
     extract.TEXT_ONLY_JOB: "Release with no table",
+    loop.RELEASE_REREAD: "Release figures read again",
     dcf_judge.JOB: "DCF workbook grade",
     dcf_judge.RUN_JOB: "DCF model grade",
     cohesion.JOB: "Cross-artifact cohesion grade",
