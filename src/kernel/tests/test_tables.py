@@ -1100,7 +1100,7 @@ def test_a_scale_in_one_rows_label_is_that_rows_alone(
         ("Diversified share of revenue (millions)", "12.5%", "11.0%"),
         ("Royalty interests", "104", "101"),
     ))  # fmt: skip
-    assert table.scale == 1.0
+    assert table.scale is None
     scales = {label: {c.scale for c in cells} for label, _, cells in table.rows}
     assert scales == {
         "Gold ounces sold": {1.0},
@@ -1183,7 +1183,7 @@ def test_a_unit_suffix_beside_ounces_scales_its_own_row_only(label: str) -> None
         ("Gold ounces sold (oz)", "119,109", "110,110"),
         ("Silver ounces sold (oz)", "9,109", "8,110"),
     )
-    assert table.scale == 1.0
+    assert table.scale is None
     assert _scales(table) == {
         label: {1e6}, "Gold ounces sold (oz)": {1.0}, "Silver ounces sold (oz)": {1.0},
     }  # fmt: skip
@@ -1202,3 +1202,117 @@ def test_an_eps_note_that_states_its_scale_on_the_share_count_keeps_it() -> None
         "Weighted average shares outstanding (in thousands)": {1e3},
         "Diluted earnings per share": {1.0},
     }
+
+
+def _pages(*parts: str) -> list[tables.Table]:
+    """Each part is a table of ``a | b`` rows split by ``;``, or a paragraph without a bar."""
+    body = ""
+    for part in parts:
+        if "|" not in part:
+            body += f"<p>{part}</p>"
+            continue
+        rows = (row.split("|") for row in part.split(";"))
+        body += "<table>" + "".join(
+            "<tr>" + "".join(f"<td>{cell.strip()}</td>" for cell in row) + "</tr>" for row in rows
+        ) + "</table>"  # fmt: skip
+    return tables.parse(f"<html><body>{body}</body></html>")
+
+
+QUARTERS = "| Three Months Ended September 30, 2026 | Three Months Ended September 30, 2025"
+
+
+def test_a_table_without_a_figure_is_the_title_of_the_next_one() -> None:
+    title = "BALANCE SHEETS | ; (In Thousands of New Taiwan Dollars) |"
+    first, second = _pages(
+        title, f"{QUARTERS}; Cash | 3,134,218 | 3,035,637", f"{QUARTERS}; Stores | 1,204 | 1,180"
+    )
+    assert (first.scale, {c.scale for c in first.cells}) == (1e3, {1e3})
+    assert second.scale is None  # a title speaks for one table
+    (after_trades,) = _pages(
+        "Contract (US$ in Thousands) | Maturity; US$16,100 | September",
+        f"{QUARTERS}; Cash | 3,134,218 | 3,035,637",
+    )
+    assert after_trades.scale is None and after_trades.currency is None
+
+
+def test_a_standing_scale_holds_for_money_in_later_tables() -> None:
+    first, second = _pages(
+        "(All amounts in thousands of U.S. Dollars except share data or as otherwise indicated)",
+        f"{QUARTERS}; Revenue | 398,049 | 282,483",
+        "Note 7",
+        f"{QUARTERS}; Salaries | 23,080 | 20,111; Number of employees | 1,204 | 1,180;"
+        "Exercise price | 3.73 | 3.53",
+    )
+    assert first.scale == second.scale == 1e3
+    assert _scales(second) == {
+        "Salaries": {1e3}, "Number of employees": {1.0}, "Exercise price": {1.0},
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("said", "raw", "scale"),
+    [
+        ("In millions, except share amounts which are reflected in thousands", "2,050,324", 1e3),
+        ("in thousands, except share and per share amounts", "201,860,245", 1.0),
+        ("in thousands, except share data", "207,789", 1e3),  # loosely said: printed in thousands
+        ("in thousands, except per share amounts", "207,789", 1e3),
+    ],
+)
+def test_a_share_count_takes_the_scale_its_statement_gives_it(
+    said: str, raw: str, scale: float
+) -> None:
+    (table,) = _pages(f"Operations ({said})", f"{QUARTERS}; Revenue | 9,120 | 8,001;"
+                      f"Diluted weighted average shares | {raw} | {raw}")  # fmt: skip
+    assert _scales(table)["Diluted weighted average shares"] == {scale}
+    assert _scales(table)["Revenue"] == {1e6 if "millions" in said else 1e3}
+
+
+def test_a_measure_the_scale_excepts_by_name_is_not_scaled() -> None:
+    (table,) = _pages(
+        "Metrics (in millions, except percentages and ARPU)",
+        f"{QUARTERS}; Revenue | 895.0 | 585.0; ARPU: Global | 6.87 | 5.04",
+    )
+    assert _scales(table) == {"Revenue": {1e6}, "ARPU: Global": {1.0}}
+
+
+def test_an_unstated_scale_is_settled_in_the_cells_themselves() -> None:
+    _, second = _pages(
+        "Results (in millions)", f"{QUARTERS}; Revenue | 8,893 | 9,008",
+        "Reconciliation", f"{QUARTERS}; Revenue | 8,893 | 9,008; Adjusted revenue | 9,793 | 9,008",
+    )  # fmt: skip
+    assert second.scale == 1e6 and {c.scale for c in second.cells} == {1e6}
+
+
+def test_eps_and_a_share_count_under_one_label_do_not_contradict_each_other() -> None:
+    (table,) = _pages(
+        "Results (in millions, except per share data)",
+        f"{QUARTERS}; Revenue | 41,434 | 30,983; EARNINGS PER SHARE: | ; Diluted | 3.14 | 3.11;"
+        "WEIGHTED AVERAGE SHARES: | ; Diluted | 3,046 | 2,916",
+    )
+    assert table.scale == 1e6
+
+
+def test_a_column_headed_by_a_percent_sign_holds_percentages() -> None:
+    table = _rows(
+        ("", "Three Months Ended September 30, 2026", ""),
+        ("", "Amount", "%"),
+        ("GROSS PROFIT (in thousands)", "860,310", "68"),
+    )
+    assert [(c.raw, c.percent, c.scale) for c in table.cells] == [
+        ("860,310", False, 1e3), ("68", True, 1.0),
+    ]  # fmt: skip
+
+
+def test_a_note_number_beside_its_own_amount_is_no_contradiction() -> None:
+    table = _rows(
+        ("(in thousands)", "Notes", "Three Months Ended September 30, 2026"),
+        ("Share-based payments", "9", "9,160"),
+        ("Revenue", "", "398,049"),
+    )
+    assert table.scale == 1e3
+
+
+def test_the_same_digits_under_two_scales_leave_neither_table_a_scale() -> None:
+    row = f"{QUARTERS}; Revenue | 6,798 | 5,862"
+    found = _pages("Results (in millions)", row, "Summary (in thousands)", row)
+    assert [table.scale for table in found] == [None, None]

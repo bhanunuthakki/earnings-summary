@@ -838,7 +838,7 @@ def test_repair_facts_applies_mixed_extractor_replacements_atomically(tmp_path: 
 
     applied = extract.repair_facts(db, "SOFI", apply=True)
     assert applied["applied"] is True
-    assert applied["counts"] == {"replace": 2}
+    assert applied["counts"] == {"replace": 2, "add": 1}  # the release also shows a year earlier
     # Idempotent after apply
     assert extract.repair_facts(db, "SOFI", apply=False)["counts"] == {}
     db.close()

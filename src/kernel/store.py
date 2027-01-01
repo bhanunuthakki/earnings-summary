@@ -859,6 +859,13 @@ class KernelStore:
         ).fetchone()
         return str(row["filing_regime"]) if row and row["filing_regime"] else None
 
+    def set_cells(self, passage_id: int, cells_json: str) -> None:
+        """A kept table's cells as a later reader reads them; its text and id stay as cited."""
+        self.conn.execute(
+            "UPDATE passages SET cells_json = ? WHERE id = ? AND kind = 'table'",
+            (cells_json, passage_id),
+        )
+
     def supersede_fact(self, fact_id: int, reason_code: str) -> None:
         """Mark an existing fact superseded (allowed by ``facts_values_immutable``)."""
         self.conn.execute(

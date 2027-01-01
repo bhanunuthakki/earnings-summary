@@ -37,7 +37,7 @@ from kernel.facts import (
     same_quarter,
 )
 from kernel.store import KernelStore
-from kernel.tables import PER_SHARE, Cell, Table
+from kernel.tables import PER_SHARE, Cell, Table, normalize, printed_step
 
 EXTRACTOR = "kernel.extract.release_table"
 PROSE_EXTRACTOR = "kernel.extract.release_prose"
@@ -61,7 +61,6 @@ CURRENCIES = {
     "HK$": "HKD",
     "RMB": "CNY",
 }
-_FOOTNOTE = re.compile(r"\s*\((?:\d{1,2}|[a-z])\)|\*+")
 # A generic (all-issuer) line reads consolidated statement rows only.
 _NOT_CONSOLIDATED = re.compile(
     r"(?i)segment|north america|international|\baws\b|google services|google cloud|other bets|"
@@ -76,7 +75,6 @@ _SEGMENT_TABLE = re.compile(r"(?i)\bsegment operating (?:and financial )?data\b"
 _MONEY_HEADING = re.compile(
     r"(?i)\bexcept\b|\bother than\b|\bshares\b|\breconcil|\b(?:thousand|million|billion)s?\b"
 )
-_SUPERSCRIPT = re.compile(r"(?<=[a-z)])\d(?:,\d)*$")
 REVENUE, EQUITY = "fin:revenue", "fin:total_stockholders_equity"
 _BALANCE = ("fin:total_equity", "fin:total_assets", "fin:total_liabilities")
 _YEAR_FLOWS = (REVENUE, "fin:operating_income", "fin:net_income")
@@ -173,11 +171,6 @@ def lines_for(ticker: str) -> tuple[list[tuple[Line, bool]], list[Line]]:
     table = [(line, False) for line in own]
     table += [(line, True) for line in every["*"] if line.metric not in mine]
     return table, every.get(f"{ticker.upper()}:prose", [])
-
-
-def normalize(label: str) -> str:
-    text = _FOOTNOTE.sub("", label.replace("\u2019", "'")).strip().rstrip(":")
-    return " ".join(_SUPERSCRIPT.sub("", text.lower()).split())
 
 
 def period_type(months: int | None, end: str, fye_month: int) -> str | None:
@@ -365,64 +358,6 @@ def _base(
     }
 
 
-def _key(cell: Cell) -> tuple[str, str | None, int | None, float]:
-    return (normalize(cell.label), cell.period_end, cell.months, round(cell.value, 4))
-
-
-def table_scales(tables: Sequence[Table]) -> list[float | None]:
-    """Each table's money scale. A table that states none takes the scale of a stated table
-    in the same release that holds the same row and figure ("Total revenues 8,893"), unless
-    another shared row differs ("Total revenues 6.8" in billions against 6,798 in millions).
-    Otherwise its money cells are not read, since "8.9" may be billions."""
-    stated: dict[tuple[str, str | None, int | None, float], float] = {}
-    shown: dict[tuple[str, str | None, int | None], set[float]] = {}
-    for table in tables:
-        for cell in table.cells:
-            if cell.scale != 1.0 and not cell.percent:
-                stated[_key(cell)] = cell.scale
-                shown.setdefault(_key(cell)[:3], set()).add(_key(cell)[3])
-    out: list[float | None] = []
-    for table in tables:
-        if table.scale != 1.0:
-            out.append(table.scale)
-            continue
-        money = [c for c in table.cells if not c.percent]
-        found = [stated[_key(c)] for c in money if _key(c) in stated]
-        clash = any(_key(c)[:3] in shown and _key(c) not in stated for c in money)
-        out.append(found[0] if found and not clash else None)
-    return _drop_thousandfold(tables, out)
-
-
-def _drop_thousandfold(tables: Sequence[Table], scales: list[float | None]) -> list[float | None]:
-    """Two tables that show one row a thousandfold apart disagree on scale ("6.8" billions
-    read as millions against "6,798" millions); the one showing the smaller figure is not read."""
-    seen: dict[tuple[str, str | None, int | None], tuple[int, float, float]] = {}
-    out = list(scales)
-    for index, (table, scale) in enumerate(zip(tables, scales, strict=True)):
-        if scale is None:
-            continue
-        for cell in table.cells:
-            if cell.percent or not cell.value or (cell.scale == 1.0 and scale == 1.0):
-                continue
-            key = _key(cell)[:3]
-            other = seen.get(key)
-            if other is None:
-                seen[key] = (index, cell.value, cell.value * scale)
-                continue
-            ratio = abs(cell.value * scale / other[2]) if other[2] else 0.0
-            if 900 <= ratio <= 1100 or (ratio and 900 <= 1 / ratio <= 1100):
-                out[index if abs(cell.value) < abs(other[1]) else other[0]] = None
-    return out
-
-
-def _money_scale(cell: Cell, row: Sequence[Cell], table_scale: float | None) -> float | None:
-    if cell.percent or _per_share(cell, row):
-        return 1.0
-    if table_scale is None:
-        return None  # the table's scale is unknown or contradicted: read no money from it
-    return cell.scale if cell.scale != 1.0 else table_scale
-
-
 def _dated_ends(tables: Sequence[Table]) -> list[str]:
     return sorted(
         {
@@ -448,9 +383,7 @@ def _readings(
     """Every cell that one of ``lines`` maps, with its period, value and scale."""
     out: list[_Reading] = []
     dated = _dated_ends(tables)
-    for table, passage_id, table_scale in zip(
-        tables, passage_ids, table_scales(tables), strict=True
-    ):
+    for table, passage_id in zip(tables, passage_ids, strict=True):
         stated = table.currency or ""
         currency = CURRENCIES.get(stated, stated) or issuers.currency(ticker)
         for _, _, row in table.rows:
@@ -471,19 +404,13 @@ def _readings(
                 kind = period_type(months, end, fye_month) if end else None
                 if kind is None or end is None:
                     continue
-                scale = (
-                    line.scale
-                    if line.scale is not None
-                    else 1.0
-                    if line.unit == "per_share"
-                    else (cell.scale if cell.scale != 1.0 else table_scale)
-                    if line.unit == "shares"
-                    else 1.0
-                    if line.unit != "currency"
-                    else _money_scale(cell, row, table_scale)
-                )
-                if scale is None:
-                    continue  # a money figure whose scale the release does not state
+                scale = line.scale
+                if scale is None and line.unit in {"currency", "shares"}:
+                    if table.scale is None or (line.unit == "shares" and table.standing):
+                        continue  # a figure whose scale the release does not state
+                    scale = cell.scale
+                elif scale is None:
+                    scale = 1.0
                 value = cell.value * scale
                 if line.negate:
                     value = -abs(value)
@@ -529,52 +456,55 @@ def facts_from_tables(
         f for f in (*known, *read_here) if not implausible(f.metric, f.value, f.end, f.kind, f.unit)
     ]
     rows: list[dict[str, Any]] = []
-    first: dict[tuple[str, str, str, str | None], tuple[float, str]] = {}
+    first: dict[tuple[str, str, str, str | None], tuple[float, str, float, int]] = {}
     for line, table, passage_id, cell, end, kind, value, scale, currency in readings:
         reason = _future(end, filed_at) or implausible(
             line.metric, value, end, kind, currency, figures
         )
         key = (line.metric, end, kind, reason)  # a refused row never holds the metric's place
         section = normalize(cell.section)
+        step = scale * printed_step(cell.raw)
         held = first.get(key)
-        if held is not None and (
-            abs(held[0] - value) <= 1e-9 * max(1.0, abs(value)) or held[1] != section
-        ):
-            continue  # the same figure again, or another section's row
-        if held is not None and reason is None:
-            reason = "conflicting_row_in_document"
-        first.setdefault(key, (value, section))
-        rows.append(
-            {
-                **_base(
-                    line,
-                    issuer_id=issuer_id,
-                    document_id=document_id,
-                    captured_at=captured_at,
-                    currency=currency,
-                ),
-                "period_end": end,
-                "period_type": kind,
-                "value": value,
-                "scale": None if line.unit == "percent" else f"{scale:g}",
-                "raw_label": f"{cell.section} > {cell.label}" if cell.section else cell.label,
-                "raw_value_text": cell.raw,
-                "passage_id": passage_id,
-                "locator_json": json.dumps(
-                    {
-                        "table": table.index,
-                        "source": table.source,
-                        "row": cell.row,
-                        "col": cell.col,
-                        "header": cell.header,
-                    },
-                    sort_keys=True,
-                ),
-                "extractor": EXTRACTOR,
-                "status": "candidate" if reason else "admitted",
-                "reason_code": reason,
-            }
-        )
+        finer = held is not None and step < held[2] and abs(held[0] - value) <= held[2] / 2
+        if held is not None and not finer:
+            if abs(held[0] - value) <= max(step / 2, 1e-9 * abs(value)) or held[1] != section:
+                continue  # the same figure again, perhaps rounded, or another section's row
+            reason = reason or "conflicting_row_in_document"
+        if held is None or finer:  # "$895 million" gives its place to "894,957" thousand
+            first[key] = (value, section, step, held[3] if held else len(rows))
+        row = {
+            **_base(
+                line,
+                issuer_id=issuer_id,
+                document_id=document_id,
+                captured_at=captured_at,
+                currency=currency,
+            ),
+            "period_end": end,
+            "period_type": kind,
+            "value": value,
+            "scale": None if line.unit == "percent" else f"{scale:g}",
+            "raw_label": f"{cell.section} > {cell.label}" if cell.section else cell.label,
+            "raw_value_text": cell.raw,
+            "passage_id": passage_id,
+            "locator_json": json.dumps(
+                {
+                    "table": table.index,
+                    "source": table.source,
+                    "row": cell.row,
+                    "col": cell.col,
+                    "header": cell.header,
+                },
+                sort_keys=True,
+            ),
+            "extractor": EXTRACTOR,
+            "status": "candidate" if reason else "admitted",
+            "reason_code": reason,
+        }
+        if held is not None and finer:
+            rows[held[3]] = row
+        else:
+            rows.append(row)
     return rows
 
 

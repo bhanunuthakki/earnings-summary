@@ -14,7 +14,7 @@ import datetime as dt
 import html
 import io
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
 from itertools import pairwise
@@ -120,6 +120,22 @@ _SCALE_WORD = r"(?:\b(?:thousand|million|billion)s?\b|['\u2019]000\b)"
 _LEADING_SCALE = re.compile(rf"(?i)^\([^()]*{_SCALE_WORD}[^()]*\)")
 # "(in thousands)", "in US$ millions", "(millions, except ...)", but not "Gain on sale (millions)"
 _TABLE_SCALE = re.compile(rf"(?i)\bexcept\b|\bin\b[^()]*{_SCALE_WORD}")
+# "(All amounts in thousands of U.S. Dollars except share data or as otherwise indicated)": the
+# scale of every later table that states none, such as the notes to the accounts
+_STANDING_SCALE = re.compile(
+    r"(?i)\bamounts\s+(?:are\s+)?(?:expressed\s+)?in\s+(?:[A-Z]{0,3}\$\s?)?(thousand|million|billion)s?\b"
+    r"[^()]{0,120}?\botherwise\b"
+)
+_LABEL_MARK = re.compile(r"\s*\((?:\d{1,2}|[a-z])\)|\*+")
+_SUPERSCRIPT = re.compile(r"(?<=[a-z)])\d(?:,\d)*$")
+_THOUSANDS_MARK = re.compile(r"\d,\d{3}\b")
+_EXCEPT = re.compile(r"(?i)\bexcept\b([^()]{0,120})")
+_SHARE_SCALE = re.compile(
+    r"(?i)\bexcept\b[^()]{0,40}\bshares?\b[^()]{0,40}\bin (thousand|million)s?\b"
+)
+_SHARES = re.compile(r"(?i)\bshares\b")
+_PER_SHARE_WORDS = re.compile(r"(?i)\bper[ -](?:\w+ )?share\b")
+_COUNT_ROW = re.compile(r"(?i)\bshares?\b|\bnumber of\b|\bemployees\b|\bheadcount\b|\bunits\b")
 _CURRENCY = re.compile(rf"(?i)(?:{_CCY_TOKEN}|[€£])")
 _CURRENCY_NORM = {
     "US$": "USD",
@@ -173,9 +189,12 @@ class Cell:
 class Table:
     index: int
     source: str  # html | text
-    scale: float
+    scale: float | None  # ``None``: neither the table nor its document states one
     currency: str | None
     context: str
+    standing: bool = False  # the scale is the document's, not stated by this table
+    share_scale: float | None = None  # "except share amounts which are reflected in thousands"
+    whole: frozenset[str] = frozenset()  # what the stated scale excepts, as ``_excepted`` names it
     rows: list[tuple[str, str, list[Cell]]] = field(
         default_factory=list[tuple[str, str, list[Cell]]]
     )
@@ -197,7 +216,7 @@ class Table:
 
 
 class _Grid(HTMLParser):
-    """Rows of (colspan, text) per table, and the document text before each table."""
+    """Rows of (colspan, text) per table, and all the document text since the table before."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -307,7 +326,7 @@ class _Grid(HTMLParser):
             self._depth -= 1
             if self._depth == 0:
                 caption = " ".join(self._table_captions)
-                context = _clean(" ".join(["".join(self._text), caption]))[-1500:]
+                context = _clean(" ".join(["".join(self._text), caption]))
                 self.tables.append((context, self._rows))
                 self.captions.append(caption)
                 self._text = []
@@ -749,7 +768,9 @@ def _emit_block(
     caption: str,
     block_rows: list[tuple[int, str, str, list[tuple[int, str, float, bool]]]],
     fye_month: int,
+    shares_of: Collection[int] = (),
 ) -> None:
+    """``shares_of``: the columns headed by a bare "%", whose figures carry no sign of their own."""
     if not block_rows:
         return
     value_cols = sorted({col for _, _, _, vals in block_rows for col, _, _, _ in vals})
@@ -796,19 +817,24 @@ def _emit_block(
 
     for number, label, section, values in block_rows:
         # "Diversified revenue (millions)" beside a row of ounces states a scale for itself alone
-        row_scale = _find_scale(label) if table.scale == 1.0 else None
+        row_scale = _find_scale(label) if table.scale is None else None
         # what a scale excepts ("except per share data") is not this row, as in ``text_tables``
         scaled_by = _LEADING_SCALE.sub("", _ROW_SCALE.sub("", label))
         per_share = _per_share_row(section, label, [raw for _, raw, _, pct in values if not pct])
         cells: list[Cell] = []
-        for col, raw, value, percent in values:
+        for col, raw, value, signed in values:
+            percent = signed or col in shares_of
             header = col_headers[col]
             found = col_periods[col]
             change, forecast = col_flags[col]
-            base = _scale_of(header, table.scale)
+            base = _scale_of(header, table.scale or 1.0)
             if row_scale and base == 1.0 and "%" not in header:
                 base = row_scale
             scale = _cell_scale(base, scaled_by, percent)
+            if table.share_scale and not percent and _SHARES.search(f"{section} {label}"):
+                scale = table.share_scale if scale != 1.0 else scale
+            elif _printed_whole(table, f"{section} {label}", raw):
+                scale = 1.0
             cells.append(
                 Cell(
                     row=number,
@@ -838,6 +864,29 @@ def _find_scale(text: str) -> float | None:
     if _THOUSANDS_APOS.search(text):
         return 1e3
     return None
+
+
+def _excepted(text: str) -> frozenset[str]:
+    """What "(in thousands, except share and per share amounts, and ARPU)" leaves unscaled:
+    "share" and each measure named in capitals."""
+    found = _EXCEPT.search(text)
+    if not found:
+        return frozenset()
+    named = _PER_SHARE_WORDS.sub("", found[1])
+    shares = {"share"} if re.search(r"(?i)\bshares?\b", named) else set[str]()
+    capitals = set[str]() if named.isupper() else set(re.findall(r"\b[A-Z]{3,}\b", named))
+    return frozenset(shares | capitals)
+
+
+def _printed_whole(table: Table, name: str, raw: str) -> bool:
+    """Whether the table's scale is not this figure's. A standing scale is for money, which it
+    prints without decimals. An excepted share count is whole only when printed in millions of
+    shares: a filing that says "except share data" may still print "207,789" thousand."""
+    if table.standing and ("." in raw or _COUNT_ROW.search(name)):
+        return True
+    if "share" in table.whole and _SHARES.search(name) and raw.count(",") >= 2:
+        return True
+    return any(re.search(rf"\b{word}\b", name) for word in table.whole - {"share"})
 
 
 def _find_currency(text: str) -> str | None:
@@ -881,38 +930,112 @@ def _unlabelled(rows: list[list[tuple[int, str]]], fye_month: int) -> str:
     return " ".join(texts)
 
 
+def normalize(label: str) -> str:
+    text = _LABEL_MARK.sub("", label.replace("\u2019", "'")).strip().rstrip(":")
+    return " ".join(_SUPERSCRIPT.sub("", text.lower()).split())
+
+
+def _key(cell: Cell) -> tuple[str, str | None, int | None, float]:
+    return (normalize(cell.label), cell.period_end, cell.months, round(cell.value, 4))
+
+
+def settle(tables: list[Table]) -> list[Table]:
+    """Give a table that states no scale that of a stated table in the same document holding the
+    same row and figure ("Total revenues 8,893"), unless another shared row differs ("Total
+    revenues 6.8" in billions against 6,798 in millions). Else its scale stays ``None``. Every
+    reader of the cells sees the one answer: the facts, the stored passage and the report gate."""
+    stated: dict[tuple[str, str | None, int | None, float], float] = {}
+    shown: set[tuple[str, str | None, int | None]] = set()
+    for table in tables:
+        for cell in table.cells if table.scale is not None else ():
+            if cell.scale != 1.0 and not cell.percent:
+                stated[_key(cell)] = cell.scale
+                shown.add(_key(cell)[:3])
+    for table in tables:
+        if table.scale is not None:
+            continue
+        money = [c for c in table.cells if not c.percent]
+        found = [stated[_key(c)] for c in money if _key(c) in stated]
+        if not found or any(_key(c)[:3] in shown and _key(c) not in stated for c in money):
+            continue
+        table.scale = found[0]
+        for cell in money:
+            if cell.scale == 1.0:
+                cell.scale = _cell_scale(found[0], cell.label, percent=False)
+    _drop_thousandfold(tables)
+    return tables
+
+
+def printed_step(raw: str) -> float:
+    """The last place a figure is printed to: 0.1 for "$6.8", 1 for "6,798"."""
+    return 10.0 ** -len(raw.partition(".")[2].rstrip(")% "))
+
+
+def _drop_thousandfold(tables: Sequence[Table]) -> None:
+    """Two tables that print one dated row a thousandfold apart disagree on its scale ("6.8"
+    billions read as millions against "6,798" millions). The one printing the smaller figure has
+    none, and neither has one when both print the same digits."""
+    seen: dict[tuple[str, str | None, int | None], tuple[Table, Cell]] = {}
+    dropped: list[Table] = []
+    for table in tables:
+        for cell in table.cells if table.scale is not None else ():
+            if cell.percent or not cell.value or cell.scale == 1.0 or not cell.period_end:
+                continue  # "Diluted 3.14" a share is no contradiction of "Diluted 3,046" shares
+            other, held = seen.setdefault(_key(cell)[:3], (table, cell))
+            if other is table:
+                continue
+            low, high = sorted((cell, held), key=lambda c: abs(c.value * c.scale))
+            apart = abs(abs(low.value * low.scale) * 1e3 - abs(high.value * high.scale))
+            if apart <= 500 * printed_step(low.raw) * low.scale:
+                if abs(cell.value) <= abs(held.value):
+                    dropped.append(table)
+                if abs(held.value) <= abs(cell.value):
+                    dropped.append(other)
+    for table in dropped:
+        table.scale = None
+
+
 def parse(content: str, *, fye_month: int = 12) -> list[Table]:
     """Tables with at least one number, in document order."""
     grid = _Grid()
     grid.feed(html.unescape(content) if "&lt;table" in content[:5000] else content)
     tables: list[Table] = []
-    for index, ((context, rows), caption) in enumerate(
-        zip(grid.tables, grid.captions, strict=True)
-    ):
+    title = ""  # a table without a figure is the title of the one after it
+    standing: float | None = None
+    for index, ((before, rows), caption) in enumerate(zip(grid.tables, grid.captions, strict=True)):
         rows = [row for row in rows if any(text for _, text in row)]
         body_text = " ".join(text for row in rows for _, text in row)
-        scale = (
-            _find_scale(_unlabelled(rows, fye_month)[:600]) or _find_scale(context[-600:]) or 1.0
-        )
+        before = f"{title} {before}".strip()
+        for said in _STANDING_SCALE.finditer(f"{before} {body_text}"):
+            standing = _SCALES[said[1].lower()]
+        context = before[-1500:]
+        stated = _find_scale(_unlabelled(rows, fye_month)[:600]) or _find_scale(context[-600:])
+        unscaled = f"{context[-600:]} {body_text[:600]}"
+        shares = _SHARE_SCALE.search(unscaled)
         currency = _find_currency(body_text[:600]) or _find_currency(context[-600:])
         table = Table(
             index,
             "html",
-            scale,
+            stated or standing,
             currency,
             context,
+            standing=stated is None and standing is not None,
+            share_scale=_SCALES[shares[1].lower()] if shares else None,
+            whole=_excepted(unscaled),
         )
         headers: list[list[str]] = []
         banners: list[str] = []
+        shares_of: set[int] = set()
         block_rows: list[tuple[int, str, str, list[tuple[int, str, float, bool]]]] = []
         fresh = True
         section = ""
         for number, row in enumerate(rows):
             if _is_header(row, fye_month):
                 if not fresh:
-                    _emit_block(table, headers, banners, caption, block_rows, fye_month)
+                    _emit_block(table, headers, banners, caption, block_rows, fye_month, shares_of)
                     headers = []
                     banners = []
+                    shares_of = set()
                     block_rows = []
                 headers.append(_header_columns(row))
                 fresh = True
@@ -924,18 +1047,21 @@ def parse(content: str, *, fye_month: int = 12) -> list[Table]:
                     row_text = " ".join(text for _, text in row if text)
                     if row_text:
                         banners.append(row_text)
+                    shares_of |= {c for c, x in enumerate(_header_columns(row)) if x == "%"}
                 if label:
                     section = label.rstrip(":")
                 continue
             fresh = False
             block_rows.append((number, label, section, values))
-        _emit_block(table, headers, banners, caption, block_rows, fye_month)
+        _emit_block(table, headers, banners, caption, block_rows, fye_month, shares_of)
         if table.rows:
             tables.append(table)
+        titled = not table.rows and not _THOUSANDS_MARK.search(body_text)
+        title = f"{before[-200:]} {body_text}" if titled else ""
     if not tables:
         text = html.unescape(re.sub(r"(?is)<(script|style)\b.*?</\1>|<[^>]+>", " ", content))
-        tables = text_tables(" ".join(text.split()), fye_month=fye_month)
-    return tables
+        return text_tables(" ".join(text.split()), fye_month=fye_month)
+    return settle(tables)
 
 
 # ------------------------------------------------------- PDF visual-row text extraction
@@ -1444,7 +1570,7 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
         index, columns = header
         before = " ".join(tokens[max(0, index - 250) : index])
         index, subheader, has_notes = _consume_subheader(tokens, index)
-        scale = _find_scale(subheader) or _find_scale(before[-160:]) or 1.0
+        scale = _find_scale(subheader) or _find_scale(before[-160:])
         currency = _find_currency(subheader) or _find_currency(before[-160:])
         table = Table(
             len(tables),
@@ -1503,7 +1629,7 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
                 if section_of(name) or not (part or _BASIC_DILUTED.fullmatch(name)):
                     heading = name
                 row_scale = _ROW_SCALE.search(name)
-                base = _SCALES[row_scale.group(1).lower()] if row_scale else table.scale
+                base = _SCALES[row_scale.group(1).lower()] if row_scale else table.scale or 1.0
                 section, _, leaf = name.rpartition(": ")
                 if not section:
                     pref = _SECTION_PREFIX.match(leaf)
@@ -1515,7 +1641,8 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
                 # "Earnings per share: Net income 1,234.5" is money, whatever its heading says
                 money = _PER_SHARE_PART.match(leaf) and "," in " ".join(raws)
                 # what the heading excepts ("except %", "except per share data") is not this row
-                scaled_by = _ROW_SCALE.sub("", leaf if money else name)
+                other = money or _NOT_PER_SHARE.search(section)
+                scaled_by = _ROW_SCALE.sub("", leaf if other else name)
                 cells = [
                     Cell(
                         row=len(table.rows),
@@ -1558,4 +1685,4 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
             index += 1
         if table.rows and not _labels_shifted(table):
             tables.append(table)
-    return tables
+    return settle(tables)
