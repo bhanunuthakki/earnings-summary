@@ -263,7 +263,7 @@ def test_unscaled_table_with_a_clashing_row_reads_no_money() -> None:
     stat = tables.text_tables(
         "Statistics 2Q25 1Q25 Total revenues 6.8 4.8 Net income 1,000 333", fye_month=12
     )
-    assert release.table_scales([*stated, *stat])[1] is None
+    assert tables.settle([*stated, *stat])[1].scale is None
 
 
 def test_a_table_a_thousandfold_off_is_not_read() -> None:
@@ -276,7 +276,7 @@ def test_a_table_a_thousandfold_off_is_not_read() -> None:
         "Room nights (in millions) 2Q24 2Q25 Total Revenues 5.9 6.8 Room Nights 287 309",
         fye_month=12,
     )
-    assert release.table_scales([*statement, *stats]) == [1e6, None]
+    assert [t.scale for t in tables.settle([*statement, *stats])] == [1e6, None]
 
 
 @pytest.mark.parametrize(
@@ -1213,3 +1213,50 @@ def test_generic_release_lines_extract_eps_shares_cash_assets_sbc_safely() -> No
     got_bs = _admission(balance, filed_at="2025-11-05", fye_month=12)
     assert got_bs[("fin:cash_and_equivalents", "2025-09-30", "Q3")] == [(4_500e6, "admitted", None)]
     assert got_bs[("fin:total_assets", "2025-09-30", "Q3")] == [(15_000e6, "admitted", None)]
+
+
+def test_an_exact_figure_takes_the_place_of_its_rounded_one() -> None:
+    def table(unit: str, value: str) -> str:
+        row = f"<tr><td>Total revenue</td><td>{value}</td></tr>"
+        head = "<tr><td></td><td>Three Months Ended September 30, 2026</td></tr>"
+        return f"<p>Results ({unit})</p><table>{head}{row}</table>"
+
+    key = ("fin:revenue", "2026-09-30", "Q3")
+    rounded, exact = table("in millions", "$895"), table("in thousands", "894,957")
+    for page in (rounded + exact, exact + rounded):
+        assert _admission(page)[key] == [(894_957_000.0, "admitted", None)]
+    clash = _admission(rounded + table("in thousands", "871,002"))[key]
+    assert [status for _, status, _ in clash] == ["admitted", "candidate"]
+
+
+def test_repair_adds_what_the_reader_gained_and_recuts_the_kept_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    page = _page("Results", "Three Months Ended September 30, 2026", "Total revenue | 894,957")
+    got = acquire.store_bytes(
+        store, ticker="ACME", source="issuer", kind="sec_earnings_filing",
+        url="https://example.com/ex99.htm", content=page.encode(), period_end="2026-09-30",
+    )  # fmt: skip
+    assert got.document_id is not None
+
+    def unseen(_: str) -> None:
+        return None
+
+    with monkeypatch.context() as blind:  # a reader that missed the scale
+        blind.setattr(tables, "_find_scale", unseen)
+        assert extract.document(store, got.document_id).facts == 0
+    store.commit()
+
+    def kept() -> tuple[int, str, set[float]]:
+        (row,) = [p for p in store.passages(document_id=got.document_id) if p["kind"] == "table"]
+        return row["id"], row["text"], {c["scale"] for c in json.loads(row["cells_json"])}
+
+    before = kept()
+    assert before[2] == {1.0}
+    preview = extract.repair_facts(store, "ACME")
+    assert (preview["counts"], preview["tables"], kept()) == ({"add": 1}, 1, before)
+    extract.repair_facts(store, "ACME", apply=True)
+    assert kept() == (before[0], before[1], {1e3})
+    again = extract.repair_facts(store, "ACME")
+    assert (again["counts"], again["tables"]) == ({}, 0)

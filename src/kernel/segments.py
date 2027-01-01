@@ -357,9 +357,7 @@ def table_rows(
         return []
     rows: list[dict[str, Any]] = []
     first: dict[tuple[str, str, str, str, str], float] = {}
-    for table, passage_id, scale in zip(
-        tables, passage_ids, release.table_scales(tables), strict=True
-    ):
+    for table, passage_id in zip(tables, passage_ids, strict=True):
         currency = table.currency or issuers.currency(ticker)
         currency = release.CURRENCIES.get(currency, currency)
         for spec in specs:
@@ -370,7 +368,7 @@ def table_rows(
                         continue
                     if cell.percent or cell.change or cell.forecast or cell.instant:
                         continue
-                    if cell.period_end is None or cell.months is None or scale is None:
+                    if cell.period_end is None or cell.months is None or table.scale is None:
                         continue
                     member = release.normalize(cell.label)
                     skip = spec.get("skip")
@@ -379,8 +377,7 @@ def table_rows(
                     kind = release.period_type(cell.months, cell.period_end, fye_month)
                     if kind is None:
                         continue
-                    factor = cell.scale if cell.scale != 1.0 else scale
-                    value = cell.value * factor
+                    value = cell.value * cell.scale
                     metric = OPERATING if spec.get("metric") == "operating_income" else REVENUE
                     name = _MARKS.sub("", cell.label.strip()).lstrip("-\u2013 ").strip()
                     key = (metric, spec["axis"], member, cell.period_end, kind)
@@ -399,7 +396,7 @@ def table_rows(
                             "value": value,
                             "unit": currency,
                             "currency": currency,
-                            "scale": f"{factor:g}",
+                            "scale": f"{cell.scale:g}",
                             "basis": spec.get("basis"),
                             "scope": spec["axis"],
                             "raw_label": f"{cell.section} > {cell.label}"

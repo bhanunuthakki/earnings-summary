@@ -1058,10 +1058,12 @@ def reread_release(store: KernelStore, document_id: int) -> int:
 
 def _fresh_release_rows(
     store: KernelStore, doc: sqlite3.Row, ticker: str, issuer_id: int, fye_month: int
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[int, str]]:
+    """The facts a kept release gives now, and the cells of each kept table whose text is the
+    same but whose cells are read differently, such as one whose scale was not seen before."""
     blob = store.blob(str(doc["sha256"])) if doc["sha256"] else None
     if blob is None or not blob.is_file():
-        return []
+        return [], {}
     content = blob.read_bytes()
     if content[:5] == b"%PDF-":
         found = tables.text_tables(" ".join(" ".join(_pages(content)).split()), fye_month=fye_month)
@@ -1075,19 +1077,29 @@ def _fresh_release_rows(
         and isinstance(idx := json.loads(row["locator_json"] or "{}").get("table"), int)
     }
     table_ids = [by_idx.get(table.index, 0) for table in found]
+    stored = {int(row["id"]): row for row in kept}
+    recut = {
+        pid: cells
+        for pid, table in zip(table_ids, found, strict=True)
+        if pid
+        and str(stored[pid]["text"]) == table.text()
+        and (cells := json.dumps(table.cells_json(), sort_keys=True)) != stored[pid]["cells_json"]
+    }
     prose = [(int(row["id"]), str(row["text"])) for row in kept if row["kind"] != "table"]
     rows = _release_facts(store, found, table_ids, prose, doc, ticker, issuer_id, fye_month)
     for row in rows:
         if row.get("passage_id") == 0:
             row["passage_id"] = None
-    return rows
+    return rows, recut
 
 
 def repair_facts(store: KernelStore, ticker: str, *, apply: bool = False) -> dict[str, Any]:
     """Re-read kept companyfacts and releases for ``ticker`` and compare against currently
     admitted rows. Preview-only unless ``apply=True``; applying marks replaced admitted rows
     ``superseded`` and inserts replacement rows with ``supersedes_id``. A release row that the
-    release no longer gives is withdrawn: superseded with no replacement."""
+    release no longer gives is withdrawn: superseded with no replacement. A figure no stored
+    release row holds is added, and a kept table keeps its text and takes its cells as read now
+    (``tables`` counts them)."""
     issuer_id = store.issuer_id(ticker)
     if issuer_id is None:
         raise ValueError(f"unknown ticker: {ticker}")
@@ -1109,10 +1121,12 @@ def repair_facts(store: KernelStore, ticker: str, *, apply: bool = False) -> dic
                 )
                 break
     rel_rows: list[dict[str, Any]] = []
+    recut: dict[int, str] = {}
     reread: set[int] = set()  # releases whose tables gave facts again
     for doc in store.documents(issuer_id=issuer_id, kinds=sorted(RELEASE_KINDS)):
         if doc["bytes_status"] == "copied" and doc["sha256"]:
-            fresh = _fresh_release_rows(store, doc, canonical, issuer_id, fye_month)
+            fresh, cells = _fresh_release_rows(store, doc, canonical, issuer_id, fye_month)
+            recut |= cells
             rel_rows.extend(fresh)
             if any(r.get("extractor") == release.EXTRACTOR for r in fresh):
                 reread.add(int(doc["id"]))
@@ -1125,7 +1139,7 @@ def repair_facts(store: KernelStore, ticker: str, *, apply: bool = False) -> dic
         ]
 
     changes: list[dict[str, Any]] = []
-    to_apply: list[tuple[int, dict[str, Any] | None]] = []
+    to_apply: list[tuple[int | None, dict[str, Any] | None]] = []
     for ext, fresh_rows in fresh_by_ext.items():
         if not fresh_rows:
             continue
@@ -1223,15 +1237,34 @@ def repair_facts(store: KernelStore, ticker: str, *, apply: bool = False) -> dic
                 )
                 to_apply.append((old_id, None))
 
+        held = {_slot(row) for row in admitted}
+        for s, new in fresh_admitted.items() if ext == release.EXTRACTOR else ():
+            if s not in held:
+                changes.append(
+                    {
+                        "action": "add",
+                        "old_fact_id": None,
+                        "metric_key": s[0],
+                        "period_end": s[1],
+                        "old_period_type": None,
+                        "new_period_type": new["period_type"],
+                        "old_value": None,
+                        "new_value": new["value"],
+                        "extractor": ext,
+                    }
+                )
+                to_apply.append((None, new))
+
     counts = dict(Counter(c["action"] for c in changes))
-    if apply and to_apply:
+    if apply and (to_apply or recut):
         own = not store.in_transaction
         if own:
             store.begin()
         try:
             replacements: list[dict[str, Any]] = []
             for old_id, rep in to_apply:
-                store.supersede_fact(old_id, "reextracted_repair")
+                if old_id is not None:
+                    store.supersede_fact(old_id, "reextracted_repair")
                 if rep is not None:
                     replacements.append(rep)
             if replacements:
@@ -1246,13 +1279,21 @@ def repair_facts(store: KernelStore, ticker: str, *, apply: bool = False) -> dic
                     batches.setdefault(keys, []).append({k: row[k] for k in keys})
                 for batch in batches.values():
                     store.insert_rows("facts", batch)
+            for passage_id, cells in recut.items():
+                store.set_cells(passage_id, cells)
             if own:
                 store.commit()
         except Exception:
             if own:
                 store.rollback()
             raise
-    return {"ticker": canonical, "applied": apply, "counts": counts, "changes": changes}
+    return {
+        "ticker": canonical,
+        "applied": apply,
+        "counts": counts,
+        "tables": len(recut),
+        "changes": changes,
+    }
 
 
 # ------------------------------------------------------------------ insider filings

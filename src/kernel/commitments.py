@@ -249,14 +249,6 @@ def _source_words(quote: str, text: str) -> str | None:
     return found.group(0) if found else None
 
 
-def _in_quote(value: float, quote: str) -> bool:
-    for sentence in artifacts.sentences(quote) or [quote]:
-        for figure in artifacts.figures(sentence):
-            if abs(figure.value - abs(value)) <= figure.tolerance + 1e-9:
-                return True
-    return False
-
-
 SHOWN_QUOTE = 600  # characters; a carried legacy claim keeps a whole call section instead
 
 
@@ -360,7 +352,7 @@ def admit(
     quote = _source_words(said, passage.text) if said else None
     if quote is None:
         return None, "quote_not_in_passage"
-    if not all(_in_quote(v, quote) for v in (low, high) if v is not None):
+    if not all(artifacts.states(v, quote, passage.text) for v in (low, high) if v is not None):
         return None, "number_not_in_quote"
     if target <= period_end:
         return None, "not_forward_looking"
@@ -488,10 +480,12 @@ def extract(
     by_id = {p.passage_id: p for p in texts}
     supported: list[dict[str, Any]] = []
     rejected: dict[str, int] = {}
+    refused: list[dict[str, Any]] = []  # kept whole, so a pattern in them can be seen
     for raw in returned:
         claim, reason = admit(raw, by_id, set(keys), period_end)
         if claim is None:
             rejected[str(reason)] = rejected.get(str(reason), 0) + 1
+            refused.append({"reason": reason, "claim": raw})
         else:
             supported.append(claim | {"formula": keys[str(claim["metric"])]})
     distinct = _distinct(supported)
@@ -520,6 +514,7 @@ def extract(
         "returned": len(returned),
         "admitted": len(rows),
         "rejected": rejected,
+        "refused": refused,
         "model": model,
     }
     if not returned:
