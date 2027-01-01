@@ -113,14 +113,23 @@ def cited(row: Any) -> dict[str, Any]:
 def sync_market(
     store: KernelStore, names: Sequence[str], today: dt.date, *, with_peers: bool = True
 ) -> list[market.Synced]:
-    """Quotes, consensus and closes for ``names`` and (recent closes only) their peers."""
+    """Quotes, consensus and closes for ``names`` and (once a day, recent closes only) their peers."""
     names = list(dict.fromkeys(issuers.kernel_ticker(t) for t in names))
-    sets = [peer_set(t) for t in names] if with_peers else []
-    others = sorted(
-        {p for s in sets for p in (*s["median"], *(x["ticker"] for x in s["shown"]))} - set(names)
-    )
     source = market.Yahoo()
     done = [market.sync(store, t, source, today=today) for t in names]
+    if not with_peers:
+        return done
+    day = today.isoformat()
+    sets = [peer_set(t) for t in names]
+    # Check market_cap (written only by market.sync), not price (which risk.sync also writes).
+    others = sorted(
+        p
+        for p in (
+            {p for s in sets for p in (*s["median"], *(x["ticker"] for x in s["shown"]))}
+            - set(names)
+        )
+        if not store.series(f"market_cap:{p}", start=day, end=day, latest_only=True)
+    )
     return done + [market.sync(store, t, source, today=today, peer=True) for t in others]
 
 
