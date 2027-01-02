@@ -158,13 +158,27 @@ def test_two_judged_dates_of_one_quarter_are_listed_once(store: KernelStore) -> 
     assert store.thesis_periods(1) == ["2026-09-30", "2026-06-28"]
 
 
-# --- schema v9 and the reads it serves -----------------------------------------------------------
+# --- schema v9/v10 and the reads they serve ------------------------------------------------------
 
 V9 = {"documents_accession", "documents_url", "facts_document", "runs_job"}
+V10 = {
+    "guidance",
+    "guidance_lookup",
+    "guidance_made",
+    "guidance_values_immutable",
+    "guidance_never_deleted",
+}
+
+
+def _version_nine(path: Path) -> None:
+    KernelStore.create(path).close()
+    conn = sqlite3.connect(path)
+    conn.executescript("DROP TABLE guidance; PRAGMA user_version = 9;")
+    conn.close()
 
 
 def _version_eight(path: Path) -> None:
-    KernelStore.create(path).close()
+    _version_nine(path)
     conn = sqlite3.connect(path)
     conn.executescript("".join(f"DROP INDEX {name};" for name in V9) + "PRAGMA user_version = 8;")
     conn.close()
@@ -182,7 +196,7 @@ def test_v9_adds_the_look_up_indexes_to_a_v8_file_once(tmp_path: Path) -> None:
     fresh, old = tmp_path / "fresh.db", tmp_path / "old.db"
     KernelStore.create(fresh).close()
     _version_eight(old)
-    assert {name for name, _ in _schema(fresh) - _schema(old)} == V9
+    assert {name for name, _ in _schema(fresh) - _schema(old)} == V9 | V10
     conn = sqlite3.connect(old)
     conn.execute("INSERT INTO issuers (ticker) VALUES ('ACME')")
     conn.execute("INSERT INTO documents (issuer_id, accession, url) VALUES (1, '0-1', 'u')")
@@ -190,13 +204,58 @@ def test_v9_adds_the_look_up_indexes_to_a_v8_file_once(tmp_path: Path) -> None:
     conn.close()
     with pytest.raises(kernel_store.SchemaVersionError, match="kernel migrate"):
         KernelStore.open(old)
-    assert kernel_store.migrate(old) == [9] and kernel_store.migrate(old) == []
+    assert kernel_store.migrate(old) == [9, 10] and kernel_store.migrate(old) == []
     for _ in range(2):  # a file opened again is as it was
         kernel = KernelStore.open(old)
-        assert kernel.version == kernel_store.SCHEMA_VERSION == 9
+        assert kernel.version == kernel_store.SCHEMA_VERSION == 10
         assert kernel.document_by_accession("0-1") is not None and kernel.check() == []
         kernel.close()
         assert _schema(old) == _schema(fresh)
+
+
+def test_v10_adds_guidance_table_and_backfills_admitted_claims(tmp_path: Path) -> None:
+    fresh, old = tmp_path / "fresh10.db", tmp_path / "old9.db"
+    KernelStore.create(fresh).close()
+    _version_nine(old)
+    assert {name for name, _ in _schema(fresh) - _schema(old)} == V10
+    conn = sqlite3.connect(old)
+    conn.execute("INSERT INTO issuers (id, ticker) VALUES (1, 'ACME')")
+    conn.execute(
+        "INSERT INTO metrics (key, family, label) VALUES ('claim:fin:revenue', 'kpi', 'g')"
+    )
+    conn.execute(
+        "INSERT INTO facts (id, issuer_id, metric_key, period_end, dims_json, value, text_value, "
+        "unit, basis, raw_value_text, excerpt, speaker, kind, captured_at, status) VALUES ("
+        "10, 1, 'claim:fin:revenue', '2026-12-31', "
+        '\'{"made":"2026-09-30","span":"quarter","segment":"Cloud"}\', '
+        '12000000000, \'{"comparator":"range","low":12000000000,"high":12500000000,"span":"quarter"}\', '
+        "'USD', 'non_gaap', 'Cloud revenue $12.0B to $12.5B in constant currency', "
+        "'Cloud revenue $12.0B to $12.5B in constant currency', 'CFO', 'management_claim', "
+        "'2026-10-25T12:00:00Z', 'admitted')"
+    )
+    conn.commit()
+    conn.close()
+    assert kernel_store.migrate(old) == [10] and kernel_store.migrate(old) == []
+    assert _schema(old) == _schema(fresh)
+    kernel = KernelStore.open(old)
+    try:
+        rows = kernel.guidance_rows(1, status="active")
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["metric_key"] == "fin:revenue"
+        assert row["segment_dim"] == "Cloud"
+        assert row["made_period_end"] == "2026-09-30"
+        assert row["target_period_end"] == "2026-12-31"
+        assert row["accounting_basis"] == "non_gaap"
+        assert row["fx_basis"] == "constant_currency"
+        assert row["fact_id"] == 10
+        assert row["low"] == 12000000000.0 and row["high"] == 12500000000.0
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            kernel.conn.execute("UPDATE guidance SET low = 1.0 WHERE id = ?", (row["id"],))
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            kernel.conn.execute("DELETE FROM guidance WHERE id = ?", (row["id"],))
+    finally:
+        kernel.close()
 
 
 def _plans(store: KernelStore, read: Callable[[], object]) -> list[str]:

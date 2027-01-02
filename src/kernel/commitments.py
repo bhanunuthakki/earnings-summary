@@ -127,6 +127,7 @@ _SECOND_NAME = re.compile(r"\(([^()%/]*)\)")
 _BASIS_WORD = re.compile(  # a source may print any dash
     r"\bnon\W{0,2}gaap\b|\badjusted\b|\bpro[- ]?forma\b|\bgaap\b", re.IGNORECASE
 )
+_FX_CC_WORD = re.compile(r"\b(?:constant[- ]currency|fx[- ]neutral|cer|organic)\b", re.IGNORECASE)
 _PART = re.compile(  # a measure that names a part of the company's line, or a change in it
     r"\b(?:segments?|contribut\w+|(?:tail|head)winds?|acqui\w+|divest\w+|impact|step[- ]up|savings)\b",
     re.IGNORECASE,
@@ -487,7 +488,17 @@ def admit(
             return None, "measure_not_in_passage"
         before = quote[: at[0].start()]
     if _of_part(printed, before, metric, members):
-        return None, "part_of_company"
+        raw_seg = str(raw.get("segment") or "").strip()
+        if not raw_seg:
+            return None, "part_of_company"
+        if _source_words(raw_seg, passage.text) is None:
+            return None, "segment_not_in_passage"
+        segment = raw_seg
+    else:
+        raw_seg = str(raw.get("segment") or "").strip()
+        if raw_seg and _source_words(raw_seg, passage.text) is None:
+            return None, "segment_not_in_passage"
+        segment = raw_seg
     if not all(artifacts.states(v, quote, passage.text) for v in (low, high) if v is not None):
         return None, "number_not_in_quote"
     printed_in = set(_GLUED.findall(quote))
@@ -499,6 +510,14 @@ def admit(
     target = facts.nearest_end(ends, target) or target
     if target <= period_end or facts.same_quarter(target, period_end):
         return None, "not_forward_looking"
+    raw_fx = str(raw.get("fx_basis") or "").strip().lower().replace("-", "_")
+    fx_basis = (
+        "constant_currency"
+        if raw_fx in {"constant_currency", "fx_neutral", "cer"}
+        or _FX_CC_WORD.search(quote)
+        or _FX_CC_WORD.search(printed)
+        else "reported"
+    )
     claim = {
         "metric": metric,
         "target": target,
@@ -510,14 +529,16 @@ def admit(
         "quote": quote,
         "measure": printed,
         "basis": _admitted_basis(raw.get("basis"), printed, quote, passage.text),
+        "fx_basis": fx_basis,
+        "segment": segment,
         "passage": passage,
     }
     return claim, None
 
 
 def _distinct(admitted: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One claim per metric, target, span and basis, preferring what the company wrote, then top
-    officers and ranges."""
+    """One claim per metric, segment, target, span, basis and fx_basis, preferring what the
+    company wrote, then top officers and ranges."""
 
     def strength(claim: Mapping[str, Any]) -> tuple[bool, bool, bool, bool]:
         passage = cast(passages.Passage, claim["passage"])
@@ -529,13 +550,19 @@ def _distinct(admitted: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
             claim["comparator"] == "eq",
         )
 
-    def slot(claim: Mapping[str, Any]) -> tuple[str, str, str]:
-        return str(claim["metric"]), str(claim["target"]), str(claim["span"])
+    def slot(claim: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
+        return (
+            str(claim["metric"]),
+            str(claim.get("segment") or ""),
+            str(claim["target"]),
+            str(claim["span"]),
+            str(claim.get("fx_basis") or "reported"),
+        )
 
     def figure(claim: Mapping[str, Any]) -> tuple[object, ...]:
         return (*slot(claim), *(claim[k] for k in ("comparator", "low", "high", "unit")))
 
-    best: dict[tuple[str, str, str, str | None], dict[str, Any]] = {}
+    best: dict[tuple[str, str, str, str, str, str | None], dict[str, Any]] = {}
     for claim in admitted:
         key = (*slot(claim), cast(str | None, claim["basis"]))
         if key not in best or strength(claim) > strength(best[key]):
@@ -554,9 +581,13 @@ def _row(issuer_id: int, made: str, claim: Mapping[str, Any], stamp: str) -> dic
         "formula": claim["formula"],
         "measure": claim["measure"],
     }
-    dims = {"made": made, "span": claim["span"]}
+    dims: dict[str, str] = {"made": made, "span": claim["span"]}
     if claim["basis"] is not None:
         dims["basis"] = claim["basis"]  # facts resolve separately by dimensions
+    if claim.get("segment"):
+        dims["segment"] = str(claim["segment"])
+    if claim.get("fx_basis") == "constant_currency":
+        dims["fx_basis"] = "constant_currency"
     return {
         "issuer_id": issuer_id,
         "metric_key": CLAIM + str(claim["metric"]),
@@ -576,6 +607,50 @@ def _row(issuer_id: int, made: str, claim: Mapping[str, Any], stamp: str) -> dic
         "extractor_version": PROMPT_VERSION,
         "captured_at": stamp,
         "status": "admitted",
+    }
+
+
+def _guidance_basis(raw: object) -> str:
+    low = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if low in {"gaap", "ifrs", "non_gaap", "ex_sbc", "other_disclosed"}:
+        return low
+    if low in {"adjusted", "non_gaap_adjusted", "ex_sbc_da"}:
+        return "non_gaap"
+    return "unspecified"
+
+
+def _guidance_row(
+    issuer_id: int, made: str, claim: Mapping[str, Any], stamp: str, fact_id: int | None
+) -> dict[str, Any]:
+    passage = cast(passages.Passage, claim["passage"])
+    unit = str(claim.get("unit") or "")
+    ccy = unit if _CURRENCY.fullmatch(unit) else None
+    span = str(claim.get("span") or "quarter")
+    if span not in {"quarter", "half", "year", "multi_year"}:
+        span = "quarter"
+    return {
+        "issuer_id": issuer_id,
+        "metric_key": str(claim["metric"]),
+        "segment_dim": str(claim.get("segment") or ""),
+        "made_period_end": made,
+        "made_at": stamp,
+        "target_period_end": str(claim["target"]),
+        "target_span": span,
+        "comparator": str(claim["comparator"]),
+        "low": float(claim["low"]),
+        "high": None if claim.get("high") is None else float(claim["high"]),
+        "unit": unit,
+        "currency": ccy,
+        "accounting_basis": _guidance_basis(claim.get("basis")),
+        "fx_basis": str(claim.get("fx_basis") or "reported"),
+        "document_id": passage.document_id,
+        "passage_id": passage.passage_id,
+        "speaker": passage.speaker,
+        "quote": str(claim["quote"]),
+        "fact_id": fact_id,
+        "status": "active",
+        "supersedes_id": None,
+        "created_at": stamp,
     }
 
 
@@ -607,7 +682,8 @@ def _earlier(store: KernelStore, issuer_id: int, made: str) -> list[dict[str, An
     for row in sorted(store.admitted_facts(issuer_id, keys), key=lambda r: -int(r["id"])):
         if row["extractor"] != EXTRACTOR:
             continue
-        if json.loads(row["dims_json"] or "{}").get("made") != made:
+        dims = json.loads(row["dims_json"] or "{}")
+        if dims.get("made") != made:
             continue
         bounds = cast(dict[str, Any], json.loads(row["text_value"] or "{}"))
         said = {k: bounds.get(k) for k in ("comparator", "low", "high", "span", "measure")}
@@ -615,6 +691,8 @@ def _earlier(store: KernelStore, issuer_id: int, made: str) -> list[dict[str, An
             "passage_id": row["passage_id"], "quote": row["raw_value_text"],
             "metric": str(row["metric_key"]).removeprefix(CLAIM), "unit": row["unit"],
             "target_period_end": str(row["period_end"]), "basis": row["basis"],
+            "segment": dims.get("segment") or "",
+            "fx_basis": dims.get("fx_basis") or "reported",
         }  # fmt: skip
         found.append((int(row["id"]), said))
 
@@ -736,7 +814,40 @@ def store(
     )
     rows = [_row(issuer_id, period_end, c, stamp) for c in combined]
     if rows:
-        store_db.insert_rows("facts", rows)
+        fact_ids = [store_db.insert_one("facts", r) for r in rows]
+        seen_guidance = {
+            (
+                str(g["metric_key"]),
+                str(g["segment_dim"]),
+                str(g["made_period_end"]),
+                str(g["target_period_end"]),
+                str(g["target_span"]),
+                str(g["accounting_basis"]),
+                str(g["fx_basis"]),
+                float(g["low"]),
+                None if g["high"] is None else float(g["high"]),
+            )
+            for g in store_db.guidance_rows(issuer_id, status="active")
+        }
+        g_rows: list[dict[str, Any]] = []
+        for c, fid in zip(combined, fact_ids, strict=True):
+            g_row = _guidance_row(issuer_id, period_end, c, stamp, fid)
+            g_sig = (
+                str(g_row["metric_key"]),
+                str(g_row["segment_dim"]),
+                str(g_row["made_period_end"]),
+                str(g_row["target_period_end"]),
+                str(g_row["target_span"]),
+                str(g_row["accounting_basis"]),
+                str(g_row["fx_basis"]),
+                float(g_row["low"]),
+                None if g_row["high"] is None else float(g_row["high"]),
+            )
+            if g_sig not in seen_guidance:
+                seen_guidance.add(g_sig)
+                g_rows.append(g_row)
+        if g_rows:
+            store_db.insert_rows("guidance", g_rows)
     saved = {k: v for k, v in detail.items() if k != "status"} | {
         "admitted": len(rows),
         "kept": len(kept),
@@ -1124,6 +1235,82 @@ def _for_prompt(store: KernelStore, ticker: str, outcomes: Sequence[Outcome]) ->
 def due(store: KernelStore, ticker: str, period_end: str) -> list[dict[str, Any]]:
     """The judged material claims about ``period_end``, for a readout's evidence."""
     return evidence(_for_prompt(store, ticker, judge(store, ticker, period_end)))
+
+
+def standing_guidance(
+    store: KernelStore,
+    ticker: str,
+    as_of: str | None = None,
+    *,
+    include_segments: bool = True,
+) -> list[dict[str, Any]]:
+    """Standing management guidance from the dedicated ``guidance`` table as of ``as_of``.
+
+    Keeps the newest active row per ``(metric_key, segment_dim, target_period_end, target_span,
+    accounting_basis, fx_basis, currency)``, preferring written releases/decks over call
+    transcripts within the same ``made_period_end``.
+    """
+    issuer_id = store.issuer_id(ticker)
+    if issuer_id is None:
+        return []
+    rows = store.guidance_rows(issuer_id, status="active", as_of=as_of)
+    if not include_segments:
+        rows = [r for r in rows if not str(r["segment_dim"] or "").strip()]
+    ordered = sorted(
+        rows,
+        key=lambda r: (
+            str(r["made_period_end"] or ""),
+            0 if facts.spoken(r["doc_kind"]) else 1,
+            int(r["id"]),
+        ),
+        reverse=True,
+    )
+    kept: dict[tuple[str, str, str, str, str, str, str | None], Any] = {}
+    for row in ordered:
+        slot = (
+            str(row["metric_key"]),
+            str(row["segment_dim"] or ""),
+            str(row["target_period_end"]),
+            str(row["target_span"]),
+            str(row["accounting_basis"]),
+            str(row["fx_basis"]),
+            str(row["currency"]) if row["currency"] else None,
+        )
+        kept.setdefault(slot, row)
+    result = [
+        {
+            "guidance_id": int(r["id"]),
+            "fact_id": r["fact_id"],
+            "cite": f"[f:{r['fact_id']}]" if r["fact_id"] is not None else f"[g:{r['id']}]",
+            "metric_key": str(r["metric_key"]),
+            "segment_dim": str(r["segment_dim"] or ""),
+            "made_period_end": str(r["made_period_end"]),
+            "target_period_end": str(r["target_period_end"]),
+            "target_span": str(r["target_span"]),
+            "comparator": str(r["comparator"]),
+            "low": float(r["low"]),
+            "high": None if r["high"] is None else float(r["high"]),
+            "unit": str(r["unit"] or ""),
+            "currency": r["currency"],
+            "accounting_basis": str(r["accounting_basis"]),
+            "fx_basis": str(r["fx_basis"]),
+            "speaker": r["speaker"],
+            "quote": str(r["quote"]),
+            "document_id": r["document_id"],
+            "passage_id": r["passage_id"],
+        }
+        for r in kept.values()
+    ]
+    return sorted(
+        result,
+        key=lambda g: (
+            g["target_period_end"],
+            g["metric_key"],
+            g["segment_dim"],
+            g["accounting_basis"],
+            g["fx_basis"],
+        ),
+    )
 
 
 def open_claims(store: KernelStore, ticker: str, target: str) -> list[dict[str, Any]]:

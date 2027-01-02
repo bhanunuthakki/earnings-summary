@@ -109,6 +109,9 @@ MIGRATIONS: dict[int, str] = {
         CREATE INDEX IF NOT EXISTS facts_document ON facts (document_id);
         CREATE INDEX IF NOT EXISTS runs_job ON runs (job, id);
     """,
+    # v10: dedicated append-only `guidance` table with typed accounting_basis, fx_basis,
+    # segment_dim, and target_span; backfills existing admitted claim:* facts.
+    10: "\n".join(_schema_statements("guidance")),
 }
 SCHEMA_VERSION = max(MIGRATIONS)
 # A filing split again by a newer section parser keeps its earlier ``filing_section``
@@ -166,12 +169,21 @@ def migrate(path: Path) -> list[int]:
     try:
         conn.execute("BEGIN")
         for number in pending:
-            for statement in _statements(MIGRATIONS[number]):
-                conn.execute(statement)
-            if number == 7:
-                _migrate_v7(conn)
-            if number == 8:
-                _migrate_v8(conn)
+            if number == 10:
+                exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'guidance'"
+                ).fetchone()
+                if exists is None:
+                    for statement in _statements(MIGRATIONS[number]):
+                        conn.execute(statement)
+                _migrate_v10(conn)
+            else:
+                for statement in _statements(MIGRATIONS[number]):
+                    conn.execute(statement)
+                if number == 7:
+                    _migrate_v7(conn)
+                if number == 8:
+                    _migrate_v8(conn)
             conn.execute(f"PRAGMA user_version = {number}")
         conn.commit()
     except BaseException:
@@ -560,6 +572,33 @@ class KernelStore:
             "SELECT fact.*, metric.label AS metric_label FROM facts AS fact "  # nosec B608
             f"JOIN metrics AS metric ON metric.key = fact.metric_key WHERE fact.id IN ({marks})",
             list(ids),
+        ).fetchall()
+
+    def guidance_rows(
+        self,
+        issuer_id: int,
+        *,
+        status: str | None = "active",
+        as_of: str | None = None,
+    ) -> list[sqlite3.Row]:
+        """Guidance rows for an issuer, joined with source document kind, newest first."""
+        clauses = ["g.issuer_id = ?"]
+        params: list[Any] = [issuer_id]
+        if status is not None:
+            clauses.append("g.status = ?")
+            params.append(status)
+        if as_of is not None:
+            day = as_of[:10]
+            clauses.append(
+                "(g.made_period_end <= ? AND (g.made_at IS NULL OR substr(g.made_at, 1, 10) <= ?))"
+            )
+            params.extend([day, day])
+        where = " AND ".join(clauses)
+        return self.conn.execute(
+            "SELECT g.*, doc.kind AS doc_kind, doc.source AS doc_source "
+            "FROM guidance AS g LEFT JOIN documents AS doc ON doc.id = g.document_id "
+            f"WHERE {where} ORDER BY g.made_period_end DESC, g.id DESC",  # nosec B608
+            params,
         ).fetchall()
 
     def artifact(
@@ -2036,3 +2075,113 @@ def _migrate_v8(conn: sqlite3.Connection) -> None:
         )
         if not used:
             conn.execute("DELETE FROM issuers WHERE id = ?", (issuer["id"],))
+
+
+_V10_CC_RE = re.compile(r"\b(?:constant[- ]currency|fx[- ]neutral|cer|organic)\b", re.IGNORECASE)
+_V10_CURRENCIES = frozenset(
+    {"USD", "EUR", "GBP", "TWD", "DKK", "CHF", "JPY", "BRL", "CAD", "CNY", "HKD", "KRW", "SEK"}
+)
+
+
+def _v10_basis(raw: object) -> str:
+    low = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if low in {"gaap", "ifrs", "non_gaap", "ex_sbc", "other_disclosed"}:
+        return low
+    if low in {"adjusted", "non_gaap_adjusted", "ex_sbc_da"}:
+        return "non_gaap"
+    return "unspecified"
+
+
+def _migrate_v10(conn: sqlite3.Connection) -> None:
+    """Backfill existing admitted ``claim:*`` facts into the dedicated ``guidance`` table."""
+    existing = {
+        int(row["fact_id"])
+        for row in conn.execute("SELECT fact_id FROM guidance WHERE fact_id IS NOT NULL")
+    }
+    rows = conn.execute(
+        "SELECT id, issuer_id, metric_key, period_end, dims_json, value, text_value, unit, "
+        "currency, basis, raw_value_text, excerpt, speaker, document_id, passage_id, captured_at "
+        "FROM facts WHERE status = 'admitted' AND metric_key LIKE 'claim:%' ORDER BY id"
+    ).fetchall()
+    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    batch: list[tuple[Any, ...]] = []
+    for row in rows:
+        fid = int(row["id"])
+        if fid in existing:
+            continue
+        try:
+            loaded_dims: object = json.loads(row["dims_json"] or "{}")
+            dims: dict[str, Any] = (
+                cast(dict[str, Any], loaded_dims) if isinstance(loaded_dims, dict) else {}
+            )
+        except ValueError:
+            dims = {}
+        try:
+            loaded_bounds: object = json.loads(row["text_value"] or "{}")
+            bounds: dict[str, Any] = (
+                cast(dict[str, Any], loaded_bounds) if isinstance(loaded_bounds, dict) else {}
+            )
+        except ValueError:
+            bounds = {}
+        low: Any = bounds.get("low", row["value"])
+        if not isinstance(low, (int, float)) or isinstance(low, bool):
+            continue
+        high: Any = bounds.get("high")
+        high_val: float | None = (
+            float(high) if isinstance(high, (int, float)) and not isinstance(high, bool) else None
+        )
+        span = str(bounds.get("span") or dims.get("span") or "quarter")
+        if span not in {"quarter", "half", "year", "multi_year"}:
+            span = "quarter"
+        comp = str(bounds.get("comparator") or ("range" if high_val is not None else "eq"))
+        if comp not in {"eq", "gt", "ge", "lt", "le", "range"}:
+            comp = "range" if high_val is not None else "eq"
+        if comp == "range" and high_val is None:
+            comp = "eq"
+        made = str(dims.get("made") or row["period_end"] or "")[:10]
+        target = str(row["period_end"] or "")[:10]
+        if not made or not target:
+            continue
+        quote = str(row["raw_value_text"] or row["excerpt"] or "").strip()
+        unit = str(row["unit"] or "")
+        ccy = row["currency"] or (unit if unit in _V10_CURRENCIES else None)
+        raw_basis: object = row["basis"] if row["basis"] is not None else dims.get("basis")
+        basis = _v10_basis(raw_basis)
+        fx = "constant_currency" if _V10_CC_RE.search(quote) else "reported"
+        seg = str(dims.get("segment") or "").strip()
+        metric = str(row["metric_key"]).removeprefix("claim:")
+        batch.append(
+            (
+                int(row["issuer_id"]),
+                metric,
+                seg,
+                made,
+                row["captured_at"],
+                target,
+                span,
+                comp,
+                float(low),
+                high_val,
+                unit,
+                ccy,
+                basis,
+                fx,
+                row["document_id"],
+                row["passage_id"],
+                row["speaker"],
+                quote,
+                fid,
+                "active",
+                None,
+                str(row["captured_at"] or stamp),
+            )
+        )
+    if batch:
+        conn.executemany(
+            "INSERT INTO guidance ("
+            "issuer_id, metric_key, segment_dim, made_period_end, made_at, target_period_end, "
+            "target_span, comparator, low, high, unit, currency, accounting_basis, fx_basis, "
+            "document_id, passage_id, speaker, quote, fact_id, status, supersedes_id, created_at"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            batch,
+        )

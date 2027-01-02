@@ -76,7 +76,7 @@ def test_migrations_bring_version_one_to_the_new_schema(tmp_path: Path) -> None:
     _version_one(old)
     with pytest.raises(kernel_store.SchemaVersionError, match="kernel migrate"):
         KernelStore.open(old)
-    assert kernel_store.migrate(old) == [2, 3, 4, 5, 6, 7, 8, 9]
+    assert kernel_store.migrate(old) == [2, 3, 4, 5, 6, 7, 8, 9, 10]
     assert _columns(old) == _columns(fresh)
     assert _indexes(old) == _indexes(fresh)
     KernelStore.open(old).close()

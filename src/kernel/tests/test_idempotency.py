@@ -892,7 +892,7 @@ def test_v8_drops_repeated_rows_and_orphan_options(tmp_path: Path) -> None:
     conn.commit()
     conn.close()
 
-    assert kernel_store.migrate(db) == [8, 9] and kernel_store.migrate(db) == []
+    assert kernel_store.migrate(db) == [8, 9, 10] and kernel_store.migrate(db) == []
     store = KernelStore.open(db)
     assert store.check() == []  # integrity and every foreign key
     kept = store.conn.execute("SELECT id, supersedes_id FROM artifacts ORDER BY id").fetchall()
@@ -988,7 +988,7 @@ def test_v8_keeps_one_verdict_where_a_quarter_has_two_dates(tmp_path: Path) -> N
     conn.commit()
     conn.close()
 
-    assert kernel_store.migrate(db) == [8, 9]
+    assert kernel_store.migrate(db) == [8, 9, 10]
     store = KernelStore.open(db)
 
     def kept() -> list[tuple[Any, ...]]:

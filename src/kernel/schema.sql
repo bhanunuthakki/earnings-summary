@@ -371,3 +371,52 @@ CREATE TABLE settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL
 );
+
+-- Dedicated append-only management guidance lane (v10): keeps forward guidance (whole-company
+-- and segment/product) typed by accounting_basis, fx_basis, currency, and target_span instead
+-- of overloading historical reported facts.
+CREATE TABLE guidance (
+    id INTEGER PRIMARY KEY,
+    issuer_id INTEGER NOT NULL REFERENCES issuers(id),
+    metric_key TEXT NOT NULL,
+    segment_dim TEXT NOT NULL DEFAULT '',
+    made_period_end TEXT NOT NULL,
+    made_at TEXT,
+    target_period_end TEXT NOT NULL,
+    target_span TEXT NOT NULL CHECK (target_span IN ('quarter', 'half', 'year', 'multi_year')),
+    comparator TEXT NOT NULL CHECK (comparator IN ('eq', 'gt', 'ge', 'lt', 'le', 'range')),
+    low REAL NOT NULL,
+    high REAL,
+    unit TEXT NOT NULL DEFAULT '',
+    currency TEXT,
+    accounting_basis TEXT NOT NULL DEFAULT 'unspecified'
+        CHECK (accounting_basis IN ('gaap', 'ifrs', 'non_gaap', 'ex_sbc', 'other_disclosed', 'unspecified')),
+    fx_basis TEXT NOT NULL DEFAULT 'reported'
+        CHECK (fx_basis IN ('reported', 'constant_currency')),
+    document_id INTEGER REFERENCES documents(id),
+    passage_id INTEGER REFERENCES passages(id),
+    speaker TEXT,
+    quote TEXT NOT NULL,
+    fact_id INTEGER REFERENCES facts(id),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'superseded', 'rejected')),
+    supersedes_id INTEGER REFERENCES guidance(id) DEFERRABLE INITIALLY DEFERRED,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX guidance_lookup ON guidance (issuer_id, metric_key, target_period_end, status);
+CREATE INDEX guidance_made ON guidance (issuer_id, made_period_end);
+
+CREATE TRIGGER guidance_values_immutable
+BEFORE UPDATE OF issuer_id, metric_key, segment_dim, made_period_end, made_at,
+    target_period_end, target_span, comparator, low, high, unit, currency,
+    accounting_basis, fx_basis, document_id, passage_id, speaker, quote,
+    fact_id, supersedes_id, created_at
+ON guidance
+BEGIN
+    SELECT RAISE(ABORT, 'guidance rows are append-only: add a superseding row');
+END;
+
+CREATE TRIGGER guidance_never_deleted
+BEFORE DELETE ON guidance
+BEGIN
+    SELECT RAISE(ABORT, 'guidance rows are append-only: mark superseded or rejected');
+END;
