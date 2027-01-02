@@ -343,10 +343,31 @@ def test_wave4_shared_helpers_and_unit_equivalence(tmp_path: Path) -> None:
     assert val_ded == pytest.approx(600.0)
     assert cites_ded == ("[f:1]",)
 
-    # Pre-LLM unit-scale check: 8.54 billion matches 8,540 in a (in millions) passage,
-    # while an unrounded 8.5 billion passage does NOT falsely match 8.54 billion.
+    # Pre-LLM unit-scale & IEEE-754 half-way rounding check:
+    # - 8.54 billion matches 8,540 in a (in millions) passage
+    # - 8.54 billion matches 8,545,000,000 (banker's rounding half-way boundary, IEEE-754 ULP safe!)
+    # - unrounded 8.5 billion passage does NOT falsely match 8.54 billion
     assert artifacts.states(8.54e9, "CapEx was 8,540", "(Amounts in DKK million)") is True
     assert artifacts.states(8.54e9, "CapEx was DKK 8.5 billion in 2024", "") is False
+    ulp_dir = tmp_path / "ulp"
+    ulp_dir.mkdir()
+    with closing(kit.store_for(ulp_dir, "ULPX")) as ulp_store:
+        fid_ulp = _add_fact(
+            ulp_store,
+            "ULPX",
+            "fin:depreciation_and_amortization",
+            "2024-12-31",
+            "FY",
+            8_545_000_000.0,
+            unit="DKK",
+            currency="DKK",
+        )
+        fails, _ = artifacts.check(
+            ulp_store,
+            f"D&A was DKK 8.54 billion [f:{fid_ulp}].",
+            issuer_id=ulp_store.issuer_id("ULPX"),
+        )
+        assert fails == []
     # Verify refresh_cash_changes uses shared helper seamlessly
     with closing(kit.store_for(tmp_path, "SHRC")) as store:
         _add_fact(store, "SHRC", "fin:cash_and_equivalents", "2026-09-30", "Q3", 500e6)
