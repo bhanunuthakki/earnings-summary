@@ -610,6 +610,194 @@ def get(
     return result
 
 
+@dataclass(frozen=True)
+class SlotState:
+    """Validity of one cited fact ID as of ``as_of``: computed over ``facts.resolve``."""
+
+    fact_id: int
+    status: Literal[
+        "valid", "same_value_superseded", "superseded", "rejected", "not_yet_published", "unknown"
+    ]
+    replacement_id: int | None = None
+
+
+_ISO_MONEY_UNITS = frozenset(
+    {
+        "usd",
+        "eur",
+        "gbp",
+        "jpy",
+        "cny",
+        "rmb",
+        "twd",
+        "ntd",
+        "dkk",
+        "sek",
+        "nok",
+        "chf",
+        "cad",
+        "aud",
+        "hkd",
+        "sgd",
+        "inr",
+        "krw",
+        "brl",
+        "mxn",
+        "ars",
+        "cop",
+        "clp",
+        "zar",
+    }
+)
+
+
+def _published_day(row: sqlite3.Row) -> str:
+    """Filing/publication date for ``as_of`` time-travel; empty when the document has no ``filed_at``
+    so backfilled historical rows are not mistaken for post-cutoff publications."""
+    filed = row["doc_filed_at"] if "doc_filed_at" in row.keys() else None  # noqa: SIM118
+    raw = str(filed or "")
+    return raw[:10] if len(raw) >= 10 else raw
+
+
+def _comparable_value(value: float | None, unit: str | None) -> tuple[str, float | None]:
+    """Normalize ``(value, unit)`` into ``(dimension, scaled_value)`` for slot agreement."""
+    if value is None:
+        return ("none", None)
+    low = str(unit or "").strip().lower()
+    if low in {"%", "percent", "pct"}:
+        return ("pct", float(value))
+    if low == "ratio":
+        return ("pct", float(value) * 100.0)
+    if low == "bps":
+        return ("pct", float(value) / 100.0)
+    if low == "per_share" or low.endswith(("/share", "/shares")):
+        return ("per_share", float(value))
+    if low in {"usd_m", "millions", "million"}:
+        return ("money", float(value) * 1e6)
+    if low in {"usd_b", "billions", "billion"}:
+        return ("money", float(value) * 1e9)
+    if low in _ISO_MONEY_UNITS:
+        return ("money", float(value))
+    return (low, float(value))
+
+
+def _same_value(row: sqlite3.Row, win: ResolvedFact) -> bool:
+    """Whether ``row`` and ``win`` represent the same value in compatible unit and currency."""
+    row_ccy = _row_currency(row)
+    if row_ccy and win.currency and row_ccy != win.currency:
+        return False
+    d1, v1 = _comparable_value(row["value"], row["unit"])
+    d2, v2 = _comparable_value(win.value, win.unit)
+    if d1 != d2 and d1 != "" and d2 != "":
+        return False
+    return _agreement([v1, v2]) == "agree"
+
+
+def slot_state(
+    store: KernelStore,
+    fact_ids: Sequence[int],
+    *,
+    as_of: str | None = None,
+) -> dict[int, SlotState]:
+    """Batched validity check over ``facts.resolve()`` for a set of cited fact IDs.
+
+    Returns each ID's state as of ``as_of`` (using ``doc_filed_at`` when present; active owner
+    picks and rejections always apply to facts filed on or before ``as_of``):
+    - ``valid``: the fact is the active resolved winner of its slot.
+    - ``same_value_superseded``: a newer/higher-tier fact won the slot with an agreeing value.
+    - ``superseded``: a newer/higher-tier fact won the slot with a *different* value
+      (``replacement_id`` names the winner).
+    - ``rejected``: the owner rejected this fact.
+    - ``not_yet_published``: the fact's ``doc_filed_at`` is strictly after ``as_of``.
+    - ``unknown``: ID does not exist.
+    """
+    unique_ids = sorted(set(fact_ids))
+    if not unique_ids:
+        return {}
+    cited_rows = {int(r["id"]): r for r in store.resolution_rows(unique_ids)}
+    out: dict[int, SlotState] = {}
+    by_issuer: dict[int, list[int]] = {}
+    for fid in unique_ids:
+        row = cited_rows.get(fid)
+        if row is None:
+            out[fid] = SlotState(fid, "unknown")
+        else:
+            by_issuer.setdefault(int(row["issuer_id"]), []).append(fid)
+
+    cutoff = as_of[:10] if as_of else None
+    for issuer_id, fids in by_issuer.items():
+        ticker = store.ticker(issuer_id)
+        ends = store.fiscal_ends(issuer_id)
+        # Active owner picks and rejections correct data quality; post-cutoff facts are still
+        # excluded by the ``known`` doc_filed_at filter below.
+        picked, rejected = owner_decisions(store, issuer_id)
+        keys = sorted({str(cited_rows[fid]["metric_key"]) for fid in fids})
+        found = list(store.admitted_facts(issuer_id, keys))
+        have = {int(r["id"]) for r in found}
+        extras = sorted((set(picked) | set(fids)) - have)
+        if extras:
+            found += [
+                r
+                for r in store.resolution_rows(extras)
+                if int(r["issuer_id"]) == issuer_id
+                and str(r["metric_key"]) in keys
+                and (r["status"] == "admitted" or int(r["id"]) in picked)
+            ]
+        known = [
+            r for r in found if cutoff is None or not (pub := _published_day(r)) or pub <= cutoff
+        ]
+        known_days = {
+            int(r["id"]): day for r, day in zip(known, _period_ends(known, ends), strict=True)
+        }
+        resolved = resolve(known, ticker, picked=picked, rejected=rejected, ends=ends)
+        winners: dict[tuple[str, str | None, str | None, str, str, str], ResolvedFact] = {
+            (
+                f.metric_key,
+                f.period_end,
+                f.period_type,
+                f.dims,
+                basis_lane(f.basis),
+                f.fx_basis,
+            ): f
+            for f in resolved
+        }
+        for fid in fids:
+            row = cited_rows[fid]
+            dims = _dims(row["dims_json"])
+            day = known_days.get(fid, canonical_end(ends, iso_date(row["period_end"]) or ""))
+            slot = (
+                str(row["metric_key"]),
+                day,
+                row["period_type"],
+                dims,
+                basis_lane(row["basis"]),
+                fx_lane(row["basis"], dims),
+            )
+            win = winners.get(slot)
+            if fid in rejected:
+                out[fid] = SlotState(fid, "rejected", win.fact_id if win else None)
+                continue
+            if fid not in known_days:
+                pub = _published_day(row)
+                if cutoff is not None and pub and pub > cutoff and row["status"] == "admitted":
+                    out[fid] = SlotState(fid, "not_yet_published", None)
+                else:
+                    out[fid] = SlotState(
+                        fid, "valid" if row["status"] == "admitted" else "superseded", None
+                    )
+            elif win is None:
+                out[fid] = SlotState(
+                    fid, "valid" if row["status"] == "admitted" else "superseded", None
+                )
+            elif win.fact_id == fid:
+                out[fid] = SlotState(fid, "valid", None)
+            elif _same_value(row, win):
+                out[fid] = SlotState(fid, "same_value_superseded", win.fact_id)
+            else:
+                out[fid] = SlotState(fid, "superseded", win.fact_id)
+    return out
+
+
 def _fact_id(row: sqlite3.Row) -> int | None:
     try:
         loaded: object = json.loads(row["payload_json"] or "{}")
@@ -637,7 +825,10 @@ def owner_decisions(
     rejected: dict[int, str] = {}
     for row in active_decisions(store, issuer_id):
         fact_id = _fact_id(row)
-        if fact_id is None or (as_of is not None and str(row["decided_at"] or "") > as_of):
+        decided = str(row["decided_at"] or "")
+        if fact_id is None or (
+            as_of is not None and (decided[:10] > as_of if len(as_of) == 10 else decided > as_of)
+        ):
             continue
         note = f"owner {row['action']} fd:{row['id']}: {row['rationale']}"
         (picked if row["action"] == "pick" else rejected)[fact_id] = note

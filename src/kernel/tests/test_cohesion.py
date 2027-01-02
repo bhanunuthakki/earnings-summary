@@ -843,10 +843,10 @@ def test_historical_already_printed_prebrief_downgraded_to_flag_without_next_q_s
         sha_salt="ro-c1-filter",
         created_at="2026-12-29T00:00:00+00:00",
     )
-    notes_ok = _research._latest_readout_notes(  # pyright: ignore[reportPrivateUsage]
-        store, issuer_id, dt.date(2026, 12, 29), {f"[f:{f_q3}]"}
+    notes_ok, carried_ok = _research._latest_readout_notes(  # pyright: ignore[reportPrivateUsage]
+        store, issuer_id, dt.date(2026, 12, 29)
     )
-    assert notes_ok is not None
+    assert notes_ok is not None and f_q3 in carried_ok
     assert "$478M" in notes_ok["excerpt"]
     assert "Thesis check held" in notes_ok["excerpt"] and "[t:" not in notes_ok["excerpt"]
     assert "[e:" not in notes_ok["excerpt"]
@@ -872,12 +872,12 @@ def test_historical_already_printed_prebrief_downgraded_to_flag_without_next_q_s
     c1_blocks = [f for f in rep_working_ok.blocks if f.id == "C1"]
     assert all("research_memo" not in " ".join(f.artifacts) for f in c1_blocks)
     assert any("post_earnings_readout" in " ".join(f.artifacts) for f in c1_blocks)
-    notes_past = _research._latest_readout_notes(  # pyright: ignore[reportPrivateUsage]
-        store, issuer_id, dt.date(2026, 12, 20), {f"[f:{f_q3}]"}
+    notes_past, _ = _research._latest_readout_notes(  # pyright: ignore[reportPrivateUsage]
+        store, issuer_id, dt.date(2026, 12, 20)
     )
     assert notes_past is not None and "Valid basis break" not in notes_past["excerpt"]
-    notes_none = _research._latest_readout_notes(  # pyright: ignore[reportPrivateUsage]
-        store, issuer_id, dt.date(2026, 10, 1), {f"[f:{f_q3}]"}
+    notes_none, _ = _research._latest_readout_notes(  # pyright: ignore[reportPrivateUsage]
+        store, issuer_id, dt.date(2026, 10, 1)
     )
     assert notes_none is None
 

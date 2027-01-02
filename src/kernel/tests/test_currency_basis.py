@@ -381,8 +381,14 @@ def test_every_size_a_token_can_have_passes_the_gate(store: KernelStore) -> None
     kinds = [("USD", "USD"), ("TWD", "TWD"), ("percent", None), ("ratio", None), ("bps", None)]
     kinds += [("count", None), ("x", None), ("USD/shares", "USD"), ("days", None)]
     for unit, currency in kinds:
-        ids = [_fact(store, sign * size, unit, currency) for size in sizes for sign in (1, -1)]
-        assert _refused(store, "\n".join(f"It was {{f:{i}}}." for i in ids)) == []
+        ids = [
+            _fact(store, sign * size, unit, currency, dims_json=json.dumps({"n": n}))
+            for n, (size, sign) in enumerate((s, sg) for s in sizes for sg in (1, -1))
+        ]
+        raw = "\n".join(f"It was {{f:{i}}}." for i in ids)
+        rendered, render_fails = artifacts.render_facts(store, raw)
+        assert render_fails == []
+        assert _refused(store, raw) == _refused(store, rendered) == []
 
 
 def test_each_token_of_a_range_keeps_its_own_scale(store: KernelStore) -> None:

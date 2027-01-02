@@ -907,6 +907,25 @@ def _attached(sentence: str, start: int, end: int, own: Collection[str]) -> set[
 # --- Figures the code writes ------------------------------------------------------------------
 
 _FACT_TOKEN = re.compile(r"\{f:([^{}\n]*)\}(?:\s?\[f:\1\])?")  # with the cite a writer may add
+_GATE_TOKEN = re.compile(r"\x00\[f:(\d+)\]")
+_WARPED_BEFORE = re.compile(
+    rf"(?:\d[.,]?|[{_SIGNS}]\s?|(?:^|[\s(\[/\u201c])(?:[+\-\u2013]|\u2212\s?)|"
+    rf"(?<![A-Za-z])(?:{_ISO_CURRENCIES})\s?)$"
+)
+_WARPED_AFTER = re.compile(
+    rf"^(?:[.,]?\d|\s?[{_SIGNS}]|[\s-]?(?:%|(?i:percent|percentage points?|pp|bps?|basis points|x|"
+    rf"thousand|million|billion|trillion|mm|mn|bn|tn)\b|(?i:[kmb])(?![A-Za-z0-9&/-])|"
+    rf"(?:{_ISO_CURRENCIES})(?![A-Za-z-])))"
+)
+
+
+def token_warped(before: str, after: str) -> bool:
+    """Whether surrounding text attaches a digit, unary sign, currency, scale, or unit to a token."""
+    b = before[-24:].replace("*", "").replace("_", "")
+    a = after[:24].replace("*", "").replace("_", "")
+    return bool(_WARPED_BEFORE.search(b) or _WARPED_AFTER.match(a))
+
+
 _WRITTEN = {  # unit -> what the value is multiplied by, and what follows the number
     **dict.fromkeys(("percent", "pct", "%"), (1.0, "%")),
     "ratio": (100.0, "%"),
@@ -967,12 +986,26 @@ def render_facts(
     store: KernelStore, body: str, *, issuer_id: int | None = None
 ) -> tuple[str, list[GateFailure]]:
     """``body`` with each ``{f:<id>}`` token written out from its fact, cite included, and the
-    tokens that cannot be, which stay as they are."""
+    tokens that cannot be, which stay as they are. Adjacent sign/currency/unit corruption fails."""
+    if "{f:" not in body:
+        return body, []
     named = {token for token in _FACT_TOKEN.findall(body) if token.isdecimal()}
     rows = {str(row["id"]): row for row in store.facts_by_id(sorted(map(int, named)))}
     shown: dict[str, str] = {}
     failures: list[GateFailure] = []
-    for sentence in sentences(body) if "{f:" in body else ():
+    for sentence in sentences(body):
+        if "{f:" not in sentence:
+            continue
+        for match in _FACT_TOKEN.finditer(sentence):
+            if token_warped(sentence[: match.start()], sentence[match.end() :]):
+                failures.append(
+                    GateFailure(
+                        match[0],
+                        sentence,
+                        "warped_fact_token",
+                        "do not add sign, currency, scale, or unit beside {f:<id>}",
+                    )
+                )
         for token in dict.fromkeys(_FACT_TOKEN.findall(sentence)):
             row, detail = rows.get(token), ""
             if row is None or row["value"] is None:
@@ -1098,6 +1131,7 @@ def check(
     require_case: bool = True,
     reported: Reported | None = None,
     issuer_id: int | None = None,
+    as_of: str | None = None,
 ) -> tuple[list[GateFailure], list[dict[str, object]]]:
     """Verify every figure in ``body``. Returns failures and the frozen citation list, each
     admitted estimate after the sources.
@@ -1110,6 +1144,7 @@ def check(
     yet; the sentence stating such a case must say they were not judged. A readout must
     state the case verdict (``require_case``); an Ask answer states it only when it cites it.
     ``issuer_id`` is the one issuer the text is about; without it, any issuer's facts may be cited.
+    ``as_of`` caps supersession checks at that publication date (for historical/pre-brief checks).
     """
     _, failures, citations = settled(
         store,
@@ -1120,6 +1155,7 @@ def check(
         require_case=require_case,
         reported=reported,
         issuer_id=issuer_id,
+        as_of=as_of,
     )
     return failures, citations
 
@@ -1134,9 +1170,24 @@ def settled(
     require_case: bool = True,
     reported: Reported | None = None,
     issuer_id: int | None = None,
+    as_of: str | None = None,
 ) -> tuple[str, list[GateFailure], list[dict[str, object]]]:
-    """``check``, with the text it is about: ``body`` with its fact tokens written out once."""
+    """``check``, with the text it is about: ``body`` with its fact tokens written out once.
+    When ``as_of`` is omitted, slot supersession is evaluated against the latest facts on file."""
+    raw_body = body
     body, failures = render_facts(store, body, issuer_id=issuer_id)
+    if "{f:" in raw_body:
+        failed_tokens = {f.figure for f in failures if f.reason != "warped_fact_token"}
+        gate_body = _FACT_TOKEN.sub(
+            lambda m: (
+                f"\x00[f:{m[1]}]"
+                if m[1].isdecimal() and f"{{f:{m[1]}}}" not in failed_tokens
+                else m[0]
+            ),
+            raw_body,
+        )
+    else:
+        gate_body = body
     for leak in hygiene_leaks(body, check_headings_and_tables=True, include_raw_f=False):
         failures.append(GateFailure(leak, "", "presentation_hygiene", leak))
     fact_ids = _ids(body, "f")
@@ -1153,6 +1204,7 @@ def settled(
     }
     dcf_runs = {i: _dcf_numbers(row) for i, row in series_rows.items() if row["kind"] == "dcf"}
     estimates: list[dict[str, object]] = []
+    admitted_fids: list[int] = []
     for fact_id in fact_ids:
         row = fact_rows.get(fact_id)
         if row is None:
@@ -1161,6 +1213,46 @@ def settled(
             failures.append(GateFailure(f"[f:{fact_id}]", "", foreign))
         elif row["status"] != "admitted":
             failures.append(GateFailure(f"[f:{fact_id}]", "", f"citation_{row['status']}"))
+        else:
+            admitted_fids.append(fact_id)
+    if admitted_fids:
+        states = facts.slot_state(store, admitted_fids, as_of=as_of)
+        sent_cites = [
+            {int(i) for k, i in _CITE.findall(sent) if k == "f" and i.isdigit()}
+            for sent, _, _ in _laned(gate_body)
+        ]
+        for fid in admitted_fids:
+            st = states.get(fid)
+            if st is None or st.status in {"valid", "same_value_superseded"}:
+                continue
+            if st.status == "not_yet_published":
+                failures.append(
+                    GateFailure(f"[f:{fid}]", "", "future_fact", f"filed after {as_of}")
+                )
+                continue
+            if st.status == "rejected":
+                rej_detail = (
+                    f"owner rejected; use [f:{st.replacement_id}]"
+                    if st.replacement_id is not None
+                    else "owner rejected"
+                )
+                failures.append(GateFailure(f"[f:{fid}]", "", "superseded_fact", rej_detail))
+                continue
+            # Allow citing a superseded fact ONLY when EVERY sentence citing it co-cites its
+            # replacement (e.g., "restated from [f:old] to [f:new]").
+            citing = [sc for sc in sent_cites if fid in sc]
+            if (
+                st.replacement_id is not None
+                and citing
+                and all(st.replacement_id in sc for sc in citing)
+            ):
+                continue
+            detail = (
+                f"superseded by [f:{st.replacement_id}]"
+                if st.replacement_id is not None
+                else "superseded"
+            )
+            failures.append(GateFailure(f"[f:{fid}]", "", "superseded_fact", detail))
     for series_id in _ids(body, "s"):
         if series_id not in series_rows:
             failures.append(GateFailure(f"[s:{series_id}]", "", "unknown_citation"))
@@ -1264,7 +1356,7 @@ def settled(
                 yield GateFailure(figure.text, sentence, CURRENCY_MISMATCH, told)
 
     stated_rules: set[str] = set()
-    for sentence, line, forward in _laned(body):
+    for sentence, line, forward in _laned(gate_body):
         cites = _CITE.findall(sentence)
         for kind, i in cites:
             if kind != "t" or not verdicts or i not in verdicts:
@@ -1314,11 +1406,34 @@ def settled(
                 )
             if reason:
                 failures.append(GateFailure(figure.text, sentence, reason))
+
+    def _restore(text: str) -> str:
+        if "\x00" not in text:
+            return text
+        return _GATE_TOKEN.sub(
+            lambda m: (
+                f"{amount_text(fact_rows[int(m[1])], float(fact_rows[int(m[1])]['value']))} [f:{m[1]}]"
+                if int(m[1]) in fact_rows and fact_rows[int(m[1])]["value"] is not None
+                else f"[f:{m[1]}]"
+            ),
+            text,
+        )
+
     for rule_id in rule_ids:
         if verdicts and rule_id in verdicts and rule_id not in stated_rules:
             failures.append(
                 GateFailure(f"[t:{rule_id}]", "", f"verdict_not_stated: {verdicts[rule_id]}")
             )
+    if "\x00" in gate_body:
+        failures = [
+            GateFailure(f.figure, _restore(f.sentence), f.reason, f.detail)
+            if "\x00" in f.sentence
+            else f
+            for f in failures
+        ]
+        for est in estimates:
+            if isinstance(est.get("sentence"), str) and "\x00" in str(est["sentence"]):
+                est["sentence"] = _restore(str(est["sentence"]))
     fact_citations: list[dict[str, object]] = [
         {
             "cite": f"[f:{i}]",
@@ -1413,6 +1528,7 @@ def save(
     prompt_version: str | None = None,
     thesis: Thesis | None = None,
     verdict_period: str | None = None,
+    as_of: str | None = None,
 ) -> SaveResult:
     """Gate and store an artifact of one issuer, which cites no other issuer's facts. Nothing is
     written when any figure fails. Rule cites are
@@ -1441,6 +1557,7 @@ def save(
         unported,
         reported=reported,
         issuer_id=issuer_id,
+        as_of=as_of,
     )
     if failures:
         return SaveResult(False, failures=failures, citations=citations)

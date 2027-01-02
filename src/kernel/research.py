@@ -13,7 +13,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, cast
 
@@ -620,14 +620,37 @@ def _working_dcf_scenarios(
     return out if ("lever_paths" in out or "key_inputs" in out) else None
 
 
-def _latest_readout_notes(
-    store: KernelStore, issuer_id: int, today: dt.date, valid_cites: set[str]
-) -> dict[str, Any] | None:
-    """Compact, C1-safe excerpt of the newest post-earnings readout on or before ``today``.
+def _safe_fold_token(text: str, rendered: str, fid: int) -> str:
+    """Replace exact ``rendered`` spans with ``{f:<fid>}`` only when boundaries are not warped."""
+    out: list[str] = []
+    pos = 0
+    step = len(rendered)
+    token = f"{{f:{fid}}}"
+    while (idx := text.find(rendered, pos)) != -1:
+        end = idx + step
+        out.append(text[pos:idx])
+        if artifacts.token_warped(text[:idx], text[end:]):
+            out.append(rendered)
+        else:
+            out.append(token)
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
 
-    Filters whole paragraphs (so hard-wrapped lines cannot leak an uncited figure), dropping any
-    paragraph containing ``[s:...]``, ``[t:...]``, ``[e:...]``, or foreign ``[f:...]``/``[p:...]``
-    cites not in ``valid_cites``, and truncates only at complete paragraph boundaries.
+
+def _latest_readout_notes(
+    store: KernelStore,
+    issuer_id: int,
+    today: dt.date,
+    allowed_pids: Collection[int] | None = None,
+) -> tuple[dict[str, Any] | None, list[int]]:
+    """Carry forward the newest post-earnings readout on or before ``today`` without dropping
+    paragraphs whose verified facts were outside ``research.evidence()``'s default window.
+
+    Returns ``(notes_dict, carried_fact_ids)``. Exact code-rendered ``amount_text [f:id]`` strings
+    are folded back to ``{f:id}`` so recited verified figures skip regex matching; any fact
+    superseded by a different value since the readout was written is flagged with its replacement
+    ID, and both valid carried IDs and replacement IDs are returned for inclusion in evidence.
     """
     cutoff = today.isoformat()
     eligible: list[Any] = []
@@ -639,25 +662,43 @@ def _latest_readout_notes(
         ):
             eligible.append(art)
     if not eligible:
-        return None
+        return None, []
     art = max(eligible, key=lambda r: (str(r["period_end"] or "")[:10], int(r["id"])))
     body = str(art["body_md"])
     cut_match = re.search(r"(?m)^#{1,3}\s+(?:Valuation|Drivers)\b", body)
     head = body[: cut_match.start()] if cut_match else body
     series_cite = re.compile(r"\[[^\]]*\bs:[^\]]*\]")
     strip_te = re.compile(r"\s*\[[^\]]*\b(?:t|e):[^\]]*\]")
+    all_fids = sorted(
+        {int(m) for grp in re.findall(r"\[[^\]]*\]", head) for m in re.findall(r"\bf:(\d+)\b", grp)}
+    )
+    all_pids = sorted(
+        {int(m) for grp in re.findall(r"\[[^\]]*\]", head) for m in re.findall(r"\bp:(\d+)\b", grp)}
+    )
+    fact_rows = {int(r["id"]): r for r in store.facts_by_id(all_fids)}
+    states = facts.slot_state(store, all_fids, as_of=cutoff) if all_fids else {}
+    if allowed_pids is not None:
+        valid_pids: set[int] = set(allowed_pids)
+    else:
+        valid_pids = store.issuer_passage_ids(issuer_id, all_pids)
     kept: list[str] = []
     total = 0
     for raw_para in re.split(r"\n\s*\n", head):
         para = raw_para.strip()
         if not para or series_cite.search(para):
             continue
-        cites = [
-            f"[{c}]"
-            for group in re.findall(r"\[[^\]]*\]", para)
-            for c in re.findall(r"\b[fp]:\d+\b", group)
-        ]
-        if any(c not in valid_cites for c in cites):
+        groups = re.findall(r"\[[^\]]*\]", para)
+        para_fids = [int(m) for grp in groups for m in re.findall(r"\bf:(\d+)\b", grp)]
+        para_pids = [int(m) for grp in groups for m in re.findall(r"\bp:(\d+)\b", grp)]
+        if any(
+            (row := fact_rows.get(fid)) is None
+            or int(row["issuer_id"]) != issuer_id
+            or row["status"] != "admitted"
+            or (fid in states and states[fid].status in {"rejected", "not_yet_published"})
+            for fid in para_fids
+        ):
+            continue
+        if any(pid not in valid_pids for pid in para_pids):
             continue
         cleaned = strip_te.sub("", para).strip()
         if not cleaned:
@@ -667,15 +708,45 @@ def _latest_readout_notes(
         kept.append(cleaned)
         total += len(cleaned) + 2
     if not any(any(not ln.strip().startswith("#") for ln in p.splitlines()) for p in kept):
-        return None
-    return {
-        "period_end": str(art["period_end"] or "")[:10],
-        "note": (
-            "Context from the latest post-earnings readout (all cites verified in this bundle; "
-            "reconcile any disclosed basis break or milestone explicitly)."
-        ),
-        "excerpt": "\n\n".join(kept),
-    }
+        return None, []
+    excerpt = "\n\n".join(kept)
+    cited_fids = sorted(
+        {
+            int(m)
+            for grp in re.findall(r"\[[^\]]*\]", excerpt)
+            for m in re.findall(r"\bf:(\d+)\b", grp)
+        }
+    )
+    carried_ids: list[int] = []
+    for fid in cited_fids:
+        st = states.get(fid)
+        row = fact_rows.get(fid)
+        if st is None or row is None:
+            continue
+        if st.status in {"valid", "same_value_superseded"}:
+            carried_ids.append(fid)
+            if row["value"] is not None:
+                rendered = f"{artifacts.amount_text(row, float(row['value']))} [f:{fid}]"
+                excerpt = _safe_fold_token(excerpt, rendered, fid)
+        elif st.status == "superseded" and st.replacement_id is not None:
+            carried_ids.append(st.replacement_id)
+            excerpt = re.sub(
+                rf"(\[[^\]]*\bf:{fid}\b[^\]]*\])",
+                rf"\1 ([f:{fid}] superseded by {{f:{st.replacement_id}}})",
+                excerpt,
+            )
+    return (
+        {
+            "period_end": str(art["period_end"] or "")[:10],
+            "note": (
+                "Context carried from the latest verified post-earnings readout. Valid cited "
+                "figures are folded to {f:<id>} tokens (and included in financials) so they "
+                "re-cite cleanly without re-typing."
+            ),
+            "excerpt": excerpt,
+        },
+        sorted(set(carried_ids)),
+    )
 
 
 def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
@@ -768,9 +839,29 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
         }
         for f in given_facts
     ]
-    valid_cites = set(re.findall(r"\[[fp]:\d+\]", json.dumps(out, default=str)))
-    if ro_notes := _latest_readout_notes(store, issuer_id, today, valid_cites):
+    bundle_pids = {int(m) for m in re.findall(r"\[p:(\d+)\]", json.dumps(out, default=str))}
+    ro_notes, carried_ids = _latest_readout_notes(store, issuer_id, today, allowed_pids=bundle_pids)
+    if ro_notes is not None:
         out["latest_readout_notes"] = ro_notes
+        have_fids = {f.fact_id for f in given_facts}
+        extra_fids = [fid for fid in carried_ids if fid not in have_fids]
+        if extra_fids:
+            extra_rows = store.facts_by_id(extra_fids)
+            extra_ccy = calc.basis_currencies(store, extra_fids)
+            for row in extra_rows:
+                fid = int(row["id"])
+                out["financials"].append(
+                    {
+                        "cite": f"[f:{fid}]",
+                        "metric": row["metric_label"] or row["metric_key"],
+                        "period_end": facts.iso_date(row["period_end"]),
+                        "period_type": row["period_type"],
+                        "value": row["value"],
+                        "unit": row["unit"],
+                        "currency": extra_ccy.get(fid),
+                        "basis": row["basis"] or "unknown",
+                    }
+                )
     return out
 
 
