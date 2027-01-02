@@ -544,6 +544,7 @@ def _command(argv: list[str] | None) -> int:
             deck_writer=None  # membership only, as call_kpis
             if args.no_llm
             else llm.writer(store, "deck_notes"),
+            decision_grader=None if args.no_llm else decisions.live_grader(store),
             risk_source=None if args.no_sec else market.Yahoo(),
             root=args.root,
             cma_out=args.cma_out or args.db.with_name("book_cma.json"),
