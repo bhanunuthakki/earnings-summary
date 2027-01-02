@@ -837,6 +837,7 @@ def test_historical_already_printed_prebrief_downgraded_to_flag_without_next_q_s
         "2026-09-30",
         f"## What changed\n\nOur unapproved FV is $99 per share,\nwell above spot [s:{dcf_id}].\n\n"
         f"Foreign cite [f:999999] dropped.\n\n"
+        f"Thesis check held [t:rule1] with Q3 revenue $478M [f:{f_q3}] and forward bar 15% [e:scenario@FY2027].\n\n"
         f"Valid basis break: Q3 revenue $478M [f:{f_q3}].\n\n"
         f"## Valuation\n\nShould be excluded.",
         sha_salt="ro-c1-filter",
@@ -847,8 +848,30 @@ def test_historical_already_printed_prebrief_downgraded_to_flag_without_next_q_s
     )
     assert notes_ok is not None
     assert "$478M" in notes_ok["excerpt"]
+    assert "Thesis check held" in notes_ok["excerpt"] and "[t:" not in notes_ok["excerpt"]
+    assert "[e:" not in notes_ok["excerpt"]
     assert "$99" not in notes_ok["excerpt"] and "[s:" not in notes_ok["excerpt"]
     assert "999999" not in notes_ok["excerpt"] and "Should be excluded" not in notes_ok["excerpt"]
+
+    # Code-rendered working-model drivers block (fair value withheld) does not trigger C1,
+    # while any prose cite of the same ungraded DCF still hard-blocks C1.
+    from kernel import drivers as _drivers
+
+    _save_brief(
+        store,
+        "MBGT",
+        "research_memo",
+        "2026-09-30",
+        f"## Thesis\nClean prose without DCF cite.\n\n## Drivers\n{_drivers.WORKING_MODEL_HEADING}\n"
+        f"| Assumption | Owner Model Assumptions: near term |\n| --- | --- |\n"
+        f"| Revenue growth | 15.0% [s:{dcf_id}] |\n",
+        sha_salt="working-table-b-c1-ok",
+        created_at="2026-12-29T00:00:00+00:00",
+    )
+    rep_working_ok = cohesion.check_cohesion(store, "MBGT", on="2026-12-29")
+    c1_blocks = [f for f in rep_working_ok.blocks if f.id == "C1"]
+    assert all("research_memo" not in " ".join(f.artifacts) for f in c1_blocks)
+    assert any("post_earnings_readout" in " ".join(f.artifacts) for f in c1_blocks)
     notes_past = _research._latest_readout_notes(  # pyright: ignore[reportPrivateUsage]
         store, issuer_id, dt.date(2026, 12, 20), {f"[f:{f_q3}]"}
     )

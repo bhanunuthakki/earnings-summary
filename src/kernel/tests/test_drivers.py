@@ -856,9 +856,20 @@ def _clear_driver(store: KernelStore, run: sqlite3.Row) -> None:
     )
 
 
-def test_ungraded_driver_dcf_is_withheld_from_owner_model(store: KernelStore) -> None:
-    dcf.save(store, "ACME", "driver:acv", synthetic.ACV, on="2026-11-19", source={"kind": "test"})
+def test_ungraded_driver_dcf_is_withheld_from_owner_model_but_renders_working_paths(
+    store: KernelStore,
+) -> None:
+    run = dcf.save(
+        store, "ACME", "driver:acv", synthetic.ACV, on="2026-11-19", source={"kind": "test"}
+    )
     assert drivers.owner_model(store, "ACME") is None
+    working = drivers.owner_model(store, "ACME", include_working=True)
+    assert working is not None and working.working is True and working.values == {}
+    table = drivers.section(store, "ACME", ENDS, as_of=dt.date(2026, 11, 19))
+    assert drivers.WORKING_MODEL_HEADING in table
+    assert "Fair value per share" not in table
+    assert f"[s:{run['id']}]" in table
+    assert artifacts.check(store, table, thesis.get("ACME"), require_case=False)[0] == []
 
 
 def test_a_driver_model_shows_its_rate_multiple_and_implied_growth(store: KernelStore) -> None:

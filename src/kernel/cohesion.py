@@ -311,6 +311,18 @@ def _mixed_fact_families(
 # --- Tier-1 checks (C1-C6, C10) --------------------------------------------------------------
 
 
+def _strip_working_model_section(body: str) -> str:
+    """Remove only the code-rendered working-model operating-drivers section (fair value
+    withheld) so C1 still hard-blocks any ungraded DCF citation in prose or approved tables."""
+    from kernel import drivers as _drivers
+
+    marker = _drivers.WORKING_MODEL_HEADING
+    if marker not in body:
+        return body
+    pattern = re.compile(rf"(?m)^{re.escape(marker)}[ \t]*$.*?(?=^#{{1,3}}\s|\Z)", re.DOTALL)
+    return pattern.sub("", body)
+
+
 def _check_c1_ungraded_dcf(
     store: KernelStore,
     ticker: str,
@@ -318,7 +330,9 @@ def _check_c1_ungraded_dcf(
     series_map: Mapping[int, sqlite3.Row],
     cite_meta_by_art: Mapping[int, dict[int, dict[str, Any]]],
 ) -> list[CohesionFinding]:
-    """C1 (block): Ungraded/not-cleared DCF run cited in current brief prose or citations."""
+    """C1 (block): Ungraded/not-cleared DCF run cited in current brief prose or citations.
+    Excludes code-rendered operating paths under ``drivers.WORKING_MODEL_HEADING`` (where fair
+    value per share is explicitly withheld)."""
     cleared_cache: dict[int, bool] = {}
 
     def run_cleared(sid: int) -> bool:
@@ -335,8 +349,16 @@ def _check_c1_ungraded_dcf(
     for art in briefs.values():
         aid = int(art["id"])
         direct, derived = _dcf_ids_in_artifact(art, series_map, cite_meta_by_art.get(aid, {}))
+        body = str(art["body_md"] or "")
+        body_outside_working = _strip_working_model_section(body)
+        has_working_block = body_outside_working != body
         ungraded = (
-            [sid for sid in direct if not run_cleared(sid)]
+            [
+                sid
+                for sid in direct
+                if not run_cleared(sid)
+                and (not has_working_block or f"[s:{sid}]" in body_outside_working)
+            ]
             if direct
             else (derived if derived and not dcf_judge.is_cleared(store, ticker) else [])
         )

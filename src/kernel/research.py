@@ -644,12 +644,13 @@ def _latest_readout_notes(
     body = str(art["body_md"])
     cut_match = re.search(r"(?m)^#{1,3}\s+(?:Valuation|Drivers)\b", body)
     head = body[: cut_match.start()] if cut_match else body
-    banned_cite = re.compile(r"\[[^\]]*\b(?:s|t|e):[^\]]*\]")
+    series_cite = re.compile(r"\[[^\]]*\bs:[^\]]*\]")
+    strip_te = re.compile(r"\s*\[[^\]]*\b(?:t|e):[^\]]*\]")
     kept: list[str] = []
     total = 0
     for raw_para in re.split(r"\n\s*\n", head):
         para = raw_para.strip()
-        if not para or banned_cite.search(para):
+        if not para or series_cite.search(para):
             continue
         cites = [
             f"[{c}]"
@@ -658,10 +659,13 @@ def _latest_readout_notes(
         ]
         if any(c not in valid_cites for c in cites):
             continue
-        if total + len(para) + 2 > 2_200:
+        cleaned = strip_te.sub("", para).strip()
+        if not cleaned:
+            continue
+        if total + len(cleaned) + 2 > 2_200:
             break
-        kept.append(para)
-        total += len(para) + 2
+        kept.append(cleaned)
+        total += len(cleaned) + 2
     if not any(any(not ln.strip().startswith("#") for ln in p.splitlines()) for p in kept):
         return None
     return {
