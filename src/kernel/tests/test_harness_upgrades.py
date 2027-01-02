@@ -900,7 +900,7 @@ def test_version_constants_bumped_for_gate_and_prompts() -> None:
     assert artifacts.GATE_VERSION == "gate-v23"
     assert loop.PROMPT_VERSION == "kernel-loop-readout@18"
     assert loop.DECK_PROMPT_VERSION == "kernel-loop-readout@19"
-    assert prebrief.PROMPT_VERSION == "kernel-prebrief@10"
+    assert prebrief.PROMPT_VERSION == "kernel-prebrief@11"
     assert research.PROMPT_VERSION == "kernel-research@13"
     readout_skill = loop.skill("readout")
     assert "never invent a numeric cutoff" in readout_skill

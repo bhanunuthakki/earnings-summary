@@ -19,20 +19,23 @@ Include: earnings-summary-investing/references/research-bar.md
 - `print`: the quarter the print reports (`period_end`), the expected print date (last
   year's same-quarter SEC acceptance + 364 days; an estimate, so call it "expected") and
   the last judged quarter (`last_period`).
+- `calendar`: fiscal year-end month, reporting cadence, latest reported quarter and fiscal
+  year, current fiscal year, YTD actual quarters, and remaining stub quarters.
 - `facts` and `history`: the last judged quarter, the quarter before, a year earlier, and
   six quarters of KPIs. Every figure you use has its `cite`.
 - `rules` and `case`: each break rule with its threshold and the code verdict of the last
   judged quarter, with `[t:<rule_id>]`. Report verdicts; do not re-judge them.
-- `last_readout`: its "What to verify next quarter" and "What management said". Their
-  cite tokens are valid; reuse them for any figure you repeat.
-- `guidance_passages`: management guidance and outlook. A guided number is management's
-  claim; mark it so.
+- `standing_guidance`: active management guidance for the coming quarter and forward
+  periods, typed by `accounting_basis` and `fx_basis` with `quote` and `cite` (`[f:<id>]`
+  or `[p:<id>]`). A guided number is management's claim; mark it so and note its basis.
 - `open_claims`: what management said earlier about the coming quarter (guidance and
   commitments, each with its quote and cite). Each is a number to check at the print.
 - `owner_open_items`: the owner's open watch items and questions. They hold no data.
-- `consensus`: the third-party consensus EPS and revenue for the quarter that prints, with
-  `[s:<id>]` cites. Call each one a consensus estimate (its publisher, as of its date), never
-  a company figure, and use it as the beat-or-miss bar in "Numbers to check".
+- `consensus` and `annual_consensus`: dated third-party consensus EPS and revenue for the
+  quarter that prints (`consensus`) and forward fiscal years (`annual_consensus`, with a
+  `basis_note` on Non-GAAP vs. GAAP EPS), each with `[s:<id>]` cites. Call each one a
+  consensus estimate (its publisher, as of its date), never a company figure, and use
+  quarterly `consensus` as the beat-or-miss bar in "Numbers to check".
 - `call_tone`: the same speakers' passages from the last two calls on the topics that
   matter. Say in one or two sentences what changed in tone (more or less confident, new
   hedges, dropped topics), quoting short phrases with their cites. Tone is inference: say so.
@@ -63,8 +66,9 @@ Include: earnings-summary-investing/references/research-bar.md
 
 - **What is priced in ahead of the print:** establish the multi-quarter operational
   baseline leading into the coming print — connecting the trend shown in the code-appended
-  `## Drivers` table to management's `open_claims` guidance and dated `consensus`
-  (`[s:<id>]`, or state the missing consensus gap once). Cite the dated `valuation` rows
+  `## Drivers` table to management's `standing_guidance` / `open_claims` and dated
+  `consensus` / `annual_consensus` (`[s:<id>]`, or state the missing consensus gap once).
+  Cite the dated `valuation` rows
   (`[s:<id>]`, including `price`, multiples, `dcf`, `dcf_upside`, and `dcf_implied_*`
   reverse-DCF levers when available) to state as `Inference:` what the stock price assumes
   both for this quarter and over a multi-year horizon, separating one-quarter timing or FX
@@ -84,10 +88,11 @@ Include: earnings-summary-investing/references/research-bar.md
   `cannot be judged`. Example: "In Q3 the ads-growth rule was on watch
   [t:amzn_ads_growth_below_18]." A rule judged excluding one-time items also needs that
   verdict, cited `[t:<rule_id>@ex_items]`.
-- **Say-do track record and call traps:** audit management's prior guidance credibility,
-  subtle speaker wording drift across recent calls from `call_tone` (marked as inference,
-  quoting short cited phrases), GAAP versus non-GAAP exclusions and one-offs, narrowed or
-  disappearing disclosures, `owner_open_items`, and `last_readout`'s verification items.
+- **Say-do track record and call traps:** audit management's prior guidance credibility
+  across `standing_guidance` and `open_claims`, subtle speaker wording drift across recent
+  calls from `call_tone` (marked as inference, quoting short cited phrases), GAAP versus
+  non-GAAP exclusions and one-offs, narrowed or disappearing disclosures, and
+  `owner_open_items`.
 - **Asymmetry, candor, and post-print triggers:** candidly name the one or two assumptions
   that remain genuinely low-confidence ahead of the print. Map bounded multi-year
   compounding asymmetry — citing `dcf_bear`, `dcf`, `dcf_bull`, `owner_dcf` WACC/values, and
