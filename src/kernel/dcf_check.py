@@ -979,6 +979,30 @@ def _check_credit_stub(
     return []
 
 
+def _check_math(ticker: str, engine: str, detail: Mapping[str, Any], value: float) -> list[Finding]:
+    """The checks that read a run's own numbers and notes and nothing from the store."""
+    inputs = cast(Mapping[str, Any], detail.get("inputs") or {})
+    outputs = cast(Mapping[str, Any], detail.get("outputs") or {})
+    hist = cast(Mapping[str, Any], detail.get("history") or {})
+    return _check_bridge(
+        engine,
+        inputs,
+        outputs,
+        cast(Mapping[str, Any], detail.get("scenarios") or {}),
+        cast(Mapping[str, Any], detail.get("source") or {}),
+        value,
+        str(hist.get("currency") or issuers.currency(ticker)).upper(),
+    ) + _check_wacc_and_exit(engine, inputs, outputs)
+
+
+def preview_flags(ticker: str, engine: str, preview: Mapping[str, Any]) -> list[Finding]:
+    """The W5-W8 flags ``check_run`` would give a preview if it were saved with its ``source``."""
+    value = float(cast(Mapping[str, Any], preview["outputs"])["value_per_share"])
+    return [
+        f for f in _check_math(ticker, engine, preview, value) if f.id in ("W5", "W6", "W7", "W8")
+    ]
+
+
 def check_run(store: KernelStore, row: sqlite3.Row, *, on: str | None = None) -> Report:
     """Run-native deterministic gate (lean checks directly on a stored DCF run)."""
     del on
@@ -986,17 +1010,8 @@ def check_run(store: KernelStore, row: sqlite3.Row, *, on: str | None = None) ->
     engine = str(detail.get("engine") or "")
     inputs = cast(dict[str, Any], detail.get("inputs") or {})
     outputs = cast(dict[str, Any], detail.get("outputs") or {})
-    scenarios = cast(dict[str, Any], detail.get("scenarios") or {})
-    source = cast(dict[str, Any], detail.get("source") or {})
-    stored_value = float(row["value"])
     ticker = str(row["ticker"])
-    hist = cast(Mapping[str, Any], detail.get("history") or {})
-    reporting_currency = str(hist.get("currency") or issuers.currency(ticker)).upper()
-    findings: list[Finding] = []
-    findings += _check_bridge(
-        engine, inputs, outputs, scenarios, source, stored_value, reporting_currency
-    )
-    findings += _check_wacc_and_exit(engine, inputs, outputs)
+    findings = _check_math(ticker, engine, detail, float(row["value"]))
     findings += _check_credit_sleeve(engine, inputs, outputs)
     findings += _check_credit_stub(engine, inputs, outputs)
     findings += _check_history(store, ticker, engine, detail)

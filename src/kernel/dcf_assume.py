@@ -32,6 +32,7 @@ from kernel import (
     commitments,
     dcf,
     dcf_archetypes,
+    dcf_check,
     dcf_diagnostics,
     dcf_drivers,
     dcf_history,
@@ -214,6 +215,23 @@ def _moved(inputs: Mapping[str, Any], sign: int) -> dict[str, float]:
     }
 
 
+def _with_basis(
+    why: Mapping[str, dict[str, Any]], inputs: Mapping[str, Any], changes: Mapping[str, str]
+) -> dict[str, dict[str, Any]]:
+    """The records, a GAAP run's two margins with the basis the run stores: the pass argues for a
+    margin before stock compensation, which is not the number saved."""
+    out = dict(why)
+    if inputs.get("margin_basis") != "gaap":
+        return out
+    after = {**inputs, **{m: float(changes[m]) for m in _MARGINS if m in changes}}
+    for margin in _MARGINS.keys() & out.keys():
+        out[margin] = out[margin] | {
+            "basis_note": f"The run stores a GAAP margin of {after[margin]:.1%}, after stock "
+            f"compensation. Before it, the margin is {_moved(after, 1)[margin]:.1%}."
+        }
+    return out
+
+
 def _owner_lines(held: Mapping[str, Any], reasons: Mapping[str, Any]) -> list[str]:
     return [
         f"owner override (keep it): {key} = {value}"
@@ -316,46 +334,99 @@ def _near_end(left: str, right: dt.date) -> bool:
     return abs((dt.date.fromisoformat(left[:10]) - right).days) <= dcf_readiness.SAME_END_DAYS
 
 
-def _consensus_basis(store: KernelStore, ticker: str, end: dt.date, on: str) -> str:
-    annual = market.current_consensus(store, ticker, "eps", on)
-    quarterly = market.current_consensus(store, ticker, "eps_q", on)
-    fy = next((row for day, row in annual.items() if day > on and _near_end(day, end)), None)
-    q4 = next((row for day, row in quarterly.items() if day > on and _near_end(day, end)), None)
-    if fy is None or q4 is None:
-        return ""
-    q3_end = dcf_history.spans(end)[dcf_history.THIS_YEAR + 2].end
-    found = facts.get(store, ticker, [_EPS, _NET_INCOME, _DILUTED]).facts
-    ytd = {
-        f.metric_key: f
-        for f in sorted(found, key=lambda f: f.period_end)
+def _nine_months(
+    store: KernelStore, ticker: str, metric: str, end: dt.date, on: str
+) -> tuple[list[facts.ResolvedFact], list[facts.ResolvedFact]]:
+    """The GAAP facts for the first nine months of the year to ``end``: the one that spans them,
+    and the three standalone quarters (none unless all three are on file)."""
+    found = [
+        f
+        for f in facts.get(store, ticker, [metric]).facts
         if f.dims == "{}"
         and f.value is not None
         and f.period_end <= on
-        and f.period_type in ("9M", "YTD")
         and f.basis.lower() not in ("adjusted", "non_gaap", "non-gaap")
-        and _near_end(f.period_end, q3_end)
-    }
-    eps_fact, ni, shares = (ytd.get(k) for k in (_EPS, _NET_INCOME, _DILUTED))
-    stated = eps_fact or ni
-    if stated is None:
+    ]
+    periods = dcf_history.spans(end)
+    ends = [periods[dcf_history.THIS_YEAR + q].end for q in range(3)]
+    whole = [
+        f for f in found if f.period_type in ("9M", "YTD") and _near_end(f.period_end, ends[2])
+    ]
+    quarters = [
+        max(near, key=lambda f: f.period_end)
+        for q, day in enumerate(ends, 1)
+        if (
+            near := [
+                f for f in found if f.period_type in (f"Q{q}", "Q") and _near_end(f.period_end, day)
+            ]
+        )
+    ]
+    return (
+        [max(whole, key=lambda f: f.period_end)] if whole else [],
+        quarters if len(quarters) == 3 else [],
+    )
+
+
+def _diluted_millions(
+    store: KernelStore, ticker: str, inputs: Mapping[str, Any], end: dt.date, on: str
+) -> tuple[float, str] | None:
+    """Diluted shares over the nine months and their cite: reported, else the model's own."""
+    whole, quarters = _nine_months(store, ticker, _DILUTED, end, on)
+    if held := whole or quarters:
+        # Share counts are stored in shares; explicitly scaled counts use the normal unit scale.
+        counts = [
+            float(f.value or 0.0) / 1e6
+            if f.unit in ("shares", "count", None)
+            else dcf_history.scale_millions(f)
+            for f in held
+        ]
+        label = "diluted shares" if whole else "average diluted shares"
+        count, cite = sum(counts) / len(counts), f"{label} {' '.join(f.cite for f in held)}"
+    else:
+        count = next(
+            (
+                n
+                for key in ("first_year_diluted_m", "shares_m", "diluted_shares_m")
+                if (n := _number(inputs.get(key)))
+            ),
+            0.0,
+        )
+        cite = f"model diluted shares {count:,.15g}m"
+    return (count, cite) if count > 0 else None
+
+
+def _consensus_basis(
+    store: KernelStore, ticker: str, inputs: Mapping[str, Any], end: dt.date, on: str
+) -> str:
+    """Whether the consensus EPS of the year to ``end``, which is not printed yet though ``on`` may
+    be past it, is on the GAAP basis of the nine months reported plus the Q4 estimate."""
+    annual = market.current_consensus(store, ticker, "eps", on)
+    quarterly = market.current_consensus(store, ticker, "eps_q", on)
+    fy = next((row for day, row in annual.items() if _near_end(day, end)), None)
+    q4 = next((row for day, row in quarterly.items() if _near_end(day, end)), None)
+    if fy is None or q4 is None:
         return ""
-    currencies = {str(c) for c in (stated.currency, fy["currency"], q4["currency"]) if c}
+    eps_9m, eps_q = _nine_months(store, ticker, _EPS, end, on)
+    ni_9m, ni_q = _nine_months(store, ticker, _NET_INCOME, end, on)
+    began = (end - dt.timedelta(days=371)).isoformat()  # a 53-week year
+    if any(day > began for day, _ in market.splits(store, ticker)):
+        eps_q = []  # quarters before and after a split do not add
+    stated = eps_9m or ni_9m or eps_q or ni_q
+    if not stated:
+        return ""
+    currencies = {
+        str(c) for c in (*(f.currency for f in stated), fy["currency"], q4["currency"]) if c
+    }
     if len(currencies) > 1:
         return ""
-    cite = stated.cite
-    eps = _number(stated.value)
-    if eps_fact is None:
-        if shares is None or not shares.value or shares.value < 0:
+    cite = " + ".join(f.cite for f in stated)
+    if stated is eps_9m or stated is eps_q:
+        eps = sum(float(f.value or 0.0) for f in stated)
+    else:
+        if (shares := _diluted_millions(store, ticker, inputs, end, on)) is None:
             return ""
-        # Share counts are stored in shares; explicitly scaled counts use the normal unit scale.
-        share_count = (
-            shares.value / 1e6
-            if shares.unit in ("shares", "count", None)
-            else (dcf_history.scale_millions(shares))
-        )
-        eps = dcf_history.scale_millions(stated) / share_count
-        cite += f" / diluted shares {shares.cite}"
-    assert eps is not None
+        eps = sum(dcf_history.scale_millions(f) for f in stated) / shares[0]
+        cite += f" / {shares[1]}"
     q4_eps, fy_eps = float(q4["value"]), float(fy["value"])
     implied = eps + q4_eps
     gap = _relative(implied, fy_eps)
@@ -592,9 +663,15 @@ class _Evidence:
     peers: tuple[_Peer, ...]
 
 
-def _evidence(store: KernelStore, ticker: str, end: dt.date, on: str) -> _Evidence:
+def _evidence(
+    store: KernelStore,
+    ticker: str,
+    end: dt.date,
+    on: str,
+    inputs: Mapping[str, Any] | None = None,
+) -> _Evidence:
     return _Evidence(
-        _consensus_basis(store, ticker, end, on),
+        _consensus_basis(store, ticker, inputs or {}, end, on),
         _guidance_ranges(store, ticker, on),
         _peers(store, ticker, on),
     )
@@ -618,7 +695,7 @@ def context(
     the owner's overrides, and the current inputs."""
     lines, closed = _reported(store, ticker, on)
     end = dcf_history.first_forecast_end(inputs, on)
-    evidence = evidence or _evidence(store, ticker, end, on)
+    evidence = evidence or _evidence(store, ticker, end, on, inputs)
     lines += _stated(store, ticker, closed, on, evidence.guidance)
     if evidence.consensus_basis:
         lines.append(evidence.consensus_basis)
@@ -649,7 +726,8 @@ def context(
         lines += _carried_source_lines(source, hide_price=hide_price)
     if spec is None and inputs.get("margin_basis") == "gaap":
         lines.append(
-            "Stored FCFF margin basis: GAAP. Proposal margin levers below are pre-conversion ex-SBC."
+            "Stored FCFF margin basis: GAAP. The margins in the current inputs below are shown "
+            "before stock compensation, the basis to propose on; code stores yours as GAAP."
         )
         inputs = {**inputs, **_moved(inputs, 1)}  # the pass works before stock compensation
     stored = cast(list[dict[str, Any]], (source or {}).get("overrides") or [])
@@ -775,8 +853,9 @@ def _asked(title: str, basis: str, text: str, shape: str) -> str:
     )
 
 
-def prompt(ticker: str, text: str, names: list[str]) -> str:
-    """The FCFF task. Its margins are always before stock compensation, whatever the run's basis."""
+def prompt(ticker: str, text: str, names: list[str], *, gaap: bool = False) -> str:
+    """The FCFF task. Its margins are always before stock compensation, whatever the run's basis.
+    A ``gaap`` run stores them after it, so its prose must call them that."""
     segs = ", ".join(f'"{s}": {{"near_term_growth": 0.10, "terminal_growth": 0.03}}' for s in names)
     needed = ", ".join(f'"segments.{s}.near_term_growth"' for s in names)
     record = _RECORD % (
@@ -788,6 +867,12 @@ the ex-SBC operating margin below, never from GAAP operating income over revenue
 subtracts stock compensation itself, from each year's cash flow and from the terminal EBIT and \
 EBITDA, so a GAAP margin would charge it twice. Converge capex toward maintenance (capex/D&A near \
 1.0x) by the terminal year."""
+    if gaap:
+        basis += """ This run stores its margins as GAAP: code takes the run's stock compensation \
+rates away from the two margins you return, and the model then subtracts no more. So the JSON \
+margins are before stock compensation, but the saved model's margins are GAAP. In the prose and \
+the records, call the model's margins GAAP, after stock compensation, and name the other basis \
+each time you discuss a margin before it."""
     shape = f"""Give one record in "assumption_records" for each of these fields: {needed}, \
 "near_term_op_margin", "terminal_op_margin", and "exit_multiple" (exit-multiple method) or \
 "terminal_growth_g" (perpetuity). You may add records for the other fields. The model has one \
@@ -1468,6 +1553,7 @@ def _review_prompt(
     diagnostics: Mapping[str, Any],
     review_flags: Sequence[str],
     evidence: _Evidence,
+    check_flags: Sequence[dcf_check.Finding] = (),
 ) -> str:
     """Pass 2 prompt: inspect computed preview diagnostics, optionally apply ONE consistency
     revision (never solving backward to market price), and write final prose, records, and
@@ -1480,6 +1566,18 @@ def _review_prompt(
         notes.append(
             "- Advisory: when you compare EPS or a P/E with consensus, use this basis: "
             f"{evidence.consensus_basis}.\n"
+        )
+    if check_flags:
+        notes.append(
+            "- The checks on the saved run would flag the Pass 1 draft as listed here. Resolve each "
+            'one with a lever fix, or disclose it in "reasoning" and say why it stands. Leave '
+            "the check codes out of the text.\n"
+            + "".join(f"  - {f.id}: {f.words}.\n" for f in check_flags)
+        )
+    if any(f.id == "W8" for f in check_flags):
+        notes.append(
+            '  For W8, state the amount and the words "strategic investments" in one sentence, '
+            f"with the cite of the prior run that holds it, {diagnostics.get('prior_run_cite')}.\n"
         )
     return (
         f"You are completing Pass 2 (post-preview audit and final narrative) of the DCF assumption "
@@ -1839,7 +1937,7 @@ def propose(
     spec = None if engine == "fcff" else _spec(ticker, engine, inputs)
     issuer_id = store.issuer_id(ticker)
     end = dcf_history.first_forecast_end(inputs, on)
-    evidence = _evidence(store, ticker, end, on)
+    evidence = _evidence(store, ticker, end, on, inputs)
     text = context(
         store,
         ticker,
@@ -1853,7 +1951,7 @@ def propose(
         equity_m=_number(detail["outputs"].get("equity_value_m")),
     )
     asked = (
-        prompt(ticker, text, dcf.segments(inputs))
+        prompt(ticker, text, dcf.segments(inputs), gaap=inputs.get("margin_basis") == "gaap")
         if spec is None
         else driver_prompt(ticker, text, engine, spec)
     )
@@ -1971,7 +2069,19 @@ def propose(
             )
         else:
             diagnostics, review_flags = _diagnose()
-            pass2_prompt = _review_prompt(ticker, asked, got, diagnostics, review_flags, evidence)
+            drafted = {
+                **checks,
+                "reasons": sync_reasons
+                | dcf.reasons_kept(source, {**synced_changes, **changes}, fresh_pass=True),
+                "assumption_pass": {
+                    "prose": {k: got.get(k) for k in PROSE},
+                    "records": got.get("assumption_records"),
+                },
+            }
+            check_flags = dcf_check.preview_flags(ticker, engine, {**preview, "source": drafted})
+            pass2_prompt = _review_prompt(
+                ticker, asked, got, diagnostics, review_flags, evidence, check_flags
+            )
             outcome2 = _ask(store, ticker, f"{PURPOSE}_review", pass2_prompt, complete)
             if isinstance(outcome2, llm.LLMError):
                 raise dcf.DcfError(f"assumption review pass failed: {outcome2.reason}")
@@ -1982,7 +2092,8 @@ def propose(
             got2 = _parse(outcome2.text)
             before_valued = dict(valued)
             before_changes = dict(changes)
-            before_flags = list(review_flags)
+            # no lever discloses an amount, so W8 alone is no reason to revise one
+            before_flags = [*review_flags, *(f.id for f in check_flags if f.id != "W8")]
             read, changes, conflicts, issues, preview, valued, checks = _evaluate(got2)
             revised_keys = sorted(
                 k
@@ -2260,6 +2371,7 @@ def propose(
                     )
             except dcf.DcfError:
                 pass
+    why = _with_basis(why, inputs, changes)
     if audit:
         audit["revision_reason"] = rendered_rev
     excluded_peers, advisories = _exclusions(store, got, issuer_id, evidence.guidance)
@@ -2414,6 +2526,8 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
         note: dict[str, Any] = {
             k: proposal.get(k) for k in ("why", "prose", "withheld", "model", "prompt_sha256")
         }
+        if why:
+            note["why"] = _with_basis(why, base_inputs, changes)
         if proposal.get("diagnostics"):
             note["diagnostics"] = proposal["diagnostics"]
         if is_full_proposal and covers(engine):

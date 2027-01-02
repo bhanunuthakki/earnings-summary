@@ -4,6 +4,7 @@ answer is synthetic: no test calls a model."""
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -11,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from kernel import dcf, dcf_archetypes, dcf_assume, dcf_drivers, llm, loop, reader
+from kernel import dcf, dcf_archetypes, dcf_assume, dcf_check, dcf_drivers, llm, loop, reader
 from kernel.store import KernelStore
 from kernel.tests import dcf_sheet_kit as kit
 from kernel.tests.dcf_synthetic import ACV, ACV_CORE, FCFF, PLATFORM
@@ -1069,6 +1070,96 @@ def test_consensus_eps_basis_matches_aligned_q4_and_fy(
         assert "FY consensus EPS 2 [s:" in line
 
 
+_PAST_YEAR_END = "2027-01-01"  # FY2026 is over and not printed yet
+
+
+def test_consensus_eps_basis_holds_between_the_year_end_and_its_print(tmp_path: Path) -> None:
+    store = _store(tmp_path, "NOW")
+    ytd = _add_fact(store, "NOW", "fin:eps_diluted", 1.4, unit="per_share")
+    q4 = _add_series(store, "consensus:NOW:eps_q:2026-12-31", "consensus", 0.6, end="2026-12-31")
+    text = dcf_assume.context(store, "NOW", DOLLARS, on=_PAST_YEAR_END, engine=ENGINE)
+    line = next(x for x in text.splitlines() if x.startswith("CONSENSUS EPS BASIS"))
+    assert "reconciles_to_GAAP (FY ending 2026-12-31)" in line
+    assert ytd in line and q4 in line and "implied FY GAAP EPS 2;" in line
+
+
+_QUARTERS = (("Q1", "2026-03-31"), ("Q2", "2026-06-30"), ("Q3", "2026-09-30"))
+
+
+def _add_quarters(
+    store: KernelStore, metric: str, values: tuple[float, ...], **more: Any
+) -> list[str]:
+    return [
+        _add_fact(store, "NOW", metric, v, period_type=kind, period_end=end, **more)
+        for v, (kind, end) in zip(values, _QUARTERS, strict=False)
+    ]
+
+
+def _year(store: KernelStore, q4: float, year: float) -> None:
+    for measure, value in (("eps_q", q4), ("eps", year)):
+        key = f"consensus:NOW:{measure}:2026-12-31"
+        _add_series(store, key, "consensus", value, end="2026-12-31")
+
+
+def test_consensus_eps_basis_adds_three_quarters_over_the_model_share_count(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path, "NOW")
+    _year(store, 2.39, 12.80)
+    inputs = DOLLARS | {"first_year_diluted_m": 10_943.0}
+    basis = dcf_assume._consensus_basis  # pyright: ignore[reportPrivateUsage]
+    year_end = dt.date(2026, 12, 31)
+
+    cites = _add_quarters(store, "fin:net_income", (30.3e9, 62.6e9), unit="USD")
+    assert basis(store, "NOW", inputs, year_end, _PAST_YEAR_END) == ""  # two are not nine months
+    cites.append(_add_fact(store, "NOW", "fin:net_income", 20.7e9, unit="USD", period_type="Q3"))
+    line = basis(store, "NOW", inputs, year_end, _PAST_YEAR_END)
+    assert "reconciles_to_GAAP" in line
+    assert f"{' + '.join(cites)} / model diluted shares 10,943m" in line
+    implied = float(line.partition("implied FY GAAP EPS ")[2].partition(";")[0])
+    assert implied == pytest.approx(113_600 / 10_943 + 2.39) and round(implied, 2) == 12.77
+
+    # reported share counts come before the model's own
+    shares = _add_quarters(
+        store, "fin:weighted_avg_shares_diluted", (10.9e9, 11.0e9, 11.1e9), unit="shares"
+    )
+    line = basis(store, "NOW", inputs, year_end, _PAST_YEAR_END)
+    assert f"average diluted shares {' '.join(shares)}" in line and "model diluted" not in line
+
+
+@pytest.mark.parametrize(
+    ("more", "split", "shown"),
+    [
+        ({}, False, True),
+        ({"currency": "CHF"}, False, False),
+        ({"basis": "non_gaap"}, False, False),
+        ({"dims_json": '{"segment": "Core"}'}, False, False),
+        ({}, True, False),  # earnings per share before and after a split do not add
+    ],
+)
+def test_only_like_gaap_quarters_are_added(
+    tmp_path: Path, more: dict[str, Any], split: bool, shown: bool
+) -> None:
+    store = _store(tmp_path, "NOW")
+    _year(store, 0.6, 2.0)
+    _add_quarters(store, "fin:eps_diluted", (0.4, 0.5), unit="per_share")
+    store.ensure_metrics([{"key": "fin:eps_diluted", "label": "EPS", "family": "financial"}])
+    last = {"document_id": 900, "metric_key": "fin:eps_diluted", "value": 0.51, "unit": "per_share"}
+    last |= {"issuer_id": store.issuer_id("NOW"), "kind": "reported", "status": "admitted"}
+    last |= {"period_end": "2026-09-30", "period_type": "Q3", "currency": "USD", "dims_json": "{}"}
+    store.insert_rows("facts", [last | more])
+    if split:
+        bar = {"series_key": "price:NOW", "ticker": "NOW", "kind": "price", "value": 30.0}
+        bar |= {"observed_on": "2026-08-03", "captured_at": "2026-08-03T01:00:00Z"}
+        bar |= {"currency": "USD", "publisher": "test", "detail_json": '{"split": 5}'}
+        store.add_series([bar])
+    store.commit()
+    line = dcf_assume._consensus_basis(  # pyright: ignore[reportPrivateUsage]
+        store, "NOW", DOLLARS, dt.date(2026, 12, 31), kit.ON
+    )
+    assert ("9M GAAP EPS 1.41 (" in line) is shown and bool(line) is shown
+
+
 def _guide(
     store: KernelStore,
     low: float,
@@ -1286,6 +1377,31 @@ def test_context_and_review_diagnostics_expose_strategic_investments_and_ytd_cfo
     assert "of base model equity value" in prompts[1].partition("Reference Pass 1 context")[0]
 
 
+def test_pass_2_resolves_or_discloses_what_the_checks_would_flag(tmp_path: Path) -> None:
+    store = kit.store_for(tmp_path, "NOW")
+    kit.evidence(store, "NOW")
+    inputs = DOLLARS | {"strategic_investments_m": 2434.0, "bear:exit_multiple": 40.0}
+    base = kit.saved(store, "NOW", ENGINE, inputs)
+    flat = {"bear__exit_multiple": 40.0}
+    first = _answer("NOW", _cite(store, "NOW"), **flat, base__expansion=[0.21, 0.19, 0.15, 0.11])
+    told = f"The value includes strategic investments of $2,434 million [s:{base['id']}]."
+    second = first | {"reasoning": told, "review_reasons": _EXPLAINED}
+    got, prompts = _review(store, first, second)
+    asked = prompts[1].partition("<pass1_proposal>")[0]
+    assert "W8: Strategic investments add 2,434m USD" in asked
+    assert "W6: Bear implied perpetual growth" in asked
+    assert f"the prior run that holds it, [s:{base['id']}]" in asked
+    assert "W8:" not in prompts[0] and "W6:" not in prompts[0]  # Pass 1 stays blind
+    assert got["record_issues"] == []
+    row = dcf_assume.save(store, "NOW", got, on=kit.ON)
+    flags = {f.id for f in dcf_check.check_run(store, row).flags}
+    assert "W8" not in flags and "W6" in flags
+
+    # a draft that already discloses the amount is not asked to do so again
+    _, prompts = _review(store, second, second | {"narrative": "Renewals carry the case."})
+    assert "W8:" not in prompts[1].partition("<pass1_proposal>")[0]
+
+
 def test_peers_not_discussed_are_an_advisory_and_never_block_a_save(tmp_path: Path) -> None:
     store = _store(tmp_path, "VEEV")
     _add_series(store, "valuation:ORCL:forward_pe", "valuation", 34.125, end="2028-05-31")
@@ -1421,6 +1537,8 @@ def test_factual_summary_matches_the_saved_run_and_the_owner_sees_it(tmp_path: P
         assert "Computed by the model" in page and "Live price $35.24: base " in page
         assert f"Prior run {prior['id']}: base ${prior['value']:,.2f}, changed by " in page
         assert saved["ranked_sensitivities"][0][1] in page
+    page = reader.company(store, "NOW", tmp_path)  # /c/NOW
+    assert "class='dcf-facts'" in page and "Lowest year-end cash" in page
     # the facts are those of the run that holds them: an owner's edit makes another run
     dcf.edit(store, "NOW", {"base:expansion:y1": "0.17"}, on=kit.ON, reason="Test")
     assert "Computed by the model" not in reader.dcf_panel(store, "NOW")
