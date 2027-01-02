@@ -437,7 +437,8 @@ def states(value: float, quote: str, source: str) -> bool:
 
 
 def _matches(figure: Figure, value: float) -> bool:
-    return abs(value - figure.value) <= figure.tolerance + 1e-9
+    eps = 1e-9 * max(1.0, abs(value), abs(figure.value))
+    return abs(value - figure.value) <= figure.tolerance + eps
 
 
 def _fact_supports(figure: Figure, row: sqlite3.Row, name: str = "metric_key") -> bool:
