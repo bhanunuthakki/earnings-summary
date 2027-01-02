@@ -518,7 +518,8 @@ def shift(engine: str, base: Mapping[str, Any], which: str, d: Mapping[str, Any]
         _add(i, tuple(f"seg:{s}:term" for s in names), gt)
         _add(i, ("near_op_margin",), mn)
         _add(i, ("terminal_op_margin",), mt)
-        _add(i, ("exit_multiple",), em)
+        if i.get("exit_multiple") is not None:
+            _add(i, ("exit_multiple",), em)
         if i.get("exit_multiple_y5") is not None:
             _add(i, ("exit_multiple_y5",), em)
         _add(i, ("terminal_growth_g",), tg)
@@ -743,7 +744,7 @@ def value_of(engine: str, i: Mapping[str, Any]) -> float | None:
         else:
             got = ENGINES[engine](i)["value_per_share"]
         got = float(got)
-    except (DcfError, ZeroDivisionError, OverflowError, ValueError):
+    except (DcfError, KeyError, ZeroDivisionError, OverflowError, ValueError):
         return None
     return got if math.isfinite(got) else None
 
@@ -852,6 +853,8 @@ def grid(engine: str, i: Inputs) -> dict[str, Any] | None:
         return dcf_drivers.grid(engine, i)
     if engine != "fcff":
         return None
+    if i.get("exit_multiple") is None:
+        return None
     wacc = fcff_wacc(i)
     steps = (-0.015, -0.01, -0.005, 0.0, 0.005, 0.01, 0.015)
     mults = [float(i["exit_multiple"]) + d for d in (-3, -2, -1, 0, 1, 2, 3)]
@@ -879,7 +882,7 @@ def monte_carlo(
     """The legacy workbook's live simulation, run on the full FCFF engine: normal draws on
     revenue growth (a parallel near/terminal shift), terminal margin, WACC and the exit
     multiple, clipped as the sheet clipped them. Seeded, so a stored run reproduces."""
-    if i.get("terminal_method") == "Perpetuity":
+    if i.get("terminal_method") == "Perpetuity" or i.get("exit_multiple") is None:
         return None
     rng, sd = random.Random(seed), {k: float(i.get(f"mc_sd:{k}", v)) for k, v in MC_SD.items()}
     names, wacc = segments(i), fcff_wacc(i)
@@ -2660,6 +2663,8 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
         shared_vals = shared_inputs("fcff", inputs, common["values"])
         if reported != "USD":
             shared_vals.pop("risk_free_rate", None)  # never overwrite non-USD r_f with US 10Y
+        elif "risk_free_rate" in shared_vals:
+            cites.pop("risk_free_rate", None)  # shared set overrides macro:us_10y cite
         inputs |= shared_vals
         held["shared"] = {"version": common["version"]}
     source = {
@@ -2885,19 +2890,16 @@ def edit(
                 store, ticker, engine, base, inputs, preview_like, spec, on
             )
             preview_like["diagnostics"] = fresh_diag
+            quote, comparable = dcf_assume._live_quote(  # pyright: ignore[reportPrivateUsage]
+                store, ticker, base, inputs, on
+            )
+            live = inputs.get("price") if quote is None else quote["value"]
+            preview_like["live_price"] = live if comparable else None
             fresh_summary = dcf_assume.build_factual_summary(preview_like, prior_run=base)
             if isinstance(merged_source.get("assumption_pass"), dict):
                 ap = dict(cast(dict[str, Any], merged_source["assumption_pass"]))
                 ap["diagnostics"] = fresh_diag
-                cur_base = cast(
-                    Mapping[str, Any],
-                    cast(Mapping[str, Any], ap.get("facts_summary") or {}).get("headline") or {},
-                ).get("base")
-                new_base = recomputed["outputs"]["value_per_share"]
-                stale_summary = not isinstance(cur_base, (int, float)) or abs(
-                    float(cur_base) - float(new_base)
-                ) > 1e-4 * max(1.0, abs(float(new_base)))
-                if stale_summary:
+                if "facts_summary" in ap or not fresh_pass:
                     ap["facts_summary"] = fresh_summary
                 merged_source["assumption_pass"] = ap
             else:

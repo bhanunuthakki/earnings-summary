@@ -29,7 +29,7 @@ _CASES = ("bear", "base", "bull")
 # Corporate-finance Damodaran checks (T1-T6, R1-R6, D1-D6, K1-K6, N1-N5, X1-X4) are returned in
 # full by ``check_run`` and enforced by the prerequisite gate (``dcf_judge``, ``dcf check``,
 # ``dcf_assume`` Pass 2, and ``dcf_workspace``) without preventing mid-edit or audit saves.
-SAVE_GATE_IDS: frozenset[str] = frozenset({"M1", "M2", "M3", "M4", "E1", "E2"})
+SAVE_GATE_IDS: frozenset[str] = frozenset({"M1", "M2", "M3", "M4", "E1", "E2", "S1"})
 
 
 def is_number(value: Any) -> TypeGuard[int | float]:
@@ -999,7 +999,10 @@ def _check_credit_stub(
 # --- Damodaran corporate-finance pillars (T1-T6, R1-R6, D1-D6, K1-K6, N1-N5, X1-X4) ----------
 
 _PRIMARY_CITE = re.compile(r"\[[fp]:(\d+)\]")
+# Currencies pegged to USD monetary policy (for D1 interest-rate match; NOT 1:1 FX parity).
 _USD_PEGGED = frozenset({"HKD", "AED", "SAR", "QAR"})
+# Currencies trading at 1:1 parity with USD (exempt from D3 fx_to_usd == 1.0 check).
+_USD_PARITY = frozenset({"USD", "PAN", "ECU", "BMD", "BSD", "PAB"})
 _CURRENCY_RF_BANDS: dict[str, tuple[float, float, float]] = {
     "USD": (0.025, 0.043, 0.065),
     "EUR": (0.012, 0.026, 0.048),
@@ -1053,18 +1056,23 @@ def _is_gordon_primary(engine: str, inputs: Mapping[str, Any]) -> bool:
     return engine in ("platform_fcfe", "bank_excess_return", "meli_sotp")
 
 
-def _gordon_g(engine: str, inputs: Mapping[str, Any]) -> float | None:
-    key_map = {
+def _gordon_g_key(engine: str) -> str:
+    if engine in dcf_drivers.ENGINES:
+        return "long_run_g"
+    return {
         "fcff": "terminal_growth_g",
         "platform_fcfe": "g_term",
         "bank_excess_return": "g_terminal",
         "meli_sotp": "credit_g_term",
-    }
+    }.get(engine, "terminal_growth_g")
+
+
+def _gordon_g(engine: str, inputs: Mapping[str, Any]) -> float | None:
     if engine in dcf_drivers.ENGINES:
         raw = inputs.get("long_run_g", dcf_terminal.LONG_RUN_G)
         return float(raw) if is_number(raw) else None
-    key = key_map.get(engine)
-    raw = inputs.get(key) if key else None
+    key = _gordon_g_key(engine)
+    raw = inputs.get(key)
     return float(raw) if is_number(raw) else None
 
 
@@ -1177,46 +1185,65 @@ def _check_terminal_pillar(
     rf: float | None = float(raw_rf) if is_number(raw_rf) else _macro_10y(store, rep_ccy, on)
     crp = max(0.0, float(inputs.get("country_risk_premium") or 0.0))
 
-    # T1: Perpetual growth ceiling (with low-rate 1.5% floor & EM CRP adjustment)
-    if rf is not None:
-        rf_floor = max(rf, 0.015)
-        rf_cap = rf_floor + crp
-        if _is_gordon_primary(engine, inputs):
-            g = _gordon_g(engine, inputs)
-            if is_number(g):
-                if (wacc is not None and g >= wacc - 0.005) or g > max(
-                    rf_floor + 0.005, 0.045
-                ) + crp:
+    # T1: Perpetual growth ceiling (always check g >= wacc/ke - 50bp even if r_f is absent;
+    # apply low-rate 1.5% floor & EM CRP adjustment consistently across block/escalate/flag)
+    rf_floor = max(rf, 0.015) if rf is not None else None
+    rf_cap = (rf_floor + crp) if rf_floor is not None else None
+    if _is_gordon_primary(engine, inputs):
+        g = _gordon_g(engine, inputs)
+        g_addr = (f"run:inputs:{_gordon_g_key(engine)}",)
+        if is_number(g):
+            if wacc is not None and g >= wacc - 0.005:
+                findings.append(
+                    Finding(
+                        "T1",
+                        "block",
+                        g_addr,
+                        f"Gordon perpetual growth {g:.2%} is within 50bp of discount rate {wacc:.2%}",
+                    )
+                )
+            elif rf_floor is not None and rf_cap is not None:
+                if g > max(rf_floor + 0.005, 0.045) + crp:
                     findings.append(
                         Finding(
                             "T1",
                             "block",
-                            ("run:inputs:terminal_growth_g",),
+                            g_addr,
                             f"Gordon perpetual growth {g:.2%} exceeds ceiling (r_f {rf:.2%}, WACC {wacc or 0.0:.2%})",
                         )
                     )
-                elif g > rf_floor + 0.0025 + crp:
+                elif g > rf_cap + 0.0025:
                     findings.append(
                         Finding(
                             "T1",
                             "escalate",
-                            ("run:inputs:terminal_growth_g",),
-                            f"Gordon perpetual growth {g:.2%} exceeds r_f + 25bp ({rf_floor + 0.0025 + crp:.2%})",
+                            g_addr,
+                            f"Gordon perpetual growth {g:.2%} exceeds r_f + CRP + 25bp ({rf_cap + 0.0025:.2%})",
                         )
                     )
-                elif g > rf_floor + crp:
+                elif g > rf_cap:
                     findings.append(
                         Finding(
                             "T1",
                             "flag",
-                            ("run:inputs:terminal_growth_g",),
-                            f"Gordon perpetual growth {g:.2%} slightly exceeds r_f ({rf_floor + crp:.2%})",
+                            g_addr,
+                            f"Gordon perpetual growth {g:.2%} slightly exceeds r_f + CRP ({rf_cap:.2%})",
                         )
                     )
-        else:
-            ig = _base_implied_g(outputs)
-            if is_number(ig):
-                if (wacc is not None and ig >= wacc - 0.005) or ig > rf_cap + 0.03:
+    else:
+        ig = _base_implied_g(outputs)
+        if is_number(ig):
+            if wacc is not None and ig >= wacc - 0.005:
+                findings.append(
+                    Finding(
+                        "T1",
+                        "block",
+                        ("run:exit:base:10",),
+                        f"Year-10 implied perpetual growth {ig:.2%} breaches discount rate {wacc:.2%}",
+                    )
+                )
+            elif rf_cap is not None:
+                if ig > rf_cap + 0.03:
                     findings.append(
                         Finding(
                             "T1",
@@ -1226,82 +1253,98 @@ def _check_terminal_pillar(
                             f"(r_f+CRP+300bp={rf_cap + 0.03:.2%}, WACC={wacc or 0.0:.2%})",
                         )
                     )
-                elif ig > rf_floor + 0.015:
+                elif ig > rf_cap + 0.015:
                     findings.append(
                         Finding(
                             "T1",
                             "escalate",
                             ("run:exit:base:10",),
-                            f"Year-10 implied perpetual growth {ig:.2%} exceeds r_f + 150bp "
-                            f"({rf_floor + 0.015:.2%})",
+                            f"Year-10 implied perpetual growth {ig:.2%} exceeds r_f + CRP + 150bp "
+                            f"({rf_cap + 0.015:.2%})",
                         )
                     )
-                elif ig > rf_floor:
+                elif ig > rf_cap:
                     findings.append(
                         Finding(
                             "T1",
                             "flag",
                             ("run:exit:base:10",),
-                            f"Year-10 implied perpetual growth {ig:.2%} exceeds r_f ({rf_floor:.2%})",
+                            f"Year-10 implied perpetual growth {ig:.2%} exceeds r_f + CRP ({rf_cap:.2%})",
                         )
                     )
 
     # T2: Fundamental Reinvestment Law (g = RR * RONIC)
+    # Note: driver:* mature Gordon TV analytically enforces RR = g / ronic via gordon_value(),
+    # whereas fcff Perpetuity directly capitalizes Year-10 FCF forever.
     y10 = _y10_nopat_fcf_da_rev(engine, inputs, rows)
     if y10 is not None:
         nopat_10, fcf_10, da_10, rev_10 = y10
         gordon = _is_gordon_primary(engine, inputs)
+        driver_mature = engine in dcf_drivers.ENGINES and gordon
         g_t2 = _gordon_g(engine, inputs) if gordon else _base_implied_g(outputs)
         if g_t2 is None and is_number(inputs.get("long_run_g")):
             g_t2 = float(inputs["long_run_g"])
         if nopat_10 > 0 and g_t2 is not None and g_t2 > 0.005:
-            reinv_10 = nopat_10 - fcf_10
-            rr_10 = reinv_10 / nopat_10
-            neg_wc = _has_negative_opening_wc(inputs)
-            asset_light = rev_10 > 0 and (da_10 / rev_10) < 0.02
-            rd_10 = float(rows[-1].get("research_development") or 0.0)
-            if (
-                rd_10 == 0.0
-                and rev_10 > 0
-                and is_number(inputs.get("base:research_development:y10"))
-            ):
-                rd_10 = rev_10 * float(inputs["base:research_development:y10"])
-            rd_soft = rd_10 > 0 and (reinv_10 + 0.30 * rd_10) > 0
-            soft_guard = (neg_wc or asset_light or rd_soft) and rr_10 > -0.10
-            if rr_10 <= 0.0:
-                sev = "escalate" if soft_guard else "block"
-                findings.append(
-                    Finding(
-                        "T2",
-                        sev,
-                        ("run:rows:y10",),
-                        f"Terminal reinvestment rate {rr_10:.1%} is non-positive while perpetual "
-                        f"growth is {g_t2:.2%} (FCF >= NOPAT violates g = RR * RONIC)",
+            if driver_mature:
+                # Analytical Gordon TV uses RR = g / ronic; verify RR sits in (0, 1).
+                ronic_m = float(inputs.get("ronic", dcf_terminal.RONIC))
+                if ronic_m <= 0.0 or (g_t2 / ronic_m) >= 1.0:
+                    findings.append(
+                        Finding(
+                            "T2",
+                            "block",
+                            ("run:inputs:ronic", "run:inputs:long_run_g"),
+                            f"Mature Gordon reinvestment rate g/RONIC ({g_t2:.2%}/{ronic_m:.1%}) must sit in (0%, 100%)",
+                        )
                     )
-                )
-            elif gordon:
-                imp_ronic = g_t2 / rr_10
-                if imp_ronic > 1.0:
+            else:
+                reinv_10 = nopat_10 - fcf_10
+                rr_10 = reinv_10 / nopat_10
+                neg_wc = _has_negative_opening_wc(inputs)
+                asset_light = rev_10 > 0 and (da_10 / rev_10) < 0.02
+                rd_10 = float(rows[-1].get("research_development") or 0.0)
+                if (
+                    rd_10 == 0.0
+                    and rev_10 > 0
+                    and is_number(inputs.get("base:research_development:y10"))
+                ):
+                    rd_10 = rev_10 * float(inputs["base:research_development:y10"])
+                rd_soft = rd_10 > 0 and (reinv_10 + 0.30 * rd_10) > 0
+                soft_guard = (neg_wc or asset_light or rd_soft) and rr_10 > -0.10
+                if rr_10 <= 0.0:
                     sev = "escalate" if soft_guard else "block"
                     findings.append(
                         Finding(
                             "T2",
                             sev,
                             ("run:rows:y10",),
-                            f"Gordon terminal growth {g_t2:.2%} with reinvestment rate {rr_10:.1%} "
-                            f"implies RONIC of {imp_ronic:.0%} (> 100%)",
+                            f"Terminal reinvestment rate {rr_10:.1%} is non-positive while perpetual "
+                            f"growth is {g_t2:.2%} (FCF >= NOPAT violates g = RR * RONIC)",
                         )
                     )
-                elif imp_ronic > 0.60:
-                    findings.append(
-                        Finding(
-                            "T2",
-                            "escalate",
-                            ("run:rows:y10",),
-                            f"Gordon terminal growth {g_t2:.2%} with reinvestment rate {rr_10:.1%} "
-                            f"implies RONIC of {imp_ronic:.0%} (> 60%)",
+                elif gordon:
+                    imp_ronic = g_t2 / rr_10
+                    if imp_ronic > 1.0:
+                        sev = "escalate" if soft_guard else "block"
+                        findings.append(
+                            Finding(
+                                "T2",
+                                sev,
+                                ("run:rows:y10",),
+                                f"Gordon terminal growth {g_t2:.2%} with reinvestment rate {rr_10:.1%} "
+                                f"implies RONIC of {imp_ronic:.0%} (> 100%)",
+                            )
                         )
-                    )
+                    elif imp_ronic > 0.60:
+                        findings.append(
+                            Finding(
+                                "T2",
+                                "escalate",
+                                ("run:rows:y10",),
+                                f"Gordon terminal growth {g_t2:.2%} with reinvestment rate {rr_10:.1%} "
+                                f"implies RONIC of {imp_ronic:.0%} (> 60%)",
+                            )
+                        )
 
     # T3: Steady-state CapEx >= D&A
     if y10 is not None and rows:
@@ -1731,7 +1774,11 @@ def _check_reinvestment_pillar(
         float(inputs["open:revenue_m"])
         if is_number(inputs.get("open:revenue_m"))
         else (
-            sum(float(inputs[f"seg:{s}:base"]) for s in dcf.segments(inputs))
+            sum(
+                float(inputs[f"seg:{s}:base"])
+                for s in dcf.segments(inputs)
+                if is_number(inputs.get(f"seg:{s}:base"))
+            )
             if engine == "fcff" and dcf.segments(inputs)
             else float(rows[0].get("revenue") or 0.0)
         )
@@ -1807,6 +1854,18 @@ def _check_reinvestment_pillar(
                     f"{acct}_pct ({float(pct_v):.2%}) cannot be negative",
                 )
             )
+        for yr in range(1, 11):
+            yr_v = inputs.get(f"{acct}_pct:{yr}")
+            if is_number(yr_v) and float(yr_v) < -1e-6:
+                findings.append(
+                    Finding(
+                        "R5",
+                        "block",
+                        (f"run:inputs:{acct}_pct:{yr}",),
+                        f"{acct}_pct:{yr} ({float(yr_v):.2%}) cannot be negative",
+                    )
+                )
+                break
         for idx, r in enumerate(rows):
             rv = r.get(acct)
             if is_number(rv) and float(rv) < -1e-6:
@@ -2024,13 +2083,13 @@ def _check_discount_pillar(
                         )
                     )
 
-    # D3: Market-value WACC weights & currency
+    # D3: Market-value WACC weights & currency (only 1:1 USD parity currencies exempt from fx == 1.0)
     if engine in dcf_drivers.ENGINES or engine in ("fcff", "bank_excess_return"):
         fx = inputs.get("fx_to_usd")
-        pegged_usd = quote_ccy == "USD" and rep_ccy in _USD_PEGGED
+        usd_parity = quote_ccy == "USD" and rep_ccy in _USD_PARITY
         if (
             rep_ccy != quote_ccy
-            and not pegged_usd
+            and not usd_parity
             and is_number(fx)
             and abs(float(fx) - 1.0) < 1e-6
         ):
@@ -2168,19 +2227,26 @@ def _check_discount_pillar(
                 )
             )
 
-    # D6: ADR ratio & FX verification
+    # D6: ADR ratio & FX verification (check omitted adr_ratio defaulting to 1.0 on USD-quoted ADRs)
     want_adr = issuers.adr_ratio(ticker)
-    if want_adr is not None and is_number(inputs.get("adr_ratio")):
-        got_adr = float(inputs["adr_ratio"])
-        if abs(got_adr - want_adr) > 1e-4 * max(1.0, want_adr):
-            findings.append(
-                Finding(
-                    "D6",
-                    "block",
-                    ("run:inputs:adr_ratio",),
-                    f"adr_ratio {got_adr:g} contradicts verified issuers.json ratio {want_adr:g}",
+    if want_adr is not None:
+        has_adr = is_number(inputs.get("adr_ratio"))
+        usd_adr_engine = (
+            quote_ccy == "USD"
+            and rep_ccy != "USD"
+            and (engine in dcf_drivers.ENGINES or engine in ("fcff", "bank_excess_return"))
+        )
+        if has_adr or usd_adr_engine:
+            got_adr = float(inputs["adr_ratio"]) if has_adr else 1.0
+            if abs(got_adr - want_adr) > 1e-4 * max(1.0, want_adr):
+                findings.append(
+                    Finding(
+                        "D6",
+                        "block",
+                        ("run:inputs:adr_ratio",),
+                        f"adr_ratio {got_adr:g} contradicts verified issuers.json ratio {want_adr:g}",
+                    )
                 )
-            )
     if (
         store is not None
         and rep_ccy != quote_ccy
@@ -2244,6 +2310,7 @@ def _check_capital_pillar(
     outputs: Mapping[str, Any],
     source: Mapping[str, Any],
     store: KernelStore | None,
+    rep_ccy: str,
     as_of: str,
 ) -> list[Finding]:
     """Pillar 4 (K1-K6): debt/leases, SBC consistency, shares/anti-dilution, strategic provenance, NCI/pref, R&D."""
@@ -2331,6 +2398,35 @@ def _check_capital_pillar(
                     f"total_debt_m ({model_debt:,.1f}m) omits {shortfall:,.1f}m ({shortfall / float(filed_debt):.1%}) of filing debt ({float(filed_debt):,.1f}m)",
                 )
             )
+
+    def _lease_total_m() -> float:
+        op_keys = [
+            "fin:operating_lease_liability",
+            "fin:operating_lease_liability_current",
+            "fin:operating_lease_liability_non_current",
+        ]
+        l_facts = [
+            f
+            for f in facts.get(store, ticker, op_keys, as_of=as_of).facts
+            if f.dims == "{}"
+            and f.value is not None
+            and f.period_end <= as_of
+            and (not f.currency or f.currency.upper() == rep_ccy)
+        ]
+        if not l_facts:
+            return 0.0
+        latest_le = max(f.period_end for f in l_facts)
+        at_le = {
+            f.metric_key: abs(dcf_history.scale_millions(f))
+            for f in l_facts
+            if f.period_end == latest_le
+        }
+        if "fin:operating_lease_liability" in at_le:
+            return at_le["fin:operating_lease_liability"]
+        return at_le.get("fin:operating_lease_liability_current", 0.0) + at_le.get(
+            "fin:operating_lease_liability_non_current", 0.0
+        )
+
     if engine in ("fcff", "onon_economic_fcff", *dcf_drivers.ENGINES):
         with contextlib.suppress(KeyError, ValueError, TypeError, dcf.DcfError):
             lease_msg = source.get("lease_check") or dcf.lease_check(
@@ -2338,63 +2434,28 @@ def _check_capital_pillar(
             )
             if lease_msg:
                 # Materiality guard: > max($10M, 2% EV)
-                op_keys = [
-                    "fin:operating_lease_liability",
-                    "fin:operating_lease_liability_current",
-                    "fin:operating_lease_liability_non_current",
-                ]
-                lease_facts = [
-                    f
-                    for f in facts.get(store, ticker, op_keys, as_of=as_of).facts
-                    if f.dims == "{}" and f.value is not None and f.period_end <= as_of
-                ]
-                lease_m = (
-                    max(abs(float(f.value or 0.0)) for f in lease_facts) / 1e6
-                    if lease_facts
-                    else 0.0
-                )
+                lease_m = _lease_total_m()
                 if lease_m == 0.0 or lease_m > max(10.0, 0.02 * ev):
                     findings.append(
                         Finding("K1", "escalate", ("run:inputs:total_debt_m",), str(lease_msg))
                     )
         # IFRS 16 operating lease omission check
         if bridge.get("lease_basis") == "in_debt" and is_number(inputs.get("total_debt_m")):
-            op_keys = [
-                "fin:operating_lease_liability",
-                "fin:operating_lease_liability_current",
-                "fin:operating_lease_liability_non_current",
-            ]
-            l_facts = [
-                f
-                for f in facts.get(store, ticker, op_keys, as_of=as_of).facts
-                if f.dims == "{}" and f.value is not None and f.period_end <= as_of
-            ]
-            if l_facts:
-                latest_le = max(f.period_end for f in l_facts)
-                at_le = {
-                    f.metric_key: float(f.value or 0.0) / 1e6
-                    for f in l_facts
-                    if f.period_end == latest_le
-                }
-                lease_m = at_le.get(
-                    "fin:operating_lease_liability",
-                    at_le.get("fin:operating_lease_liability_current", 0.0)
-                    + at_le.get("fin:operating_lease_liability_non_current", 0.0),
-                )
-                if (
-                    lease_m > max(10.0, 0.02 * ev)
-                    and source.get("lease_basis") != "in_debt"
-                    and is_number(filed_debt)
-                    and float(inputs["total_debt_m"]) <= float(filed_debt) - 0.5 * lease_m
-                ):
-                    findings.append(
-                        Finding(
-                            "K1",
-                            "escalate",
-                            ("run:inputs:total_debt_m",),
-                            f"IFRS 16 operating leases ({lease_m:,.1f}m) appear omitted from total_debt_m",
-                        )
+            lease_m = _lease_total_m()
+            if (
+                lease_m > max(10.0, 0.02 * ev)
+                and source.get("lease_basis") != "in_debt"
+                and is_number(filed_debt)
+                and float(inputs["total_debt_m"]) <= float(filed_debt) - 0.5 * lease_m
+            ):
+                findings.append(
+                    Finding(
+                        "K1",
+                        "escalate",
+                        ("run:inputs:total_debt_m",),
+                        f"IFRS 16 operating leases ({lease_m:,.1f}m) appear omitted from total_debt_m",
                     )
+                )
 
     # K4 (store part): cash_m > 105% of filing cash + ST investments
     filed_cash = bridge.get("cash_m")
@@ -2498,12 +2559,15 @@ def _check_capital_pillar(
         k5_facts = [
             f
             for f in facts.get(store, ticker, nci_keys, as_of=as_of).facts
-            if f.dims == "{}" and f.value is not None and f.period_end <= as_of
+            if f.dims == "{}"
+            and f.value is not None
+            and f.period_end <= as_of
+            and (not f.currency or f.currency.upper() == rep_ccy)
         ]
         if k5_facts:
             latest_end = max(f.period_end for f in k5_facts)
             at_end = {
-                f.metric_key: float(f.value or 0.0) / 1e6
+                f.metric_key: dcf_history.scale_millions(f)
                 for f in k5_facts
                 if f.period_end == latest_end
             }
@@ -2557,10 +2621,13 @@ def _check_capital_pillar(
                 and f.value is not None
                 and f.period_type == "FY"
                 and f.period_end <= as_of
+                and (not f.currency or f.currency.upper() == rep_ccy)
             ]
             by_end: dict[str, dict[str, float]] = {}
             for f in rd_facts:
-                by_end.setdefault(f.period_end, {})[f.metric_key] = abs(float(f.value or 0.0))
+                by_end.setdefault(f.period_end, {})[f.metric_key] = abs(
+                    dcf_history.scale_millions(f)
+                )
             pairs = [
                 (end, d["fin:research_and_development"] / d["fin:revenue"])
                 for end, d in by_end.items()
@@ -2586,7 +2653,7 @@ def _quarterly_facts(
     return sorted(
         (
             f
-            for f in facts.get(store, ticker, [metric_key]).facts
+            for f in facts.get(store, ticker, [metric_key], as_of=as_of).facts
             if f.dims == "{}"
             and f.period_end <= as_of
             and f.period_type
@@ -2735,7 +2802,7 @@ def _check_near_term_pillar(
                     )
                 )
 
-    # N4: Damodaran 3P Test (scale-aware revenue ceiling, CAGR, margin ceiling)
+    # N4: Damodaran 3P Test (scale-aware USD revenue ceiling, CAGR, dimensionless margin ceiling)
     if rows and engine in (
         *dcf_drivers.ENGINES,
         "fcff",
@@ -2743,6 +2810,7 @@ def _check_near_term_pillar(
         "platform_fcfe",
         "onon_economic_fcff",
     ):
+        to_usd: float | None
         if rep_ccy == "USD":
             to_usd = 1.0
         elif (
@@ -2757,40 +2825,44 @@ def _check_near_term_pillar(
             and float(inputs["fx_to_usd"]) > 0
         ):
             to_usd = float(inputs["fx_to_usd"])
+        elif store is not None:
+            fx_usd = market.to_currency(store, 1.0, rep_ccy, "USD", as_of)
+            to_usd = fx_usd[0] if (fx_usd is not None and fx_usd[0] > 0) else None
         else:
-            to_usd = 1.0
+            to_usd = None
         rev_key = "operating_revenue" if engine == "meli_sotp" else "revenue"
-        rev1 = float(rows[0].get(rev_key) or 0.0) * to_usd
-        rev10 = float(rows[-1].get(rev_key) or 0.0) * to_usd
-        if rev10 > max(3_000_000.0, 5.0 * rev1):
-            findings.append(
-                Finding(
-                    "N4",
-                    "block",
-                    ("run:rows:y10",),
-                    f"Year-10 revenue (${rev10 / 1e6:.2f}T USD) breaches scale-aware 3P ceiling",
+        if to_usd is not None:
+            rev1 = float(rows[0].get(rev_key) or 0.0) * to_usd
+            rev10 = float(rows[-1].get(rev_key) or 0.0) * to_usd
+            if rev10 > max(3_000_000.0, 5.0 * rev1):
+                findings.append(
+                    Finding(
+                        "N4",
+                        "block",
+                        ("run:rows:y10",),
+                        f"Year-10 revenue (${rev10 / 1e6:.2f}T USD) breaches scale-aware 3P ceiling",
+                    )
                 )
-            )
-        elif rev10 > max(1_500_000.0, 3.0 * rev1):
-            findings.append(
-                Finding(
-                    "N4",
-                    "escalate",
-                    ("run:rows:y10",),
-                    f"Year-10 revenue (${rev10 / 1e6:.2f}T USD) exceeds scale-aware 3P ceiling",
-                )
-            )
-        if rev1 > 0 and rev10 > 0 and len(rows) >= 2:
-            cagr = (rev10 / rev1) ** (1.0 / (len(rows) - 1)) - 1.0
-            if (rev1 > 50_000.0 and cagr > 0.20) or (rev1 > 10_000.0 and cagr > 0.28):
+            elif rev10 > max(1_500_000.0, 3.0 * rev1):
                 findings.append(
                     Finding(
                         "N4",
                         "escalate",
                         ("run:rows:y10",),
-                        f"Scale-conditioned 10Y revenue CAGR {cagr:.1%} exceeds base-rate ceiling on ${rev1 / 1e3:,.1f}B starting scale",
+                        f"Year-10 revenue (${rev10 / 1e6:.2f}T USD) exceeds scale-aware 3P ceiling",
                     )
                 )
+            if rev1 > 0 and rev10 > 0 and len(rows) >= 2:
+                cagr = (rev10 / rev1) ** (1.0 / (len(rows) - 1)) - 1.0
+                if (rev1 > 50_000.0 and cagr > 0.20) or (rev1 > 10_000.0 and cagr > 0.28):
+                    findings.append(
+                        Finding(
+                            "N4",
+                            "escalate",
+                            ("run:rows:y10",),
+                            f"Scale-conditioned 10Y revenue CAGR {cagr:.1%} exceeds base-rate ceiling on ${rev1 / 1e3:,.1f}B starting scale",
+                        )
+                    )
         cls = str(inputs.get("company_class") or "").lower()
         bm = str(inputs.get("business_model") or "").lower()
         if cls != "royalty" and bm != "royalty":
@@ -2960,11 +3032,12 @@ def _check_near_term_pillar(
         first_end = dt.date.fromordinal(int(inputs["fiscal_year_end"]))
         periods = dcf_history.spans(first_end)
         this_yr = {q: periods[dcf_history.THIS_YEAR + q] for q in range(ytd_q)}
-        cutoff = (
-            dt.date.fromordinal(int(inputs["balance_date"])).isoformat()
+        cutoff_d = (
+            dt.date.fromordinal(int(inputs["balance_date"])) + dt.timedelta(days=10)
             if is_number(inputs.get("balance_date"))
-            else as_of
+            else dt.date.fromisoformat(as_of[:10])
         )
+        cutoff = min(cutoff_d.isoformat(), as_of)
         ytd_checks = (
             ("ytd:revenue_m", "fin:revenue", False),
             ("ytd:operating_cash_flow_m", "fin:net_cash_from_operating", False),
@@ -2976,10 +3049,10 @@ def _check_near_term_pillar(
                 continue
             mf = [
                 f
-                for f in facts.get(store, ticker, [metric_key]).facts
+                for f in facts.get(store, ticker, [metric_key], as_of=as_of).facts
                 if f.dims == "{}"
                 and f.value is not None
-                and f.period_end <= min(cutoff, as_of)
+                and f.period_end <= cutoff
                 and (not f.currency or f.currency.upper() == rep_ccy)
             ]
             held = dcf_history.facts_by_column(mf, this_yr, balance=False)
@@ -3038,7 +3111,7 @@ def _check_near_term_pillar(
                 )
             if ytd_fcf is not None and ytd_fcf > 0 and y1_fcf > 0:
                 stub_fcf = y1_fcf - ytd_fcf
-                if stub_fcf > 3.0 * (ytd_fcf / 3.0) and stub_fcf > 0.50 * y1_fcf:
+                if stub_fcf > ytd_fcf:
                     findings.append(
                         Finding(
                             "N2",
@@ -3085,7 +3158,9 @@ def _check_near_term_pillar(
         if bal_date is not None:
             latest_facts = [
                 f.period_end
-                for f in facts.get(store, ticker, ["fin:revenue", "fin:cash_and_equivalents"]).facts
+                for f in facts.get(
+                    store, ticker, ["fin:revenue", "fin:cash_and_equivalents"], as_of=as_of
+                ).facts
                 if f.dims == "{}" and f.value is not None and f.period_end <= as_of
             ]
             if latest_facts:
@@ -3342,7 +3417,11 @@ def _check_exit_pillar(
     )
     if cc_base is None and engine == "fcff":
         other = "Exit multiple" if inputs.get("terminal_method") == "Perpetuity" else "Perpetuity"
-        cc_base = dcf.value_of("fcff", {**inputs, "terminal_method": other})
+        can_cross = other != "Exit multiple" or (
+            is_number(inputs.get("exit_multiple")) and inputs.get("terminal_basis") in dcf.BASES
+        )
+        if can_cross:
+            cc_base = dcf.value_of("fcff", {**inputs, "terminal_method": other})
     base_fv = outputs.get("value_per_share")
     if cc_base is not None and is_number(base_fv) and abs(float(base_fv)) > 1e-6:
         cc_gap = abs(cc_base / float(base_fv) - 1.0)
@@ -3415,7 +3494,7 @@ def _check_damodaran_pure(
     findings += _check_discount_pillar(
         ticker, engine, inputs, outputs, store, rep_ccy, quote_ccy, as_of
     )
-    findings += _check_capital_pillar(ticker, engine, inputs, outputs, source, store, day)
+    findings += _check_capital_pillar(ticker, engine, inputs, outputs, source, store, rep_ccy, day)
     findings += _check_near_term_pillar(
         ticker, engine, inputs, outputs, scenarios, detail, store, rep_ccy, quote_ccy, day
     )
@@ -3423,7 +3502,13 @@ def _check_damodaran_pure(
     return findings
 
 
-def preview_flags(ticker: str, engine: str, preview: Mapping[str, Any]) -> list[Finding]:
+def preview_flags(
+    ticker: str,
+    engine: str,
+    preview: Mapping[str, Any],
+    *,
+    quote_currency: str | None = None,
+) -> list[Finding]:
     """The W5-W8 warnings and store-free Damodaran BLOCK/ESCALATE findings ``check_run`` would
     give a preview if saved with its ``source`` (surfaced to Pass 2 of ``dcf_assume``)."""
     value = float(cast(Mapping[str, Any], preview["outputs"])["value_per_share"])
@@ -3432,10 +3517,24 @@ def preview_flags(ticker: str, engine: str, preview: Mapping[str, Any]) -> list[
     ]
     damodaran = [
         f
-        for f in _check_damodaran_pure(ticker, engine, preview)
+        for f in _check_damodaran_pure(ticker, engine, preview, quote_currency=quote_currency)
         if f.severity in ("block", "escalate")
     ]
-    return legacy + damodaran
+    # Deduplicate legacy W5/W6/W7 when Damodaran N3/T6/X3 cover the same cells so Pass 2
+    # does not receive duplicate bullets for the same defect.
+    n3_cells = {f.cells for f in damodaran if f.id == "N3" and "implied_g" in f.words}
+    t6_cells = {f.cells for f in damodaran if f.id == "T6"}
+    x3_cells = {f.cells for f in damodaran if f.id == "X3"}
+    deduped_legacy = [
+        f
+        for f in legacy
+        if not (
+            (f.id == "W5" and f.cells in n3_cells)
+            or (f.id == "W6" and f.cells in t6_cells)
+            or (f.id == "W7" and f.cells in x3_cells)
+        )
+    ]
+    return deduped_legacy + damodaran
 
 
 def check_run(store: KernelStore, row: sqlite3.Row, *, on: str | None = None) -> Report:

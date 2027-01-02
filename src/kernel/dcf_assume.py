@@ -368,6 +368,24 @@ _PRIMARY_CITE_RE = re.compile(r"\[[fp]:\d+\]")
 _SERIES_ONLY_CITE_RE = re.compile(r"\[s:\d+\]")
 
 
+_PROVENANCE_MAX_DAYS = 550  # ~18 months
+_PROVENANCE_VALUE_TOL = 0.10  # 10% agreement required before auto-attaching a filing cite
+
+
+def _recent_fact(period_end: str, on: str) -> bool:
+    try:
+        age = (dt.date.fromisoformat(on[:10]) - dt.date.fromisoformat(period_end[:10])).days
+    except ValueError:
+        return False
+    return 0 <= age <= _PROVENANCE_MAX_DAYS
+
+
+def _close_value(actual: float, expected: float) -> bool:
+    if expected <= 0:
+        return False
+    return abs(actual - expected) <= _PROVENANCE_VALUE_TOL * abs(expected)
+
+
 def resolve_carried_provenance(
     store: KernelStore,
     ticker: str,
@@ -377,7 +395,12 @@ def resolve_carried_provenance(
 ) -> dict[str, str]:
     """Resolve primary filing ``[f:id]`` / ``[p:id]`` citations for carried balance-sheet inputs
     (``strategic_investments_m``, ``total_debt_m``, ``cash_m``, ``diluted_shares_m``,
-    ``overlay_acv_m``) instead of citing ``[s:prior_run_id]``."""
+    ``overlay_acv_m``) instead of citing ``[s:prior_run_id]``.
+
+    Only auto-attaches a primary fact ``[f:id]`` matching the issuer, reporting currency, recent
+    filing window (~18 months), and within 10% of the carried value; never attaches unverified
+    keyword-search passages so unverified carried numbers remain visible to ``K4``.
+    """
     src = source or {}
     found: dict[str, str] = {}
     for bucket in (
@@ -412,21 +435,27 @@ def resolve_carried_provenance(
     if not missing:
         return found
 
+    rep_ccy = issuers.currency(ticker).upper()
     if missing & {"cash_m", "total_debt_m", "diluted_shares_m"}:
         with suppress(KeyError, ValueError, TypeError, dcf.DcfError):
-            bridge_cites = cast(
-                dict[str, tuple[str, ...]],
-                dcf.balance_sheet_bridge(store, ticker, on).get("cites") or {},
-            )
-            for k in ("cash_m", "total_debt_m", "diluted_shares_m"):
-                if k in missing and bridge_cites.get(k):
-                    found[k] = " ".join(bridge_cites[k])
+            bridge = dcf.balance_sheet_bridge(store, ticker, on)
+            bridge_end = bridge.get("period_end")
+            bridge_cites = cast(dict[str, tuple[str, ...]], bridge.get("cites") or {})
+            if isinstance(bridge_end, str) and _recent_fact(bridge_end, on):
+                for k in ("cash_m", "total_debt_m", "diluted_shares_m"):
+                    b_val = _number(bridge.get(k))
+                    i_val = _number(inputs.get(k))
+                    if (
+                        k in missing
+                        and bridge_cites.get(k)
+                        and b_val is not None
+                        and i_val is not None
+                        and _close_value(b_val, i_val)
+                    ):
+                        found[k] = " ".join(bridge_cites[k])
 
-    issuer_id = store.issuer_id(ticker)
-    if (
-        "strategic_investments_m" in missing
-        and (_number(inputs.get("strategic_investments_m")) or 0.0) > 0
-    ):
+    strat_in = _number(inputs.get("strategic_investments_m"))
+    if "strategic_investments_m" in missing and strat_in is not None and strat_in > 0:
         strat_keys = [
             "fin:strategic_investments",
             "fin:long_term_investments",
@@ -437,36 +466,36 @@ def resolve_carried_provenance(
             (
                 f
                 for f in facts.get(store, ticker, strat_keys, as_of=on).facts
-                if f.dims == "{}" and f.value is not None and f.value > 0 and f.period_end <= on
+                if f.dims == "{}"
+                and f.value is not None
+                and f.value > 0
+                and _recent_fact(f.period_end, on)
+                and (not f.currency or f.currency.upper() == rep_ccy)
+                and _close_value(dcf_history.scale_millions(f), strat_in)
             ),
             key=lambda f: f.period_end,
         )
         if strat_facts:
             found["strategic_investments_m"] = strat_facts[-1].cite
-        elif issuer_id is not None:
-            for query in ('"strategic investments"', '"equity method"', '"marketable equity"'):
-                hits = store.search_issuer_passages(query, issuer_id, "1900-01-01", on, limit=3)
-                if hits:
-                    found["strategic_investments_m"] = f"[p:{hits[0]['id']}]"
-                    break
 
-    if "overlay_acv_m" in missing:
+    ov_in = _number(inputs.get("overlay_acv_m", inputs.get("open:overlay_acv_m")))
+    if "overlay_acv_m" in missing and ov_in is not None and ov_in > 0:
         ov_facts = sorted(
             (
                 f
                 for f in facts.get(
                     store, ticker, ["kpi:overlay_acv", "segment:acv", "fin:acv"], as_of=on
                 ).facts
-                if f.value is not None and f.period_end <= on
+                if f.value is not None
+                and f.value > 0
+                and _recent_fact(f.period_end, on)
+                and (not f.currency or f.currency.upper() == rep_ccy)
+                and _close_value(dcf_history.scale_millions(f), ov_in)
             ),
             key=lambda f: f.period_end,
         )
         if ov_facts:
             found["overlay_acv_m"] = ov_facts[-1].cite
-        elif issuer_id is not None:
-            hits = store.search_issuer_passages('"ACV"', issuer_id, "1900-01-01", on, limit=3)
-            if hits:
-                found["overlay_acv_m"] = f"[p:{hits[0]['id']}]"
     return found
 
 
@@ -874,17 +903,6 @@ def _window_label(first_day: str, last_day: str) -> str:
     return f"{months}M"
 
 
-def _nearest_price(
-    prices: Sequence[tuple[dt.date, float]], target: dt.date, max_days: int = 45
-) -> float | None:
-    best: tuple[int, float] | None = None
-    for day, px in prices:
-        delta = abs((day - target).days)
-        if delta <= max_days and (best is None or delta < best[0]):
-            best = (delta, px)
-    return best[1] if best is not None else None
-
-
 def _own_historical_multiples(
     store: KernelStore,
     ticker: str,
@@ -923,20 +941,56 @@ def _own_historical_multiples(
 
     raw_prices = store.series(f"price:{sym}", end=on)
     prices = sorted(
-        (dt.date.fromisoformat(str(r["observed_on"])[:10]), float(r["value"]))
+        (
+            dt.date.fromisoformat(str(r["observed_on"])[:10]),
+            float(r["value"]),
+            str(r["currency"] or "USD").upper(),
+        )
         for r in raw_prices
         if r["value"] is not None and float(r["value"]) > 0
     )
     if not prices:
         return lines
 
-    traded = float(inputs.get("adr_ratio") or issuers.adr_ratio(sym) or 1.0) * float(
-        inputs.get("fx_to_usd") or 1.0
-    )
-    if traded <= 0:
-        traded = 1.0
+    rep_ccy = issuers.currency(sym).upper()
+    adr = float(inputs.get("adr_ratio") or issuers.adr_ratio(sym) or 1.0)
+    if adr <= 0:
+        adr = 1.0
+    fallback_fx = float(inputs.get("fx_to_usd") or 0.0)
+    splits = market.splits(store, sym)
 
-    # Compute own historical P/E from FY net income / EPS + price history if trailing stats absent
+    def _nearest_bar(target: dt.date, max_days: int = 45) -> tuple[float, str] | None:
+        best: tuple[int, float, str] | None = None
+        for day, px, ccy in prices:
+            delta = abs((day - target).days)
+            if delta <= max_days and (best is None or delta < best[0]):
+                best = (delta, px, ccy)
+        return (best[1], best[2]) if best is not None else None
+
+    def _local_price_at(px: float, px_ccy: str, end_str: str) -> float | None:
+        per_ord = px / adr if px_ccy == "USD" and rep_ccy != "USD" else px
+        if px_ccy == rep_ccy:
+            return per_ord
+        conv = market.to_currency(store, per_ord, px_ccy, rep_ccy, end_str)
+        if conv is not None and conv[0] > 0:
+            return float(conv[0])
+        if px_ccy == "USD" and fallback_fx > 0:
+            return per_ord / fallback_fx
+        return None
+
+    def _shares_millions(f: facts.ResolvedFact) -> float:
+        if f.unit in ("shares", "count", None):
+            return float(f.value or 0.0) / 1e6
+        return dcf_history.scale_millions(f)
+
+    def _split_factor_after(end_str: str) -> float:
+        factor = 1.0
+        for day, ratio in splits:
+            if end_str < day <= on and ratio > 0:
+                factor *= ratio
+        return factor
+
+    # Compute own historical P/E and EV/EBITDA from FY filings + historical price & FX
     metric_keys = [
         "fin:operating_income",
         "fin:depreciation_and_amortization",
@@ -953,37 +1007,70 @@ def _own_historical_multiples(
     ]
     plain = [
         f
-        for f in facts.get(store, sym, metric_keys).facts
-        if f.dims == "{}" and f.value is not None and f.period_end <= on
+        for f in facts.get(store, sym, metric_keys, as_of=on).facts
+        if f.dims == "{}"
+        and f.value is not None
+        and f.period_end <= on
+        and (
+            f.metric_key in ("fin:weighted_avg_shares_diluted", "fin:common_shares_outstanding")
+            or not f.currency
+            or f.currency.upper() == rep_ccy
+        )
     ]
     by_end: dict[str, dict[str, facts.ResolvedFact]] = {}
     for f in plain:
         if f.period_type == "FY":
             by_end.setdefault(f.period_end, {})[f.metric_key] = f
 
+    # Detect unrecorded stock-split jumps (>1.8x single-year share jump) so split-distorted years are skipped
+    ordered_ends = sorted(by_end)
+    raw_sh_by_end: dict[str, float] = {}
+    for end_str in ordered_ends:
+        sh_f = by_end[end_str].get("fin:weighted_avg_shares_diluted") or by_end[end_str].get(
+            "fin:common_shares_outstanding"
+        )
+        if sh_f is not None and sh_f.value and float(sh_f.value) > 0:
+            raw_sh_by_end[end_str] = _shares_millions(sh_f) * _split_factor_after(end_str)
+    latest_sh = (
+        raw_sh_by_end[ordered_ends[-1]]
+        if ordered_ends and ordered_ends[-1] in raw_sh_by_end
+        else None
+    )
+
+    def _split_clean(end_str: str) -> bool:
+        sh_here = raw_sh_by_end.get(end_str)
+        if sh_here is None or latest_sh is None or sh_here <= 0 or latest_sh <= 0:
+            return True
+        ratio = max(sh_here, latest_sh) / min(sh_here, latest_sh)
+        return ratio <= 1.8
+
     if not has_trailing_stats:
         pe_pts: list[tuple[str, float]] = []
-        for end_str in sorted(by_end):
-            row_f = by_end[end_str]
-            px = _nearest_price(prices, dt.date.fromisoformat(end_str[:10]))
-            if px is None:
+        for end_str in ordered_ends:
+            if not _split_clean(end_str):
                 continue
-            local_px = px / traded
-            eps_val: float | None = None
-            if "fin:eps_diluted" in row_f and float(row_f["fin:eps_diluted"].value or 0.0) > 0:
-                eps_val = float(row_f["fin:eps_diluted"].value or 0.0)
-            elif "fin:net_income" in row_f:
-                sh_f = row_f.get("fin:weighted_avg_shares_diluted") or row_f.get(
-                    "fin:common_shares_outstanding"
+            row_f = by_end[end_str]
+            bar = _nearest_bar(dt.date.fromisoformat(end_str[:10]))
+            if bar is None:
+                continue
+            local_px = _local_price_at(bar[0], bar[1], end_str)
+            if local_px is None or local_px <= 0:
+                continue
+            pe: float | None = None
+            sh_m = raw_sh_by_end.get(end_str)
+            if "fin:net_income" in row_f and sh_m is not None and sh_m > 0:
+                ni_m = dcf_history.scale_millions(row_f["fin:net_income"])
+                if ni_m > 0:
+                    mcap_m = local_px * sh_m
+                    pe = mcap_m / ni_m
+            elif "fin:eps_diluted" in row_f and float(row_f["fin:eps_diluted"].value or 0.0) > 0:
+                eps_adj = float(row_f["fin:eps_diluted"].value or 0.0) / _split_factor_after(
+                    end_str
                 )
-                if sh_f and float(sh_f.value or 0.0) > 0:
-                    ni = float(row_f["fin:net_income"].value or 0.0)
-                    if ni > 0:
-                        eps_val = ni / float(sh_f.value or 1.0)
-            if eps_val and eps_val > 0:
-                pe = local_px / eps_val
-                if 1.0 <= pe <= 200.0:
-                    pe_pts.append((end_str, pe))
+                if eps_adj > 0:
+                    pe = local_px / eps_adj
+            if pe is not None and 1.0 <= pe <= 200.0:
+                pe_pts.append((end_str, pe))
         if pe_pts:
             vals = [v for _, v in pe_pts]
             win = _window_label(pe_pts[0][0], pe_pts[-1][0]) if len(pe_pts) >= 2 else "1Y"
@@ -1009,42 +1096,47 @@ def _own_historical_multiples(
         )
     else:
         ev_pts: list[tuple[str, float]] = []
-        for end_str in sorted(by_end):
+        for end_str in ordered_ends:
+            if not _split_clean(end_str):
+                continue
             row_f = by_end[end_str]
             ebit_f = row_f.get("fin:operating_income")
             da_f = row_f.get("fin:depreciation_and_amortization")
-            sh_f = row_f.get("fin:weighted_avg_shares_diluted") or row_f.get(
-                "fin:common_shares_outstanding"
+            sh_m = raw_sh_by_end.get(end_str)
+            if ebit_f is None or sh_m is None or sh_m <= 0:
+                continue
+            ebitda_m = dcf_history.scale_millions(ebit_f) + (
+                abs(dcf_history.scale_millions(da_f)) if da_f is not None else 0.0
             )
-            if ebit_f is None or sh_f is None or not sh_f.value or float(sh_f.value) <= 0:
+            if ebitda_m <= 0:
                 continue
-            ebitda = float(ebit_f.value or 0.0) + abs(float(da_f.value or 0.0) if da_f else 0.0)
-            if ebitda <= 0:
+            bar = _nearest_bar(dt.date.fromisoformat(end_str[:10]))
+            if bar is None:
                 continue
-            px = _nearest_price(prices, dt.date.fromisoformat(end_str[:10]))
-            if px is None:
+            local_px = _local_price_at(bar[0], bar[1], end_str)
+            if local_px is None or local_px <= 0:
                 continue
-            mcap = (px / traded) * float(sh_f.value)
+            mcap_m = local_px * sh_m
             if "fin:total_debt" in row_f:
-                debt = float(row_f["fin:total_debt"].value or 0.0)
+                debt_m = dcf_history.scale_millions(row_f["fin:total_debt"])
             else:
                 lt_f = row_f.get("fin:long_term_debt")
                 st_f = row_f.get("fin:short_term_debt")
-                debt = float(lt_f.value or 0.0) if lt_f is not None else 0.0
-                debt += float(st_f.value or 0.0) if st_f is not None else 0.0
+                debt_m = dcf_history.scale_millions(lt_f) if lt_f is not None else 0.0
+                debt_m += dcf_history.scale_millions(st_f) if st_f is not None else 0.0
             if "fin:cash_and_equivalents" in row_f and "fin:short_term_investments" in row_f:
-                cash = float(row_f["fin:cash_and_equivalents"].value or 0.0) + float(
-                    row_f["fin:short_term_investments"].value or 0.0
-                )
+                cash_m = dcf_history.scale_millions(
+                    row_f["fin:cash_and_equivalents"]
+                ) + dcf_history.scale_millions(row_f["fin:short_term_investments"])
             elif "fin:cash_and_short_term_investments" in row_f:
-                cash = float(row_f["fin:cash_and_short_term_investments"].value or 0.0)
+                cash_m = dcf_history.scale_millions(row_f["fin:cash_and_short_term_investments"])
             elif "fin:cash_and_equivalents" in row_f:
-                cash = float(row_f["fin:cash_and_equivalents"].value or 0.0)
+                cash_m = dcf_history.scale_millions(row_f["fin:cash_and_equivalents"])
             else:
-                cash = 0.0
-            ev = mcap + debt - cash
-            if ev > 0:
-                mult = ev / ebitda
+                cash_m = 0.0
+            ev_m = mcap_m + debt_m - cash_m
+            if ev_m > 0:
+                mult = ev_m / ebitda_m
                 if 1.0 <= mult <= 200.0:
                     ev_pts.append((end_str, mult))
         if ev_pts:
@@ -1067,7 +1159,7 @@ def _stub_fraction(inputs: Mapping[str, Any]) -> float | None:
     return (4 - q) / 4.0 if q in (1, 2, 3) else None
 
 
-_STUB_GROWTH_KEYS = frozenset({"expansion", "lost_customers", "contraction"})
+_STUB_GROWTH_KEYS = frozenset({"expansion", "lost_customers", "contraction", "credit_book"})
 
 
 def bound_stub_y1_shocks(
@@ -2077,11 +2169,25 @@ def _review_prompt(
             f"{evidence.consensus_basis}.\n"
         )
     if check_flags:
+        # Deduplicate legacy W5/W6/W7 bullets when Damodaran N3/T6/X3 cover the same cells
+        n3_cells = {f.cells for f in check_flags if f.id == "N3" and "implied_g" in f.words}
+        t6_cells = {f.cells for f in check_flags if f.id == "T6"}
+        x3_cells = {f.cells for f in check_flags if f.id == "X3"}
+        deduped_flags = [
+            f
+            for f in check_flags
+            if not (
+                (f.id == "W5" and f.cells in n3_cells)
+                or (f.id == "W6" and f.cells in t6_cells)
+                or (f.id == "W7" and f.cells in x3_cells)
+            )
+        ]
         notes.append(
-            "- The checks on the saved run would flag the Pass 1 draft as listed here. Resolve each "
-            'one with a lever fix, or disclose it in "reasoning" and say why it stands. Leave '
-            "the check codes out of the text.\n"
-            + "".join(f"  - {f.id}: {f.words}.\n" for f in check_flags)
+            "- The checks on the saved run would flag the Pass 1 draft as listed here. "
+            "BLOCK findings MUST be fixed in the model levers/inputs (prose cannot clear a BLOCK); "
+            "ESCALATE and FLAG findings can be resolved with a lever fix or justified quantitatively "
+            'in "reasoning". Leave the check codes out of the text.\n'
+            + "".join(f"  - [{f.severity.upper()}] {f.id}: {f.words}.\n" for f in deduped_flags)
         )
     if any(f.id == "W8" for f in check_flags):
         strat_cite = diagnostics.get("strategic_investments_cite")
@@ -2560,11 +2666,12 @@ def propose(
 
     read, changes, conflicts, issues, preview, valued, checks = _evaluate(got)
 
-    def _diagnose() -> tuple[dict[str, Any], list[str]]:
+    def _diagnose() -> tuple[dict[str, Any], list[str], dict[str, str]]:
         preview_inputs = cast(dict[str, Any], preview["inputs"])
         diag, flags = dcf_diagnostics.compute(
             store, ticker, engine, base, preview_inputs, preview, spec, on
         )
+        prov = resolve_carried_provenance(store, ticker, preview_inputs, source, on)
         balance = _balance_evidence(
             store,
             ticker,
@@ -2572,14 +2679,13 @@ def propose(
             end,
             on,
             _number(preview["outputs"].get("equity_value_m")),
-            provenance=resolve_carried_provenance(store, ticker, preview_inputs, source, on),
+            provenance=prov,
         )
         if balance:
             diag["balance_evidence"] = balance
-        prov = resolve_carried_provenance(store, ticker, preview_inputs, source, on)
         if "strategic_investments_m" in prov:
             diag["strategic_investments_cite"] = prov["strategic_investments_m"]
-        return diag, flags
+        return diag, flags, prov
 
     audit: dict[str, Any] = {}
     diagnostics: dict[str, Any] = {}
@@ -2591,9 +2697,11 @@ def propose(
                 f"Pass 1 preview failed; review pass did not run: {valued.get('error', 'unknown')}"
             )
         else:
-            diagnostics, review_flags = _diagnose()
+            diagnostics, review_flags, prov = _diagnose()
+            drafted_ff = {**cast(dict[str, Any], source.get("from_facts") or {}), **prov}
             drafted = {
                 **checks,
+                **({"from_facts": drafted_ff} if drafted_ff else {}),
                 "reasons": sync_reasons
                 | dcf.reasons_kept(source, {**synced_changes, **changes}, fresh_pass=True),
                 "assumption_pass": {
@@ -2601,7 +2709,10 @@ def propose(
                     "records": got.get("assumption_records"),
                 },
             }
-            check_flags = dcf_check.preview_flags(ticker, engine, {**preview, "source": drafted})
+            quote_ccy = str(source.get("quote_currency") or base["currency"] or "USD")
+            check_flags = dcf_check.preview_flags(
+                ticker, engine, {**preview, "source": drafted}, quote_currency=quote_ccy
+            )
             exit_notes = _y5_exit_notes(engine, preview)
             pass2_prompt = _review_prompt(
                 ticker, asked, got, diagnostics, review_flags, evidence, check_flags, exit_notes
@@ -2641,7 +2752,7 @@ def propose(
             }
             if preview and "error" not in valued:
                 if revised_keys:
-                    diagnostics, review_flags = _diagnose()
+                    diagnostics, review_flags, _ = _diagnose()
                     if _needs_prose_reconcile(got2, before_valued, valued, review_flags):
                         rec_prompt = _reconcile_prose_prompt(
                             ticker,
@@ -2746,7 +2857,7 @@ def propose(
     facts_summary: dict[str, Any] = {}
     if preview:
         if not review:
-            diagnostics, _ = _diagnose()
+            diagnostics, _, _ = _diagnose()
         facts_summary = _summarize(store, ticker, on, preview, diagnostics, base)
     why, shown, withheld, review_reasons, rendered_rev, prose_issues, text_issues = _gate_text(
         store,

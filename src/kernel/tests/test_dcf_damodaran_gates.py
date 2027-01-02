@@ -160,20 +160,35 @@ def test_t1_perpetual_growth_ceiling_and_em_crp_guard(tmp_path: Path) -> None:
         t1 = _by_id(dcf_check.check_run(store, row), "T1")
         assert any(f.severity == "block" for f in t1)
 
-        # EM firm with CRP=4.0%: rf=4.0%, WACC~13%, implied_g=6.5% (> rf+150bp=5.5%,
-        # but < rf+CRP+300bp=11% and < WACC-50bp) -> ESCALATE, NOT BLOCK
+        # EM firm with CRP=4.0%: rf=4.0%, rf_cap=8.0%, WACC~13%:
+        # - implied_g=6.5% (<= rf_cap) -> clean
+        # - implied_g=8.5% (> rf_cap, <= rf_cap+150bp) -> FLAG
+        # - implied_g=9.8% (> rf_cap+150bp=9.5%, <= rf_cap+300bp=11%) -> ESCALATE, NOT BLOCK
         em_inputs = synthetic.FCFF | {
             "risk_free_rate": 0.04,
             "country_risk_premium": 0.04,
             "exit_multiple": 14.0,
         }
         em_row = kit.saved(store, "EMCO", "fcff", em_inputs)
-        em_row = _tamper(
+        em_clean = _tamper(
             em_row,
             lambda d: d["outputs"]["exit"]["base"]["10"].update({"implied_g": 0.065}),
         )
-        t1_em = _by_id(dcf_check.check_run(store, em_row), "T1")
-        assert [f.severity for f in t1_em] == ["escalate"]
+        assert not _by_id(dcf_check.check_run(store, em_clean), "T1")
+
+        em_flag = _tamper(
+            em_row,
+            lambda d: d["outputs"]["exit"]["base"]["10"].update({"implied_g": 0.085}),
+        )
+        assert [f.severity for f in _by_id(dcf_check.check_run(store, em_flag), "T1")] == ["flag"]
+
+        em_esc = _tamper(
+            em_row,
+            lambda d: d["outputs"]["exit"]["base"]["10"].update({"implied_g": 0.098}),
+        )
+        assert [f.severity for f in _by_id(dcf_check.check_run(store, em_esc), "T1")] == [
+            "escalate"
+        ]
 
         # Same EM firm breaching rf+CRP+300bp (11%) -> BLOCK
         em_bad = _tamper(
@@ -852,3 +867,240 @@ def test_shift_left_6_own_historical_pe_and_ev_ebitda_with_window_in_context(
         assert "own historical P/E (4Y window" in ctx
         assert "own historical EV/EBITDA (4Y window" in ctx
         assert "median" in ctx and "min" in ctx and "max" in ctx
+
+
+# =============================================================================================
+# 9. Independent Review Regression Tests (P0 #1-#4, P1 #5-#10, P2 polish)
+# =============================================================================================
+
+
+def test_p0_1_fcff_perpetuity_without_exit_multiple_never_crashes(tmp_path: Path) -> None:
+    """P0 #1: fcff Perpetuity runs lacking exit_multiple/terminal_basis must not crash
+    value_of, check_run, preview_flags, or dcf_diagnostics.compute."""
+    perp_only = {
+        k: v
+        for k, v in synthetic.FCFF.items()
+        if k not in ("exit_multiple", "exit_multiple_y5", "terminal_basis")
+    } | {"terminal_method": "Perpetuity", "terminal_growth_g": 0.025, "terminal_capex_da": 2.0}
+    assert dcf.value_of("fcff", {**perp_only, "terminal_method": "Exit multiple"}) is None
+    with closing(kit.store_for(tmp_path, "ACME")) as store:
+        row = kit.saved(store, "ACME", "fcff", perp_only)
+        rep = dcf_check.check_run(store, row)
+        assert isinstance(rep, dcf_check.Report)
+        preview: dict[str, Any] = {**dcf.run("fcff", perp_only), "source": {}}
+        assert isinstance(dcf_check.preview_flags("ACME", "fcff", preview), list)
+        diag, _ = dcf_diagnostics.compute(store, "ACME", "fcff", row, perp_only, preview, None, ON)
+        assert diag["cross_check"]["base"] is None
+
+
+def test_p0_2_n4_locally_quoted_non_usd_revenue_converts_or_skips(tmp_path: Path) -> None:
+    """P0 #2: Locally quoted JPY firm with 15T JPY (~$100B USD) must NOT be treated as $15T USD
+    when no FX rate is stored, and must convert via stored fx:JPYUSD when present; dimensionless
+    EBIT margin ceiling still fires regardless."""
+    with closing(kit.store_for(tmp_path, "JPCO")) as store:
+        jpy_in = synthetic.FCFF | {
+            "seg:Core:base": 10_000_000.0,  # 10T JPY (~$67B USD)
+            "seg:Core:near": 0.08,
+            "seg:Core:term": 0.04,
+            "seg:New:base": 0.0,
+            "risk_free_rate": 0.012,
+            "fx_to_usd": 1.0,
+        }
+        row = kit.saved(store, "JPCO", "fcff", jpy_in, source={"quote_currency": "JPY"})
+        row = _tamper(row, lambda d: d.update({"history": {"currency": "JPY", "rows": []}}))
+        # Without fx:JPYUSD in store -> USD revenue ceiling skipped cleanly (no false BLOCK!)
+        assert not _by_id(dcf_check.check_run(store, row), "N4")
+
+        # Dimensionless EBIT margin > 85% still blocks even without FX
+        row_hi_m = _tamper(
+            row,
+            lambda d: d["outputs"]["rows"][-1].update(
+                {"ebit": float(d["outputs"]["rows"][-1]["revenue"]) * 0.90}
+            ),
+        )
+        assert any(
+            f.severity == "block" for f in _by_id(dcf_check.check_run(store, row_hi_m), "N4")
+        )
+
+        # With fx:JPYUSD = 0.0067 -> ~$67B starting -> ~$115B Y10 -> passes cleanly
+        _add_series(store, "fx:JPYUSD", "JPYUSD", "fx", 0.0067, unit="rate")
+        assert not _by_id(dcf_check.check_run(store, row), "N4")
+
+
+def test_p0_3_d3_blocks_non_parity_usd_pegs_and_allows_parity(tmp_path: Path) -> None:
+    """P0 #3: HKD/AED/SAR/QAR pegged at non-1.0 FX MUST block D3 when fx_to_usd == 1.0,
+    while 1:1 USD parity currencies (PAB/BMD) pass."""
+    with closing(kit.store_for(tmp_path, "HKCO", "PACO")) as store:
+        r_hk = kit.saved(store, "HKCO", "fcff", synthetic.FCFF | {"fx_to_usd": 1.0})
+        r_hk = _tamper(r_hk, lambda d: d.update({"history": {"currency": "HKD", "rows": []}}))
+        assert any(f.severity == "block" for f in _by_id(dcf_check.check_run(store, r_hk), "D3"))
+
+        r_pa = kit.saved(store, "PACO", "fcff", synthetic.FCFF | {"fx_to_usd": 1.0})
+        r_pa = _tamper(r_pa, lambda d: d.update({"history": {"currency": "PAB", "rows": []}}))
+        assert not _by_id(dcf_check.check_run(store, r_pa), "D3")
+
+
+def test_p0_4_t2_driver_mature_gordon_does_not_false_block_on_deferred_tax(
+    tmp_path: Path,
+) -> None:
+    """P0 #4: driver:* mature Gordon TV enforces RR = g / ronic analytically; deferred_tax_share
+    making Y10 owner_ufcf >= nopat must NOT false-block T2 when g / ronic < 1.0."""
+    with closing(kit.store_for(tmp_path, "ACME")) as store:
+        mature = synthetic.ACV_CORE | {
+            "company_class": "mature",
+            "long_run_g": 0.025,
+            "ronic": 0.25,
+            "deferred_tax_share": 0.20,
+        }
+        row = kit.saved(store, "ACME", "driver:acv", mature)
+        assert not _by_id(dcf_check.check_run(store, row), "T2")
+
+
+def test_p1_5_own_historical_multiples_scales_millions_and_skips_unadjusted_splits(
+    tmp_path: Path,
+) -> None:
+    """P1 #5: _own_historical_multiples uses scale_millions (USD_m), historical FX, and skips
+    unadjusted split-distorted years (>1.8x share jump)."""
+    with closing(kit.store_for(tmp_path, "ACME")) as store:
+        # 2022 has a 4x pre-split share count (unrecorded split); 2023-2025 are clean at 500m
+        for yr, px, sh_m, ebit_m, da_m, ni_m in (
+            (2022, 50.0, 125.0, 2000.0, 400.0, 1500.0),  # 4x jump vs 500m -> skipped!
+            (2023, 60.0, 500.0, 2500.0, 500.0, 2000.0),  # P/E = 15.0x
+            (2024, 72.0, 500.0, 2800.0, 550.0, 2400.0),  # P/E = 15.0x
+            (2025, 80.0, 500.0, 3100.0, 600.0, 2666.7),  # P/E = 15.0x
+        ):
+            end = f"{yr}-12-31"
+            _add_series(store, "price:ACME", "ACME", "price", px, end, unit="USD", currency="USD")
+            _add_fact(store, "ACME", "fin:operating_income", end, "FY", ebit_m, unit="USD_m")
+            _add_fact(
+                store, "ACME", "fin:depreciation_and_amortization", end, "FY", da_m, unit="USD_m"
+            )
+            _add_fact(store, "ACME", "fin:net_income", end, "FY", ni_m, unit="USD_m")
+            _add_fact(
+                store,
+                "ACME",
+                "fin:weighted_avg_shares_diluted",
+                end,
+                "FY",
+                sh_m * 1e6,
+                unit="shares",
+            )
+            _add_fact(store, "ACME", "fin:total_debt", end, "FY", 3000.0, unit="USD_m")
+            _add_fact(store, "ACME", "fin:cash_and_equivalents", end, "FY", 2000.0, unit="USD_m")
+        ctx = dcf_assume.context(store, "ACME", dict(synthetic.FCFF), on=ON)
+        assert "own historical P/E (2Y window, 2023-12 to 2025-12, n=3): median 15.0x" in ctx
+        assert "own historical EV/EBITDA (2Y window, 2023-12 to 2025-12, n=3):" in ctx
+
+
+def test_p1_6_p1_7_p1_9_p1_10_and_p2_review_regressions(tmp_path: Path) -> None:
+    # P1 #9: S1 included in SAVE_GATE_IDS
+    assert "S1" in dcf_check.SAVE_GATE_IDS
+
+    # P1 #6: preview_flags respects quote_currency, and _review_prompt labels severity & deduplicates
+    jpy_preview: dict[str, Any] = {
+        **dcf.run("fcff", synthetic.FCFF | {"fx_to_usd": 1.0, "risk_free_rate": 0.012}),
+        "history": {"currency": "JPY", "rows": []},
+        "source": {},
+    }
+    pf = dcf_check.preview_flags("JPCO", "fcff", jpy_preview, quote_currency="JPY")
+    assert "D3" not in {f.id for f in pf}
+
+    dup_flags = [
+        dcf_check.Finding("W5", "flag", ("run:exit:bear:10",), "bear implied_g > base"),
+        dcf_check.Finding("N3", "escalate", ("run:exit:bear:10",), "Year-10 bear implied_g > base"),
+        dcf_check.Finding("T3", "block", ("run:rows:y10",), "CapEx/D&A below 0.85x"),
+    ]
+    ev = dcf_assume._Evidence("", (), ())  # pyright: ignore[reportPrivateUsage]
+    p2 = dcf_assume._review_prompt(  # pyright: ignore[reportPrivateUsage]
+        "ACME", "pass1", {}, {}, [], ev, check_flags=dup_flags
+    )
+    assert "[BLOCK] T3:" in p2
+    assert "BLOCK findings MUST be fixed in the model levers/inputs" in p2
+    assert "[ESCALATE] N3:" in p2
+    assert "W5:" not in p2  # deduplicated against N3
+
+    # P1 #7: resolve_carried_provenance never attaches stale/mismatched facts or keyword passages
+    with closing(kit.store_for(tmp_path, "ACME", "TSM")) as store:
+        # Stale fact (>18m old) and mismatched value (>10% off) must NOT be auto-attached
+        _add_fact(store, "ACME", "fin:long_term_investments", "2023-12-31", "FY", 50e6)
+        _add_fact(store, "ACME", "fin:strategic_investments", "2025-12-31", "FY", 900e6)
+        issuer_id = store.issuer_id("ACME")
+        assert issuer_id is not None
+        store.begin()
+        doc_id = store.insert_one(
+            "documents", {"issuer_id": issuer_id, "kind": "sec_annual_report", "source": "sec"}
+        )
+        store.insert_one(
+            "passages",
+            {
+                "document_id": doc_id,
+                "kind": "note",
+                "speaker": "",
+                "locator_json": "{}",
+                "text": "Our strategic investments are discussed in Note 6.",
+            },
+        )
+        store.commit()
+        prov = dcf_assume.resolve_carried_provenance(
+            store, "ACME", synthetic.ACV | {"strategic_investments_m": 50.0}, {}, ON
+        )
+        assert "strategic_investments_m" not in prov
+
+        # P1 #10: K5 scales USD_m properly and K1 sums current + non-current operating leases
+        _add_fact(
+            store, "ACME", "fin:noncontrolling_interest", "2025-12-31", "FY", 10_000.0, unit="USD_m"
+        )
+        _add_fact(
+            store,
+            "ACME",
+            "fin:operating_lease_liability_current",
+            "2025-12-31",
+            "FY",
+            1_500.0,
+            unit="USD_m",
+        )
+        _add_fact(
+            store,
+            "ACME",
+            "fin:operating_lease_liability_non_current",
+            "2025-12-31",
+            "FY",
+            2_500.0,
+            unit="USD_m",
+        )
+        r_k = kit.saved(
+            store,
+            "ACME",
+            "fcff",
+            synthetic.FCFF,
+            source={"lease_check": "operating leases double counted"},
+        )
+        rep_k = dcf_check.check_run(store, r_k)
+        assert any(f.severity == "block" for f in _by_id(rep_k, "K5"))
+        assert any(f.severity == "escalate" for f in _by_id(rep_k, "K1"))
+
+        # P2: T1 checks g >= wacc - 50bp even when r_f is absent & names actual key (g_term)
+        r_plat = kit.saved(store, "ACME", "platform_fcfe", synthetic.PLATFORM)
+        r_plat_bad = _tamper(
+            r_plat,
+            lambda d: (
+                d["inputs"].pop("risk_free_rate", None),
+                d["inputs"].update({"g_term": 0.138}),  # ke = 0.14 -> within 50bp!
+            ),
+        )
+        t1_p = _by_id(dcf_check.check_run(store, r_plat_bad), "T1")
+        assert any(f.severity == "block" and f.cells == ("run:inputs:g_term",) for f in t1_p)
+
+        # P2: D6 catches omitted adr_ratio (default 1.0) on USD-quoted ADR (TSM verified adr_ratio=5.0)
+        r_tsm = kit.saved(
+            store,
+            "TSM",
+            "fcff",
+            synthetic.FCFF | {"risk_free_rate": 0.016, "fx_to_usd": 0.031},  # adr_ratio omitted!
+        )
+        assert any(f.severity == "block" for f in _by_id(dcf_check.check_run(store, r_tsm), "D6"))
+
+        # P2: R5 catches negative year-indexed WC pct (receivables_pct:3 = -0.05)
+        r_r5 = kit.saved(store, "ACME", "driver:acv", synthetic.ACV)
+        r_r5 = _tamper(r_r5, lambda d: d["inputs"].update({"receivables_pct:3": -0.05}))
+        assert any(f.severity == "block" for f in _by_id(dcf_check.check_run(store, r_r5), "R5"))

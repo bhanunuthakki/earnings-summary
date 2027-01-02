@@ -347,7 +347,16 @@ def compute(
                     or {k: inputs.get(f"{case}:{k}", v) for k, v in seed_d.items()},
                 )
                 case_in = dcf.shift("fcff", inputs, case, deltas)
-            other_val = dcf.value_of("fcff", {**case_in, "terminal_method": other_method})
+            can_cross = not on_growth or (
+                isinstance(case_in.get("exit_multiple"), (int, float))
+                and not isinstance(case_in.get("exit_multiple"), bool)
+                and case_in.get("terminal_basis") in dcf.BASES
+            )
+            other_val = (
+                dcf.value_of("fcff", {**case_in, "terminal_method": other_method})
+                if can_cross
+                else None
+            )
             if other_val is not None:
                 cc_by_case[case] = other_val
                 gap_pct = (other_val - float(case_val)) / abs(float(case_val)) if case_val else None

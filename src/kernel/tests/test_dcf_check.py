@@ -199,7 +199,7 @@ def test_a_discrete_year5_multiple_is_checked_for_inversion_at_its_own_horizon()
 
     def inverted() -> list[tuple[str, ...]]:
         found = dcf_check.preview_flags("ACME", "fcff", {**run, "source": {}})
-        return [f.cells for f in found if f.id == "W5"]
+        return [f.cells for f in found if f.id == "W5" or (f.id == "N3" and "implied_g" in f.words)]
 
     for horizon in ("5", "10"):
         exits["bear"][horizon]["implied_g"] = exits["base"][horizon]["implied_g"]
