@@ -359,9 +359,21 @@ def test_dcf_view_check_catches_leaks_and_presentation_fails_fast(tmp_path: Path
     assert any("[f:12345]" in f for f in found)
     assert any("sticky:" in f for f in found)
 
-    # A DCF without historicals triggers automated page check fault -> grade_presentation fails fast
+    # A DCF whose side-panel rationale leaks an internal run ID fails page parity checks fast
     store = _setup_run(tmp_path, with_history_and_call=False)
     try:
+        kit.saved(
+            store,
+            "NOW",
+            "driver:acv",
+            INPUTS,
+            source={
+                "assumption_pass": {
+                    "model": WRITER,
+                    "why": {"capex": {"anchor": "Copied from Live Run #42."}},
+                }
+            },
+        )
 
         def _never(_p: str) -> str:
             raise AssertionError("LLM must not be called when page parity checks fail")
@@ -369,7 +381,7 @@ def test_dcf_view_check_catches_leaks_and_presentation_fails_fast(tmp_path: Path
         blocked = dcf_judge.grade_presentation(store, "NOW", JUDGE, _never, on=DAY, gate=True)
         assert blocked["result"] == "not_cleared"
         assert blocked["reason_code"] == "gate_blocked"
-        assert blocked["blocks"]
+        assert any("Live Run #42" in b for b in blocked["blocks"])
     finally:
         store.close()
 
@@ -489,3 +501,283 @@ def test_shared_grounding_gate_stays_semantic_only_and_parsed_by_ownerbar() -> N
     )
     scored = ownerbar.score("readout", "RBRK", reply)
     assert scored["score"] == 0.0 and scored["passed"] is False
+
+
+# --- 5. Review Regressions (P1 & P2 Fixes) ---------------------------------------------------
+
+
+def test_view_check_leak_rules_prior_bridge_and_verbatim_quote_phrases(tmp_path: Path) -> None:
+    """P1 #1: [FY:26]/[US:10Y], 'Prior run 12', and 'factories run 24/7' in call quotes pass;
+    real cite tokens ([f:...]/[p:...]) and 'Live Run #42' still fail."""
+    store = _setup_run(tmp_path, with_history_and_call=True)
+    try:
+        iid = store.ensure_issuer("NOW")
+        call = store.insert_one(
+            "documents",
+            {
+                "issuer_id": iid,
+                "kind": "ir_transcript",
+                "period_end": "2026-12-31",
+                "filed_at": "2027-01-25",
+                "source": "ir",
+            },
+        )
+        store.insert_one(
+            "passages",
+            {
+                "document_id": call,
+                "kind": "q&a",
+                "speaker": "CFO",
+                "locator_json": "{}",
+                "text": (
+                    "Our revenue and capacity utilization stayed high because partner factories "
+                    "run 24/7 across [FY:26] and [US:10Y] benchmarks."
+                ),
+            },
+        )
+        store.commit()
+        prior = dcf.latest(store, "NOW")
+        assert prior is not None
+        # Save a revised run carrying facts_summary["prior_bridge"] ("Prior run <id>: ...")
+        revised = kit.saved(
+            store,
+            "NOW",
+            "driver:acv",
+            {
+                **INPUTS,
+                "bear:exit_multiple_y5": 10.0,
+                "base:exit_multiple_y5": 14.0,
+                "bull:exit_multiple_y5": 18.0,
+            },
+            source={
+                "assumption_pass": {
+                    "model": WRITER,
+                    "prose": {"narrative": "Clean narrative referencing [FY:26] and [US:10Y]."},
+                    "facts_summary": {
+                        "headline": {
+                            "price": 35.0,
+                            "base_upside_pct": 0.12,
+                            "expected_upside_pct": 0.10,
+                        },
+                        "prior_bridge": {
+                            "run_id": int(prior["id"]),
+                            "base_value": float(prior["value"]),
+                            "delta_per_share": 1.25,
+                            "delta_pct": 0.03,
+                        },
+                        "cross_check": {},
+                        "cash_floors": {},
+                        "ranked_sensitivities": [],
+                    },
+                }
+            },
+        )
+        pkt = dcf_judge.packet_presentation(store, revised, on=DAY, gate=True, judge_model=JUDGE)
+        assert not pkt.blocks, f"False-positive faults on valid page: {pkt.blocks}"
+        assert f"Prior run {int(prior['id'])}" in pkt.text
+        assert "factories run 24/7" in pkt.text
+
+        # Real internal leaks ARE caught: Live Run #42 outside quotes and [p:99] inside a quote
+        bad_html = (
+            "<p>Live Run #42 and [FY:26] and [US:10Y]</p>"
+            "<template id='dcf-tpl-rev'><div class='dcf-quote dcf-q-P'>"
+            "<p>“Demand grew [p:99] while factories run 24/7.”</p></div></template>"
+        )
+        leaks = [
+            f
+            for f in dcf_view_check.faults(bad_html, "", run_id=1, turns=())
+            if f.startswith("leak:")
+        ]
+        assert any("Live Run #42" in f for f in leaks)
+        assert any("[p:99]" in f for f in leaks)
+        assert not any("[FY:26]" in f or "[US:10Y]" in f or "24/7" in f for f in leaks)
+    finally:
+        store.close()
+
+
+def test_panel_faults_non_matching_call_turns_and_empty_quote_bypass(tmp_path: Path) -> None:
+    """P1 #2 & P2 #5: non-matching call turns do not false-block; empty <p> in .dcf-quote fails."""
+    store = _setup_run(tmp_path, with_history_and_call=False)
+    try:
+        iid = store.ensure_issuer("NOW")
+        # Populate 2 FYs of historicals without any keyword-matching transcript turns
+        filing = store.insert_one(
+            "documents",
+            {
+                "issuer_id": iid,
+                "kind": "sec_10k",
+                "period_end": "2025-12-31",
+                "filed_at": "2026-02-15",
+                "source": "sec",
+            },
+        )
+        store.ensure_metrics([{"key": "fin:revenue", "family": "financial", "label": "Revenue"}])
+        for yr, rev in (("2024-12-31", 8_971.0), ("2025-12-31", 10_984.0)):
+            store.insert_one(
+                "facts",
+                {
+                    "issuer_id": iid,
+                    "metric_key": "fin:revenue",
+                    "period_end": yr,
+                    "period_type": "FY",
+                    "value": rev,
+                    "unit": "USD",
+                    "currency": "USD",
+                    "scale": "millions",
+                    "basis": "GAAP",
+                    "kind": "reported",
+                    "document_id": filing,
+                    "status": "admitted",
+                },
+            )
+        call = store.insert_one(
+            "documents",
+            {
+                "issuer_id": iid,
+                "kind": "ir_transcript",
+                "period_end": "2026-09-30",
+                "filed_at": "2026-10-25",
+                "source": "ir",
+            },
+        )
+        store.insert_one(
+            "passages",
+            {
+                "document_id": call,
+                "kind": "prepared_remarks",
+                "speaker": "CEO",
+                "locator_json": "{}",
+                "text": (
+                    "We welcomed three new independent board directors in September and hosted our "
+                    "annual employee volunteer summit in Austin last week."
+                ),
+            },
+        )
+        store.commit()
+        row = dcf.latest(store, "NOW")
+        assert row is not None
+        # Also exercises P2 #3: INPUTS omits optional exit_multiple_y5 ("Not configured") -> passes!
+        pkt = dcf_judge.packet_presentation(store, row, on=DAY, gate=True, judge_model=JUDGE)
+        assert not pkt.blocks, (
+            f"Unexpected faults for non-matching call / optional Y5: {pkt.blocks}"
+        )
+
+        # Empty <p> inside .dcf-quote MUST fail verbatim check (never bypass via "" in turn)
+        empty_q_html = (
+            "<aside data-dcf-side><button data-dcf-expand>50/50</button></aside>"
+            "<template id='dcf-tpl-rev'><div class='dcf-quote dcf-q-P'><p></p></div></template>"
+        )
+        faults_empty = dcf_view_check.faults(
+            empty_q_html,
+            "",
+            run_id=1,
+            turns=["Some real transcript turn with plenty of text."],
+            expect_quotes=True,
+        )
+        assert any("not in a stored call" in f for f in faults_empty)
+
+        # Missing quotes when expect_quotes=True DOES fire
+        no_q_html = "<aside data-dcf-side><button data-dcf-expand>50/50</button></aside>"
+        faults_missing = dcf_view_check.faults(
+            no_q_html, "", run_id=1, turns=["Turn."], expect_quotes=True
+        )
+        assert any("stored calls give no quote" in f for f in faults_missing)
+    finally:
+        store.close()
+
+
+def test_kpi_optional_y5_sticky_css_parse_retry_hint_and_none_escalations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2 #3, #4, #6, #7: optional Y5/irr_reason KPI, :is(th, td):first-child + background-color,
+    view:... retry hint in parse_presentation, and escalations=None guard in packet_run."""
+    # P2 #3: Year-5 Exit IRR "—" allowed with "Not configured"; Base fair value "—" still fails
+    kpi_html = (
+        "<div class='dcf-kpi'><span class='k-label'>Base fair value</span>"
+        "<strong class='dcf-kpi-val'>$100.00</strong></div>"
+        "<div class='dcf-kpi'><span class='k-label'>Bear / Bull</span>"
+        "<strong class='dcf-kpi-val'>$80 / $120</strong></div>"
+        "<div class='dcf-kpi'><span class='k-label'>WACC</span>"
+        "<strong class='dcf-kpi-val'>9.0%</strong></div>"
+        "<div class='dcf-kpi'><span class='k-label'>Year-5 Exit IRR</span>"
+        "<strong class='dcf-kpi-val'>—</strong>"
+        "<span class='dcf-kpi-sub'>Not configured</span></div>"
+        "<div class='dcf-kpi'><span class='k-label'>Year-10 Exit IRR</span>"
+        "<strong class='dcf-kpi-val'>—</strong>"
+        "<span class='dcf-kpi-sub'>Paid-out basis</span></div>"
+    )
+    kpi_only = [
+        f
+        for f in dcf_view_check.faults(
+            kpi_html, "", run_id=1, turns=(), optional_kpis=("Year-10 Exit IRR",)
+        )
+        if f.startswith("kpi:")
+    ]
+    assert kpi_only == []
+    kpi_missing_y10 = [
+        f for f in dcf_view_check.faults(kpi_html, "", run_id=1, turns=()) if f.startswith("kpi:")
+    ]
+    assert kpi_missing_y10 == ["kpi: Year-10 Exit IRR is empty"]
+
+    # P2 #4: :is(th, td):first-child + background-color passes; :is(th, td):nth-child(2) fails
+    css_ok = (
+        "table.dcf-grid :is(th, td):first-child { "
+        "position: sticky; left: 0; z-index: 2; background-color: #fff; }"
+    )
+    sticky_ok = [
+        f for f in dcf_view_check.faults("", css_ok, run_id=1, turns=()) if f.startswith("sticky:")
+    ]
+    assert sticky_ok == []
+
+    css_bad = (
+        "table.dcf-grid :is(th, td):nth-child(2) { "
+        "position: sticky; left: 200px; z-index: 2; background-color: #fff; }"
+    )
+    sticky_bad = [
+        f for f in dcf_view_check.faults("", css_bad, run_id=1, turns=()) if f.startswith("sticky:")
+    ]
+    assert any("pins a second column" in f for f in sticky_bad)
+
+    # P2 #6: parse_presentation retry hint names view:... (not run:...)
+    dummy_pkt = dcf_judge.Packet(
+        text="",
+        refs=frozenset({"view:kpi:1"}),
+        unresolved=(),
+        blocks=(),
+        run_fields={"view:kpi:1": "Base fair value | $100"},
+    )
+    _, _, pres_weights = dcf_judge.presentation_rubric()
+    bad_cell_reply = _pres_reply(
+        dict.fromkeys(pres_weights, 1.0),
+        {
+            "cell": "wrong:key",
+            "quote": "Base fair value",
+            "evidence": ["view:kpi:1"],
+            "severity": "P2",
+            "dimension": "decision_first_scannability",
+            "defect": "Bad cell.",
+            "effect": "None.",
+        },
+    )
+    _, faults = dcf_judge.parse_presentation(dummy_pkt, bad_cell_reply, tuple(pres_weights))
+    assert faults and "view:..." in faults[0] and "run:..." not in faults[0]
+
+    # P2 #7: escalations=None on gate report never raises TypeError
+    @dataclass(frozen=True)
+    class _NoneEscalationsReport:
+        blocks: tuple[Any, ...] = ()
+        escalations: None = None
+        findings: tuple[Any, ...] = ()
+
+    def _none_report(*_a: object, **_kw: object) -> _NoneEscalationsReport:
+        return _NoneEscalationsReport()
+
+    store = _setup_run(tmp_path)
+    try:
+        monkeypatch.setattr(dcf_check, "check_run", _none_report)
+        row = dcf.latest(store, "NOW")
+        assert row is not None
+        pkt = dcf_judge.packet_run(store, row, on=DAY, gate=True)
+        assert pkt.escalations == ()
+    finally:
+        store.close()

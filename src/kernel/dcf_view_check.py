@@ -16,11 +16,17 @@ GRADE_KPI = "Grade & checks"  # the page shows the latest grade; a judge must no
 KPIS = 5  # fair value, range, discount rate, Year-5 exit IRR, Year-10 exit IRR
 EMPTY = "—"
 _VOID = frozenset({"input", "br", "hr", "img", "meta", "link"})
-_LEAK = re.compile(r"\[[a-z]{1,2}:[\w.@-]+\]|\b(?:live )?run #?\d+\b", re.IGNORECASE)
+_CITE_LEAK = re.compile(r"\[[fpsqte]:[\w.@-]+\]")
+_RUN_LEAK = re.compile(r"\b(?:live\s+)?run\s+#\d+\b", re.IGNORECASE)
 _RULE = re.compile(r"([^{}]+)\{([^{}]*)\}")
 _COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 _ACTUAL = re.compile(r"FY\d\dA")
 _FORECAST = re.compile(r"FY\d\dE")
+_EXIT_KPIS = frozenset({"Year-5 Exit IRR", "Year-10 Exit IRR"})
+_FIRST_COL_SEL = re.compile(
+    r"(?:(?:th|td)|:(?:is|where)\(\s*(?:th|td)(?:\s*,\s*(?:th|td))*\s*\)):first-child$"
+    r"|:(?:is|where)\(\s*(?:th|td):first-child(?:\s*,\s*(?:th|td):first-child)*\s*\)$"
+)
 
 
 @dataclass
@@ -126,11 +132,32 @@ def read(html: str) -> dict[str, str]:
     return out
 
 
-def _kpi_faults(root: _Node) -> Iterator[str]:
+def _kpi_faults(root: _Node, *, optional_kpis: Collection[str] = ()) -> Iterator[str]:
     kpis = _kpis(root)
     if len(kpis) != KPIS:
         yield f"kpi: the strip has {len(kpis)} value tiles, not {KPIS}"
-    yield from (f"kpi: {label} is empty" for label, value, _ in kpis if not value or EMPTY in value)
+    allowed = set(optional_kpis)
+    for label, value, note in kpis:
+        if not value or EMPTY in value:
+            if label in _EXIT_KPIS and (label in allowed or note.strip() == "Not configured"):
+                continue
+            yield f"kpi: {label} is empty"
+
+
+def _split_selectors(selector: str) -> list[str]:
+    """Split a CSS selector list on top-level commas, preserving ``:is(th, td)``."""
+    parts: list[str] = []
+    depth, start = 0, 0
+    for idx, ch in enumerate(selector):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(selector[start:idx].strip())
+            start = idx + 1
+    parts.append(selector[start:].strip())
+    return [p for p in parts if p]
 
 
 def _sticky_faults(root: _Node, css: str) -> Iterator[str]:
@@ -141,13 +168,12 @@ def _sticky_faults(root: _Node, css: str) -> Iterator[str]:
         if "dcf-grid" not in selector or "position:sticky" not in body or "left:" not in body:
             continue
         pinned = True
-        names = [name.strip() for name in selector.split(",")]
+        names = _split_selectors(selector)
         yield from (
-            f"sticky: {n} pins a second column"
-            for n in names
-            if not n.endswith(("th:first-child", "td:first-child"))
+            f"sticky: {n} pins a second column" for n in names if not _FIRST_COL_SEL.search(n)
         )
-        if "background:" not in body or "z-index:" not in body:
+        has_bg = "background:" in body or "background-color:" in body
+        if not has_bg or "z-index:" not in body:
             yield "sticky: the pinned column does not cover the cells that scroll under it"
     if not pinned:
         yield "sticky: no column is pinned"
@@ -207,7 +233,9 @@ def _input_faults(root: _Node, run_id: int) -> Iterator[str]:
         yield "inputs: the form has no preview or no save"
 
 
-def _panel_faults(root: _Node, turns: Collection[str]) -> Iterator[str]:
+def _panel_faults(
+    root: _Node, turns: Collection[str], *, expect_quotes: bool = False
+) -> Iterator[str]:
     """Each row opens a panel, the panel can fill half the screen, and each quote is verbatim."""
     sides = root.all("aside", attr="data-dcf-side")
     if not sides or not sides[0].all("button", attr="data-dcf-expand"):
@@ -217,27 +245,59 @@ def _panel_faults(root: _Node, turns: Collection[str]) -> Iterator[str]:
         if (key := row.attrs["data-dcf-row"]) not in panels:
             yield f"panel: {key} opens no panel"
     quotes = [q for panel in panels.values() for q in panel.all("div", cls="dcf-quote")]
-    if turns and not quotes:
+    if expect_quotes and not quotes:
         yield "panel: the stored calls give no quote"
     for quote in quotes:
         said = " ".join(p.text() for p in quote.all("p")).strip("“”").removesuffix("...")
-        if not any(said in turn for turn in turns):
+        if not said or not any(said in turn for turn in turns):
             yield f"panel: a quote is not in a stored call: {said[:60]}"
         if not {"dcf-q-P", "dcf-q-C"} & set(quote.attrs["class"].split()):
             yield "panel: a quote does not say if it is prepared or Q&A"
 
 
-def faults(html: str, css: str, *, run_id: int, turns: Collection[str]) -> tuple[str, ...]:
+def _non_quote_text(node: _Node) -> str:
+    """Page text outside verbatim call-quote paragraphs (``.dcf-quote p``)."""
+    out: list[str] = []
+
+    def walk(cur: _Node, *, in_quote: bool) -> None:
+        now_quote = in_quote or (
+            cur.tag == "div" and "dcf-quote" in cur.attrs.get("class", "").split()
+        )
+        for part in cur.parts:
+            if isinstance(part, str):
+                if not (now_quote and cur.tag == "p"):
+                    out.append(part)
+            else:
+                walk(part, in_quote=now_quote)
+
+    walk(node, in_quote=False)
+    return " ".join(" ".join(out).split())
+
+
+def faults(
+    html: str,
+    css: str,
+    *,
+    run_id: int,
+    turns: Collection[str],
+    expect_quotes: bool = False,
+    optional_kpis: Collection[str] = (),
+) -> tuple[str, ...]:
     """Every automated check the page fails. ``turns`` are the speaker turns of the stored calls,
     with single spaces."""
     root = _Tree(html).root
     found = [
-        *_kpi_faults(root),
+        *_kpi_faults(root, optional_kpis=optional_kpis),
         *_sticky_faults(root, css),
         *_view_faults(root),
         *_input_faults(root, run_id),
-        *_panel_faults(root, turns),
+        *_panel_faults(root, turns, expect_quotes=expect_quotes),
     ]
-    leaks = dict.fromkeys(m[0] for m in _LEAK.finditer(root.text()))
+    leaks = dict.fromkeys(
+        [
+            *(m[0] for m in _CITE_LEAK.finditer(root.text())),
+            *(m[0] for m in _RUN_LEAK.finditer(_non_quote_text(root))),
+        ]
+    )
     found += [f"leak: the page shows the internal ID {leak}" for leak in leaks]
     return tuple(dict.fromkeys(found))

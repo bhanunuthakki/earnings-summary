@@ -482,7 +482,9 @@ def packet_run(store: KernelStore, row: sqlite3.Row, *, on: str, gate: bool = Tr
     if gate:
         report = dcf_check.check_run(store, row, on=on)
         blocks = tuple(str(f) for f in report.blocks)
-        escalations = tuple(str(f) for f in cast(Sequence[Any], getattr(report, "escalations", ())))
+        escalations = tuple(
+            str(f) for f in cast(Sequence[Any], getattr(report, "escalations", None) or ())
+        )
         # W2/W3 are cross-artifact brief-to-DCF checks owned by cohesion (C1/C3), never
         # single-run DCF defects.
         shown_findings = [f for f in report.findings if f.id not in {"W2", "W3"}]
@@ -527,6 +529,31 @@ def _call_turns(store: KernelStore, ticker: str) -> list[str]:
     return out
 
 
+_ROW_TOPICS: dict[str, str] = {
+    "customers_m": "customers",
+    "arpac": "customers",
+    "credit_book": "credit",
+    "revenue": "revenue",
+    "revenue_growth": "revenue",
+    "seg_a": "commerce",
+    "gross_profit": "gross_profit",
+    "gross_margin": "gross_profit",
+    "sales_marketing": "sales_marketing",
+    "research_dev": "research_development",
+    "general_admin": "ebit",
+    "credit_losses": "credit",
+    "ebit": "ebit",
+    "ebit_margin": "ebit",
+    "da": "capex",
+    "capex": "capex",
+    "sbc": "ebit",
+    "net_income": "net_income",
+    "net_margin": "net_income",
+    "fcfe": "exit",
+    "owner_fcf": "exit",
+}
+
+
 def packet_presentation(
     store: KernelStore,
     row: sqlite3.Row,
@@ -543,12 +570,49 @@ def packet_presentation(
     strip_list = [*authors(store, row), *([judge_model] if judge_model else [])]
     html = dcf_workspace.workspace_html(store, ticker, row, detail)
     css = STATIC_CSS.read_text("utf-8") if STATIC_CSS.is_file() else ""
+    raw_view = dcf_view_check.read(html)
+    turns = _call_turns(store, ticker) if gate else []
+    rendered_topics = {
+        _ROW_TOPICS[k.removeprefix("view:row:")]
+        for k in raw_view
+        if k.startswith("view:row:") and k.removeprefix("view:row:") in _ROW_TOPICS
+    }
+    topic_keywords = {
+        kw
+        for topic in rendered_topics
+        for kw in dcf_workspace._TOPIC_KEYWORDS.get(topic, ())  # pyright: ignore[reportPrivateUsage]
+    }
+    expect_quotes = bool(
+        turns
+        and topic_keywords
+        and any(
+            re.search(rf"\b{re.escape(kw)}\b", turn, re.IGNORECASE)
+            for turn in turns
+            for kw in topic_keywords
+        )
+    )
+    inputs = cast(dict[str, Any], detail.get("inputs") or {})
+    outputs = cast(dict[str, Any], detail.get("outputs") or {})
+    exit_base = dcf_workspace._ensure_exit_base(  # pyright: ignore[reportPrivateUsage]
+        str(detail.get("engine") or ""), inputs, outputs
+    )
+    optional_kpis: list[str] = []
+    for horizon, label in (("5", "Year-5 Exit IRR"), ("10", "Year-10 Exit IRR")):
+        entry = cast(dict[str, Any], exit_base.get(horizon) or exit_base.get(int(horizon)) or {})
+        if (horizon == "5" and not entry) or entry.get("irr_reason"):
+            optional_kpis.append(label)
     blocks = (
-        dcf_view_check.faults(html, css, run_id=int(row["id"]), turns=_call_turns(store, ticker))
+        dcf_view_check.faults(
+            html,
+            css,
+            run_id=int(row["id"]),
+            turns=turns,
+            expect_quotes=expect_quotes,
+            optional_kpis=optional_kpis,
+        )
         if gate
         else ()
     )
-    raw_view = dcf_view_check.read(html)
 
     fields: dict[str, str] = {}
     p = _Paper()
@@ -615,7 +679,7 @@ def _quoted_text(text: str, quote: str) -> bool:
     return len(said) >= 3 and bool(re.search(edge + re.escape(said) + tail, text))
 
 
-def _fault(p: Packet, found: Any, dimensions: Sequence[str]) -> str | None:
+def _fault(p: Packet, found: Any, dimensions: Sequence[str], *, prefix: str = "run:") -> str | None:
     """Why a finding cannot stand, or None when code can prove what it points to."""
     if not isinstance(found, dict):
         return "is not an object"
@@ -636,8 +700,8 @@ def _fault(p: Packet, found: Any, dimensions: Sequence[str]) -> str | None:
         is_ref_line = True
     else:
         return (
-            f"names {x['cell']!r}, which is not a run:... field or cite line in the packet "
-            "(prefer a run:... key in cell and put cites in evidence)"
+            f"names {x['cell']!r}, which is not a {prefix}... field or cite line in the packet "
+            f"(prefer a {prefix}... key in cell and put cites in evidence)"
         )
     if not _quoted_text(target_text, str(x["quote"])):
         return f"quotes {str(x['quote'])!r}, which {addr} does not contain"
@@ -703,7 +767,7 @@ def parse_presentation(
         return {}, [*faults, "findings is not a list"]
     findings = cast(list[Any], listed)
     for n, found in enumerate(findings, 1):
-        if why := _fault(p, found, facets):
+        if why := _fault(p, found, facets, prefix="view:"):
             faults.append(f"Finding {n} {why}")
     if faults:
         return {}, faults
