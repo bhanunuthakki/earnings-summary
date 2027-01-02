@@ -1177,9 +1177,7 @@ def _own_historical_multiples(
         return None
 
     def _shares_millions(f: facts.ResolvedFact) -> float:
-        if f.unit in ("shares", "count", None):
-            return float(f.value or 0.0) / 1e6
-        return dcf_history.scale_millions(f)
+        return dcf.scale_shares_millions(float(f.value or 0.0), f.unit)
 
     def _split_factor_after(end_str: str) -> float:
         factor = 1.0
@@ -1557,6 +1555,38 @@ def refresh_cash_changes(
     )
 
 
+def refreshed_context_state(
+    store: KernelStore,
+    ticker: str,
+    engine: str,
+    inputs: Mapping[str, Any],
+    source: Mapping[str, Any] | None,
+    held_owner: Collection[str],
+    on: str,
+) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, Any], dict[str, Any]]:
+    """Compute pre-LLM cash and YTD actual refreshes once and return both the raw change maps
+    and the updated ``(context_inputs, context_source)`` shown to Pass 1 and ``modeleval``."""
+    src = dict(source or {})
+    cash_changes, cash_reasons, cash_ff = refresh_cash_changes(
+        store, ticker, inputs, src, held_owner, on, engine=engine
+    )
+    ytd_changes, ytd_reasons = refresh_ytd_changes(store, ticker, engine, inputs, held_owner, on)
+    changes = {**cash_changes, **ytd_changes}
+    reasons = {**cash_reasons, **ytd_reasons}
+    if not changes:
+        return changes, reasons, cash_ff, dict(inputs), src
+    ctx_inputs = dict(inputs)
+    for key, raw_val in changes.items():
+        with suppress(ValueError):
+            ctx_inputs[key] = float(raw_val)
+    ctx_source: dict[str, Any] = {
+        **src,
+        "from_facts": {**cast(dict[str, Any], src.get("from_facts") or {}), **cash_ff},
+        "reasons": {**cast(dict[str, Any], src.get("reasons") or {}), **reasons},
+    }
+    return changes, reasons, cash_ff, ctx_inputs, ctx_source
+
+
 def _enforce_fcff_perpetuity_floor(
     changes: dict[str, str],
     inputs: Mapping[str, Any],
@@ -1861,7 +1891,7 @@ _PROSE_TASK = (
     "Still write every item the skill asks for, each number once and the same as the computed "
     "one. Explain the business logic, the driver calibration and the peer "
     'judgment. In "reasoning", briefly justify the scenario weights (default 25/50/25 '
-    "bear/base/bull) and state the probability-weighted expected value. Compare the peers that "
+    "bear/base/bull). Compare the peers that "
     "have a multiple on file, in prose or in an exit multiple record, explicitly name curated "
     "peers lacking multiples on file when peer coverage is partial, note when own multiple "
     'history is too short to test, and give a short rationale in "excluded_peers" for any you set '
@@ -1891,9 +1921,10 @@ def prompt(ticker: str, text: str, names: list[str], *, gaap: bool = False) -> s
     basis = """Margin basis of this task: ex_sbc. Margins exclude stock compensation: start from \
 the ex-SBC operating margin below, never from GAAP operating income over revenue. The model \
 subtracts stock compensation itself, from each year's cash flow and from the terminal EBIT and \
-EBITDA, so a GAAP margin would charge it twice. Converge capex toward maintenance (capex/D&A near \
-1.0x) by the terminal year; under "Perpetuity" with positive growth, keep terminal_capex_da >= 1.05 \
-so reinvestment obeys g = RR * RONIC. If strategic_investments_m appears in <evidence>, cite its \
+EBITDA, so a GAAP margin would charge it twice. Under "Exit multiple", converge capex toward \
+maintenance (capex/D&A near 1.0x) by the terminal year; under "Perpetuity" with positive growth, \
+keep terminal_capex_da >= 1.05 so reinvestment obeys g = RR * RONIC. If strategic_investments_m \
+appears in <evidence>, cite its \
 footnote [p:ID] or filing [f:ID] directly alongside "strategic investments" and the dollar amount \
 (never invent a cite ID)."""
     if gaap:
@@ -3213,27 +3244,12 @@ def propose(
     sync_reasons: dict[str, str] = {}
     sync_from_facts: dict[str, str] = {}
     sync_price_cite: str | None = None
-    cash_changes, cash_reasons, cash_ff = refresh_cash_changes(
-        store, ticker, inputs, source, held_owner, on, engine=engine
+    refreshed_ch, refreshed_rs, refreshed_ff, context_inputs, context_source = (
+        refreshed_context_state(store, ticker, engine, inputs, source, held_owner, on)
     )
-    synced_changes |= cash_changes
-    sync_reasons |= cash_reasons
-    sync_from_facts |= cash_ff
-    ytd_changes, ytd_reasons = refresh_ytd_changes(store, ticker, engine, inputs, held_owner, on)
-    synced_changes |= ytd_changes
-    sync_reasons |= ytd_reasons
-    context_inputs = (
-        {**inputs, "cash_m": float(cash_changes["cash_m"])} if "cash_m" in cash_changes else inputs
-    )
-    context_source: Mapping[str, Any] = (
-        {
-            **source,
-            "from_facts": {**cast(dict[str, Any], source.get("from_facts") or {}), **cash_ff},
-            "reasons": {**cast(dict[str, Any], source.get("reasons") or {}), **cash_reasons},
-        }
-        if cash_changes
-        else source
-    )
+    synced_changes |= refreshed_ch
+    sync_reasons |= refreshed_rs
+    sync_from_facts |= refreshed_ff
     text = context(
         store,
         ticker,

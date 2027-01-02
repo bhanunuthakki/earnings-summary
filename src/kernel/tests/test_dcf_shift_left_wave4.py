@@ -381,3 +381,111 @@ def test_wave4_shared_helpers_and_unit_equivalence(tmp_path: Path) -> None:
             engine="fcff",
         )
         assert float(chgs["cash_m"]) == pytest.approx(500.0)
+
+
+def test_opus_review_p1_fixes_ccy_shares_fcff_ytd_and_context_refresh(tmp_path: Path) -> None:
+    """Regression coverage for Opus 5.6 full Shift-Left review findings:
+    1) _fact_ccy never treats generic units like MILLIONS/CURRENCY as currency codes.
+    2) scale_shares_millions handles shares_b, mn, shares_k, and raw counts uniformly.
+    3) fcff accepts ytd:quarters as an optional lever in dcf._apply().
+    4) refreshed_context_state exposes refreshed ytd:* figures to Pass 1 context_inputs.
+    """
+    from kernel import dcf_drivers, facts
+
+    ccy_dir = tmp_path / "ccy"
+    ccy_dir.mkdir()
+    with closing(kit.store_for(ccy_dir, "CCYX")) as ccy_store:
+        _add_fact(
+            ccy_store,
+            "CCYX",
+            "fin:cash_and_equivalents",
+            "2026-09-30",
+            "Q3",
+            100.0,
+            unit="MILLIONS",
+            currency=None,
+        )
+        _add_fact(
+            ccy_store,
+            "CCYX",
+            "fin:short_term_investments",
+            "2026-09-30",
+            "Q3",
+            50.0,
+            unit="CURRENCY",
+            currency=None,
+        )
+        _add_fact(
+            ccy_store,
+            "CCYX",
+            "fin:long_term_debt",
+            "2026-09-30",
+            "Q3",
+            200.0,
+            unit="DKK_M",
+            currency=None,
+        )
+        _add_fact(
+            ccy_store,
+            "CCYX",
+            "fin:total_debt",
+            "2026-09-30",
+            "Q3",
+            250.0,
+            unit="USD",
+            currency="CHF",
+        )
+        got_ccy = {
+            f.metric_key: f
+            for f in facts.get(
+                ccy_store,
+                "CCYX",
+                [
+                    "fin:cash_and_equivalents",
+                    "fin:short_term_investments",
+                    "fin:long_term_debt",
+                    "fin:total_debt",
+                ],
+                as_of="2026-12-31",
+            ).facts
+        }
+        assert dcf._fact_ccy(got_ccy["fin:cash_and_equivalents"], "USD") == "USD"  # pyright: ignore[reportPrivateUsage]
+        assert dcf._fact_ccy(got_ccy["fin:short_term_investments"], "EUR") == "EUR"  # pyright: ignore[reportPrivateUsage]
+        assert dcf._fact_ccy(got_ccy["fin:long_term_debt"], "USD") == "DKK"  # pyright: ignore[reportPrivateUsage]
+        assert dcf._fact_ccy(got_ccy["fin:total_debt"], "USD") == "CHF"  # pyright: ignore[reportPrivateUsage]
+
+    assert dcf.scale_shares_millions(1.25, "shares_b") == pytest.approx(1250.0)
+    assert dcf.scale_shares_millions(250.0, "mn") == pytest.approx(250.0)
+    assert dcf.scale_shares_millions(350_000.0, "shares_k") == pytest.approx(350.0)
+    assert dcf.scale_shares_millions(450_000_000.0, "shares") == pytest.approx(450.0)
+
+    assert dcf_drivers.optional_lever("fcff", "ytd:quarters") is True
+    applied = dcf._apply("fcff", dict(synthetic.FCFF), {"ytd:quarters": "3"})  # pyright: ignore[reportPrivateUsage]
+    assert applied["ytd:quarters"] == pytest.approx(3.0)
+
+    ytd_dir = tmp_path / "ytd"
+    ytd_dir.mkdir()
+    with closing(kit.store_for(ytd_dir, "YTDX")) as store:
+        for ptype, pend in (("Q1", "2026-03-31"), ("Q2", "2026-06-30"), ("Q3", "2026-09-30")):
+            _add_fact(store, "YTDX", "fin:revenue", pend, ptype, 300e6)
+            _add_fact(store, "YTDX", "fin:net_cash_from_operating", pend, ptype, 70e6)
+        _add_fact(store, "YTDX", "fin:revenue", "2026-09-30", "9M", 1_401e6)
+        _add_fact(store, "YTDX", "fin:amortization_of_intangible_assets", "2026-09-30", "9M", 222e6)
+        base_inputs: dict[str, Any] = {
+            "fiscal_year_end": dt.date(2026, 12, 31).toordinal(),
+            "balance_date": dt.date(2026, 9, 30).toordinal(),
+            "ytd:quarters": 3.0,
+            "ytd:revenue_m": 600.0,
+            "ytd:operating_cash_flow_m": 140.0,
+        }
+        changes, _, _, ctx_inputs, ctx_source = dcf_assume.refreshed_context_state(
+            store, "YTDX", "driver:acv", base_inputs, {}, (), "2026-12-31"
+        )
+        assert float(changes["ytd:revenue_m"]) == pytest.approx(900.0)
+        assert float(ctx_inputs["ytd:revenue_m"]) == pytest.approx(900.0)
+        assert float(ctx_inputs["ytd:operating_cash_flow_m"]) == pytest.approx(210.0)
+        assert "ytd:revenue_m" in ctx_source.get("reasons", {})
+        # Same-period 9M intangible amortization ratio fallback when FY is absent (e.g. spin-off/IPO)
+        assert dcf_check._intangible_amort_ratio(  # pyright: ignore[reportPrivateUsage]
+            store, "YTDX", "USD", "2026-12-31"
+        ) == pytest.approx(222.0 / 1_401.0)

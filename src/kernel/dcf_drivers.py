@@ -398,6 +398,8 @@ def optional_lever(engine: str, key: str) -> bool:
     optional overlay credit-allowance / credit-stub input
     (``open:credit_allowance_m``, ``credit_allowance_pct``, ``credit_allowance_pct:1..10``,
     ``ytd:credit_provision_addback_m``) a run may add or drop."""
+    if engine == "fcff" and key == "ytd:quarters":
+        return True
     if engine.startswith(PREFIX) and key in CASE_RONIC_KEYS:
         return True
     if engine == f"{PREFIX}take_rate" and (
@@ -716,13 +718,11 @@ def _capital_check(f: Numbers, rows: list[dict[str, Any]]) -> dict[str, Any]:
         if early_cx and late_cx
         else None
     )
-    check = "UNAVAILABLE" if got is None else ("REVIEW" if got < f.get("ronic", RONIC) else "OK")
     return {
         "new_capital_return": got,
         "early_capital_return": early_got,
         "late_capital_return": late_got,
         "capex_intensity_fade": capex_fade,
-        "new_capital_check": check,
     }
 
 

@@ -2057,8 +2057,21 @@ def _fact_ccy(fact: ResolvedFact | None, fallback: str) -> str:
     raw_unit = str(fact.unit or "").upper()
     for suffix in ("_M", "_K", "_B", "_MN", "_BN"):
         if raw_unit.endswith(suffix):
-            return raw_unit[: -len(suffix)]
-    return raw_unit or fallback.upper()
+            raw_unit = raw_unit[: -len(suffix)]
+            break
+    return raw_unit if len(raw_unit) == 3 and raw_unit.isalpha() else fallback.upper()
+
+
+def scale_shares_millions(val: float, unit: str | None) -> float:
+    """Convert a share-count value into millions of shares consistently across engines and gates."""
+    u = str(unit or "").lower().strip()
+    if u in {"shares_b", "billions", "billion", "b", "bn"} or "billion" in u:
+        return val * 1_000.0
+    if u in {"shares_m", "millions", "million", "m", "mn"} or "million" in u or u.endswith("_m"):
+        return val
+    if u in {"shares_k", "thousands", "thousand", "k"} or "thousand" in u or u.endswith("_k"):
+        return val / 1_000.0
+    return val / 1e6
 
 
 def liquid_cash_ceiling(
@@ -2296,13 +2309,7 @@ def balance_sheet_bridge(store: KernelStore, ticker: str, as_of: str) -> dict[st
     from kernel import dcf_history, facts
 
     def _shares_m(f: ResolvedFact) -> float:
-        val = float(f.value or 0.0)
-        u = str(f.unit or "").lower()
-        if "million" in u or u in {"m", "shares_m"}:
-            return val
-        if "thousand" in u or u in {"k", "shares_k"}:
-            return val / 1e3
-        return val / 1e6
+        return scale_shares_millions(float(f.value or 0.0), f.unit)
 
     dil_rows = sorted(
         (f for f in plain if f.metric_key == _SEED_FACTS["shares"] and (f.value or 0) > 0),

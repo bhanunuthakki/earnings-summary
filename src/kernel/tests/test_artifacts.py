@@ -901,3 +901,90 @@ def test_inverted_financial_gate_allowlist_and_prose_digit_exemption(store: Kern
         "EPS was $5.00 — 3 quarters remain.",
     ):
         assert len(list(artifacts.figures(ok_after_dash))) == 1, ok_after_dash
+
+
+def test_halfway_billion_rounding_ulp_and_near_twin(store: KernelStore) -> None:
+    """gate-v24: exact half-way billion rounding (8,545M -> 8.54B) passes via scale-relative
+    IEEE-754 epsilon on both [f:] and inline [p:] text, while a near-twin outside half-ULP
+    (8,546M -> 8.54B) is still rejected."""
+    assert artifacts.GATE_VERSION == "gate-v24"
+    store.begin()
+    store.ensure_metrics(
+        [
+            {
+                "key": "fin:depreciation_and_amortization",
+                "family": "financial",
+                "label": "D&A",
+                "issuer_id": None,
+            }
+        ]
+    )
+    doc = store.insert_one(
+        "documents",
+        {
+            "issuer_id": 1,
+            "source": "sec_20f",
+            "kind": "sec_20f",
+            "period_end": END,
+            "filed_at": "2026-02-05",
+            "fetched_at": "2026-02-05T00:00:00Z",
+            "sha256": "ulp-20f",
+        },
+    )
+    f_exact = store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "document_id": doc,
+            "metric_key": "fin:depreciation_and_amortization",
+            "period_end": END,
+            "period_type": "FY",
+            "value": 8_545_000_000.0,
+            "unit": "DKK",
+            "currency": "DKK",
+            "kind": "reported",
+            "status": "admitted",
+            "extractor": "test",
+        },
+    )
+    f_near_twin = store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "document_id": doc,
+            "metric_key": "fin:depreciation_and_amortization",
+            "period_end": "2024-12-31",
+            "period_type": "FY",
+            "value": 8_546_000_000.0,
+            "unit": "DKK",
+            "currency": "DKK",
+            "kind": "reported",
+            "status": "admitted",
+            "extractor": "test",
+        },
+    )
+    p_exact = store.insert_one(
+        "passages",
+        {
+            "document_id": doc,
+            "kind": "document_text",
+            "locator_json": '{"part": 1}',
+            "text": "Depreciation and amortization was DKK 8,545 million in 2025.",
+        },
+    )
+    p_near_twin = store.insert_one(
+        "passages",
+        {
+            "document_id": doc,
+            "kind": "document_text",
+            "locator_json": '{"part": 2}',
+            "text": "Depreciation and amortization was DKK 8,546 million in 2024.",
+        },
+    )
+    store.commit()
+    assert artifacts.check(store, f"D&A was DKK 8.54 billion [f:{f_exact}].", issuer_id=1)[0] == []
+    assert artifacts.check(store, f"D&A was DKK 8.54 billion [p:{p_exact}].", issuer_id=1)[0] == []
+    bad_f = artifacts.check(store, f"D&A was DKK 8.54 billion [f:{f_near_twin}].", issuer_id=1)[0]
+    assert [f.reason for f in bad_f] == ["figure_not_in_cited_source"]
+    bad_p = artifacts.check(store, f"D&A was DKK 8.54 billion [p:{p_near_twin}].", issuer_id=1)[0]
+    assert [f.reason for f in bad_p] == ["figure_not_in_cited_source"]

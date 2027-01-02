@@ -1357,10 +1357,9 @@ def test_context_and_review_diagnostics_expose_strategic_investments_and_ytd_cfo
     assert "strategic_investments_m: 123.125m" in asked
     assert f"${123.125 / inputs['diluted_shares_m']:.15g} per traded share" in asked
     assert "% of base model equity value" in asked
-    cfo = next(line for line in asked.splitlines() if line.startswith("YTD CFO GAP"))
-    assert "model 310m vs summed reported quarterly CFO 252m" in cfo
-    assert cfo.count("[f:") == 3
-    # Shift-Left Wave 2 auto-refreshes stale ytd:operating_cash_flow_m from 310 -> 252
+    # Shift-Left auto-refreshes stale ytd:operating_cash_flow_m (310 -> 252) before Pass 1,
+    # so neither Pass 1 nor review diagnostics see a stale YTD CFO GAP.
+    assert not any(line.startswith("YTD CFO GAP") for line in asked.splitlines())
     assert float(got["synced_changes"]["ytd:operating_cash_flow_m"]) == pytest.approx(252.0)
     assert not any(
         line.startswith("YTD CFO GAP") for line in got["diagnostics"]["balance_evidence"]
