@@ -927,3 +927,56 @@ def test_wave2b_line_item_index_and_stage_varying_roic(tmp_path: Path) -> None:
             ronic=0.22, blended=0.06, late=0.24, y10_roic=0.22, fade=0.007, early_capex_pct=0.02
         )
         assert any(f.severity == "block" for f in t4_light)
+
+
+def test_wave2_gate_repair_route_and_reread_mixed_columns(tmp_path: Path) -> None:
+    """Every dcf_assumptions* purpose in dcf_assume.py must be registered in harness.ROUTES
+    and PURPOSE_SKILL, and extract.reread_release() must safely insert mixed result + guidance
+    fact rows without KeyError."""
+    from kernel import harness
+
+    for purpose in (
+        "dcf_assumptions",
+        "dcf_assumptions_review",
+        "dcf_assumptions_reconcile",
+        "dcf_assumptions_repair",
+        "dcf_assumptions_gate_repair",
+    ):
+        assert purpose in harness.ROUTES, f"{purpose} missing from harness.ROUTES"
+        assert purpose in harness.PURPOSE_SKILL, f"{purpose} missing from harness.PURPOSE_SKILL"
+
+    with closing(kit.store_for(tmp_path, "TDGX")) as store:
+        assert harness.route(store, "dcf_assumptions_gate_repair").model
+        # Mixed result + guidance columns in reread_release must group cleanly by column shape
+        iid = store.issuer_id("TDGX")
+        assert iid is not None
+        html = (
+            b"<html><body><p>Consolidated Balance Sheet ($ in millions)</p>"
+            b"<table><tr><td>ASSETS</td><td>30 Sep 2026</td></tr>"
+            b"<tr><td>Cash and cash equivalents</td><td>1,200</td></tr></table>"
+            b"<p>Financial Forecast ($ in millions)</p>"
+            b"<table><tr><td>Line</td><td>Twelve Months Ending December 31, 2027</td></tr>"
+            b"<tr><td>Total revenue</td><td>9,500</td></tr></table></body></html>"
+        )
+        import hashlib
+
+        sha = hashlib.sha256(html).hexdigest()
+        blob = store.blob(sha)
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(html)
+        store.begin()
+        doc_id = store.insert_one(
+            "documents",
+            {
+                "issuer_id": iid,
+                "kind": "sec_earnings_filing",
+                "period_end": "2026-09-30",
+                "filed_at": "2026-11-05",
+                "fetched_at": "2026-11-05T00:00:00Z",
+                "sha256": sha,
+                "bytes_status": "copied",
+            },
+        )
+        added = extract.reread_release(store, doc_id)
+        store.commit()
+        assert added >= 2
