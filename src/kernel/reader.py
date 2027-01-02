@@ -2096,6 +2096,7 @@ def _why(record: object) -> str:
             + f"<br><small class='k-label'>Withheld: {escape(_failures(rec['withheld']))}</small>"
         )
     texts = (("anchor", "Anchor"), ("counter_argument", "Against"), ("observable", "Watch"))
+    texts += (("basis_note", "Basis"),) if "basis_note" in rec else ()
     return head + "".join(
         f"<br><small><b>{label}:</b> {_cites(str(rec.get(k, '')))}</small>" for k, label in texts
     )

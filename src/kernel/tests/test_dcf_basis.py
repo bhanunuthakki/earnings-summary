@@ -421,3 +421,55 @@ def test_a_proposed_margin_is_put_on_the_basis_of_a_gaap_run(store: KernelStore)
     assert [x for x in got["record_issues"] if "is not the reported stock compensation" in x]
     with pytest.raises(dcf.DcfError, match="cannot be saved"):
         dcf_assume.save(store, "ACME", got, on=ON)
+
+
+def test_the_words_of_a_gaap_run_name_the_basis_it_stores(store: KernelStore) -> None:
+    seedable(store, "ACME", 1, 2_400e6)  # GAAP 20%, stock compensation 5%
+    rate: dict[str, Any] = {"near_sbc_pct": 0.05, "terminal_sbc_pct": 0.04}
+    records = [assumption_record(f, "") | {"anchor": "The release."} for f in DRIVERS]
+    answer = assumption_answer("", near_term_op_margin=0.26, assumption_records=records)
+    answer["narrative"] = "The GAAP margin widens as sales grow faster than staff."
+    asked: list[str] = []
+
+    def propose() -> dict[str, Any]:
+        def fake(prompt: str) -> llm.Completion:
+            asked.append(prompt)
+            return llm.Completion(text=json.dumps(answer), model="test")
+
+        return dcf_assume.propose(store, "ACME", on=ON, complete=fake)
+
+    _legacy(store, **rate, margin_basis="ex_sbc")
+    assert all("basis_note" not in rec for rec in propose()["why"].values())
+    assert "This run stores its margins as GAAP" not in asked[0]
+    _legacy(store, **rate, margin_basis="gaap")
+    got = propose()
+    assert "call the model's margins GAAP, after stock compensation" in asked[1]
+    note = (
+        "The run stores a GAAP margin of 21.0%, after stock compensation. "
+        "Before it, the margin is 26.0%."
+    )
+    assert got["why"]["near_op_margin"]["basis_note"] == note
+    assert note in reader.assume_page(store, "ACME", got)
+    run = json.loads(dcf_assume.save(store, "ACME", got, on=ON)["detail_json"])
+    assert run["inputs"]["near_op_margin"] == 0.21
+    assert run["source"]["assumption_pass"]["why"]["near_op_margin"]["basis_note"] == note
+
+
+def test_new_segment_growth_drops_the_notes_on_the_path_it_replaced(store: KernelStore) -> None:
+    notes = {
+        "seg:Core:near": "Core grows 45%.",
+        "seg:Core:terminal": "Core fades to 5%.",
+        "seg:Core:base": "Core revenue, FY2025.",
+        "seg:New:terminal": "New fades to 6%.",
+        "growth_fade_curvature": "Front-loads the fade from 45% to 5%.",
+        "beta": "Cyclical.",
+    }
+    source = {"kind": "owner_edit", "reasons": notes}
+    dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source=source)
+
+    def kept(changes: dict[str, str], note: dict[str, Any] | None = None) -> set[str]:
+        return set(_source(dcf.edit(store, "ACME", changes, on=ON, note=note))["reasons"])
+
+    fresh: dict[str, Any] = {"assumption_pass": {}}
+    assert kept({"tax_rate": "0.2"}, fresh) == set(notes)
+    assert kept({"seg:Core:term": "0.03"}, fresh) == {"seg:Core:base", "seg:New:terminal", "beta"}

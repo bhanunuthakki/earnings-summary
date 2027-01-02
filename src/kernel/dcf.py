@@ -2602,6 +2602,37 @@ def new(
     )
 
 
+def reasons_kept(
+    source: Mapping[str, Any], changes: Iterable[str], *, fresh_pass: bool
+) -> dict[str, Any]:
+    """The input notes of a run's source that still hold once ``changes`` are made. A fresh
+    assumption pass that moves a segment's growth also drops the notes on the path it replaced:
+    that segment's other growth notes and the one on the shape of the fade, which quotes it."""
+    changed = set(changes)
+    edited = changed | {k.rsplit(":", 1)[0] for k in changed if ":" in k}
+    edited |= {
+        k.split(":", 1)[1].rsplit(":", 1)[0]
+        for k in changed
+        if k.startswith(("base:", "bear:", "bull:"))
+    }
+    stale_prefixes: tuple[str, ...] = ()
+    if fresh_pass:
+        stale_prefixes = ("consensus:", "base:", "bear:", "bull:")
+        edited |= {"exit_multiple", "exit_multiple_y5", "exit_fcf_multiple", "company_class"}
+        grown = {
+            k.rsplit(":", 1)[0]
+            for k in changed
+            if k.startswith("seg:") and k.endswith((":near", ":term"))
+        }
+        edited |= {f"{seg}:{part}" for seg in grown for part in ("near", "term", "terminal")}
+        edited |= {"growth_fade_curvature"} if grown else set()
+    return {
+        k: v
+        for k, v in cast(dict[str, Any], source.get("reasons") or {}).items()
+        if k not in edited and not k.startswith(stale_prefixes)
+    }
+
+
 def edit(
     store: KernelStore,
     ticker: str,
@@ -2659,21 +2690,8 @@ def edit(
             )
         return out
     prev_source = cast(dict[str, Any], detail.get("source") or {})
-    edited_keys = set(changes) | {k.rsplit(":", 1)[0] for k in changes if ":" in k}
-    edited_keys |= {
-        k.split(":", 1)[1].rsplit(":", 1)[0]
-        for k in changes
-        if k.startswith(("base:", "bear:", "bull:"))
-    }
     fresh_pass = bool(note and "assumption_pass" in note)
-    stale_prefixes = ("consensus:", "base:", "bear:", "bull:")
-    stale_exact = {"exit_multiple", "exit_multiple_y5", "exit_fcf_multiple", "company_class"}
-    kept_reasons = {
-        k: v
-        for k, v in cast(dict[str, Any], prev_source.get("reasons") or {}).items()
-        if k not in edited_keys
-        and not (fresh_pass and (k.startswith(stale_prefixes) or k in stale_exact))
-    }
+    kept_reasons = reasons_kept(prev_source, changes, fresh_pass=fresh_pass)
     if note and isinstance(note.get("reasons"), dict):
         kept_reasons |= cast(dict[str, Any], note["reasons"])
     kept_price_cite = (
