@@ -121,6 +121,7 @@ def paid_out(
     cost_of_debt = float(f.get("cost_of_debt", 0.0))
     tax_keep = 1.0 - float(f["long_run_tax_rate"])
     ronic = float(f.get("ronic", RONIC))
+    ke = float(dcf_drivers.cost_of_equity(f))
     times = [float(t) for t in dcf_drivers._discount_years(f)]  # pyright: ignore[reportPrivateUsage]
     left_days = float(f["fiscal_year_end"]) - float(f["valuation_date"])
     first_share = (float(f["fiscal_year_end"]) - float(f["balance_date"])) / DAYS
@@ -193,6 +194,8 @@ def paid_out(
             "implied_exit_pe_basis": "paid_out_gaap_post_sbc",
             "irr": irr,
             "irr_reason": reason,
+            "hurdle_basis": "cost_of_equity",
+            "hurdle_rate": ke,
             "moic": moic,
             "flows": [[round(t, 6), round(a, 6)] for t, a in flows],
         }
@@ -202,6 +205,8 @@ def paid_out(
 def paid_out_fcfe(
     f: Mapping[str, Any],
     rows: Sequence[Mapping[str, Any]],
+    *,
+    cost_of_equity: float | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Compute Option B (``paid_out``) Year-5 and Year-10 Exit IRR for ``platform_fcfe``.
 
@@ -209,6 +214,21 @@ def paid_out_fcfe(
     purchase = entry_purchase(f, "shares", traded=False)
     if purchase is None:
         return {}
+    if cost_of_equity is not None:
+        ke: float | None = float(cost_of_equity)
+    elif f.get("derive_ke_capm") and all(
+        isinstance(f.get(k), (int, float)) and not isinstance(f.get(k), bool)
+        for k in ("risk_free_rate", "beta", "equity_risk_premium")
+    ):
+        ke = (
+            float(f["risk_free_rate"])
+            + float(f["beta"]) * float(f["equity_risk_premium"])
+            + float(f.get("country_risk_premium") or 0.0)
+        )
+    elif isinstance(f.get("ke"), (int, float)) and not isinstance(f.get("ke"), bool):
+        ke = float(f["ke"])
+    else:
+        ke = None
     payouts = [float(r.get("fcfe") or 0.0) for r in rows]
     raw_base_pe = f.get("exit_pe")
     base_pe = (
@@ -268,6 +288,8 @@ def paid_out_fcfe(
             "implied_exit_pe": multiple if ni > 0 else None,
             "irr": irr,
             "irr_reason": reason,
+            "hurdle_basis": "cost_of_equity",
+            "hurdle_rate": ke,
             "moic": moic,
             "flows": [[round(t, 6), round(a, 6)] for t, a in flows],
         }
@@ -278,11 +300,26 @@ def paid_out_fcff(
     f: Mapping[str, Any],
     rows: Sequence[Mapping[str, Any]],
     wacc: float,
+    *,
+    cost_of_equity: float | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Compute Option B (``paid_out``) Year-5 and Year-10 Exit IRR for ``fcff``."""
     purchase = entry_purchase(f, "diluted_shares_m")
     if purchase is None or not rows:
         return {}
+    if cost_of_equity is not None:
+        ke: float | None = float(cost_of_equity)
+    elif all(
+        isinstance(f.get(k), (int, float)) and not isinstance(f.get(k), bool)
+        for k in ("risk_free_rate", "beta", "equity_risk_premium")
+    ):
+        ke = (
+            float(f["risk_free_rate"])
+            + float(f["beta"]) * float(f["equity_risk_premium"])
+            + float(f.get("country_risk_premium") or 0.0)
+        )
+    else:
+        ke = None
     cash = float(f.get("cash_m") or 0.0)
     debt = float(f.get("total_debt_m") or 0.0)
     tax = float(f.get("tax_rate") or 0.0)
@@ -392,6 +429,8 @@ def paid_out_fcff(
             "implied_exit_pe_basis": "paid_out_gaap_post_sbc",
             "irr": irr,
             "irr_reason": reason,
+            "hurdle_basis": "cost_of_equity",
+            "hurdle_rate": ke,
             "moic": moic,
             "flows": [[round(t, 6), round(a, 6)] for t, a in flows],
         }

@@ -124,13 +124,14 @@ def segments(i: Mapping[str, Any]) -> list[str]:
 
 
 def fcff_wacc(i: Mapping[str, Any]) -> float:
-    """CAPM WACC with market-value weights. With ``adr_ratio`` the price is the US listing's
-    quote per depositary share, so the market cap is put in the reporting currency first
-    (price / (ADR ratio x FX) per ordinary share); without it the legacy rule stands."""
+    """CAPM WACC with market-value weights. Market cap is translated into the reporting currency
+    via ``price / (adr_ratio * fx_to_usd)`` so USD quotes always match local-currency debt even
+    when ``adr_ratio`` is omitted."""
     f = _nums(i)
     cap = f["price"] * f["diluted_shares_m"]
-    if "adr_ratio" in f:
-        cap = cap / (f["adr_ratio"] * f.get("fx_to_usd", 1.0))
+    traded = f.get("adr_ratio", 1.0) * f.get("fx_to_usd", 1.0)
+    if traded > 0:
+        cap = cap / traded
     weight = cap / (cap + f["total_debt_m"]) if cap + f["total_debt_m"] > 0 else 1.0
     owners = capm(f)
     return weight * owners + (1 - weight) * f["cost_of_debt"] * (1 - f["tax_rate"])
@@ -184,6 +185,7 @@ def fcff(i: Mapping[str, Any], *, include_exit: bool = True) -> dict[str, Any]:
         previous = r["revenue"]
     override = f.get("wacc_override")
     wacc = override if override else fcff_wacc(i)
+    ke = capm(f)
     last, method, g = rows[-1], i["terminal_method"], f.get("terminal_growth_g", 0.0)
 
     def perpetuity() -> tuple[float, float]:
@@ -235,13 +237,17 @@ def fcff(i: Mapping[str, Any], *, include_exit: bool = True) -> dict[str, Any]:
         "value_per_share": per_share * f.get("adr_ratio", 1.0) * f.get("fx_to_usd", 1.0),
         "value_per_share_reporting": per_share,
         "wacc": wacc,
+        "cost_of_equity": ke,
+        "growth_fade_curvature": curve,
+        "pv_flows_m": pv,
+        "pv_terminal_m": pv_tv,
         "operating_value_m": operating,
         "equity_value_m": equity,
         "terminal_share": share,
         "guidance": guidance_out,
         "rows": rows,
     }
-    if include_exit and (exit_out := dcf_exit.paid_out_fcff(i, rows, wacc)):
+    if include_exit and (exit_out := dcf_exit.paid_out_fcff(i, rows, wacc, cost_of_equity=ke)):
         out["exit"] = {"base": exit_out}
     return out
 
@@ -380,7 +386,7 @@ def platform_fcfe(i: Mapping[str, Any], *, include_exit: bool = True) -> dict[st
         "value_per_share_exit_pe": by_pe,
         "rows": rows,
     }
-    if include_exit and (exit_out := dcf_exit.paid_out_fcfe(i, rows)):
+    if include_exit and (exit_out := dcf_exit.paid_out_fcfe(i, rows, cost_of_equity=ke)):
         out["exit"] = {"base": exit_out}
     return out
 
@@ -1158,9 +1164,10 @@ def save(
             from kernel import dcf_check
 
             report = dcf_check.check_run(store, row, on=on)
-            if report.blocks:
+            save_blocks = [b for b in report.blocks if b.id in dcf_check.SAVE_GATE_IDS]
+            if save_blocks:
                 raise DcfError(
-                    f"{ticker}: blocked by DCF gate: {'; '.join(str(b) for b in report.blocks)}"
+                    f"{ticker}: blocked by DCF gate: {'; '.join(str(b) for b in save_blocks)}"
                 )
     except Exception:
         store.rollback_to(sp)
@@ -1556,6 +1563,60 @@ SHARED_PREFIX = "dcf:shared:"
 SHARED_KEYS = ("risk_free_rate", "equity_risk_premium", "tax_rate")
 US_10Y = "macro:us_10y"  # stored in percent
 RATE_DRIFT_BPS = 25
+# Structural 10Y sovereign nominal risk-free midpoints by reporting currency, used when a
+# currency-matched ``macro:10y_<ccy>`` series row is not stored (never copy US 10Y onto CHF/DKK/TWD).
+CURRENCY_RF_DEFAULTS: dict[str, float] = {
+    "USD": 0.043,
+    "EUR": 0.026,
+    "CHF": 0.008,
+    "JPY": 0.012,
+    "DKK": 0.026,
+    "GBP": 0.044,
+    "TWD": 0.016,
+    "CNY": 0.022,
+    "HKD": 0.038,
+    "CAD": 0.035,
+    "AUD": 0.043,
+    "INR": 0.069,
+    "BRL": 0.125,
+    "MXN": 0.098,
+    "KRW": 0.032,
+    "SEK": 0.025,
+    "NOK": 0.038,
+}
+
+
+def risk_free_rate_for(
+    store: KernelStore | None,
+    ticker: str,
+    reporting_currency: str | None = None,
+    *,
+    on: str | None = None,
+) -> tuple[float, str | None]:
+    """Currency-matched 10-year risk-free rate (decimal) and optional ``[s:id]`` series cite.
+
+    Checks ``macro:10y_<ccy>`` (and ``macro:us_10y`` for USD) in ``series`` first, normalizing
+    percent-stored yields (``4.84 -> 0.0484``). For non-USD currencies without a stored series row,
+    falls back to ``CURRENCY_RF_DEFAULTS`` rather than copying the US 10-year Treasury rate.
+    """
+    ccy = (reporting_currency or issuers.currency(ticker) or "USD").upper()
+    if store is not None:
+        keys = (
+            (f"macro:10y_{ccy.lower()}", US_10Y) if ccy == "USD" else (f"macro:10y_{ccy.lower()}",)
+        )
+        for key in keys:
+            quote = store.series(key, end=on, latest_only=True)
+            if quote and quote[0]["value"] is not None:
+                raw = float(quote[0]["value"])
+                is_pct = str(quote[0]["unit"] or "").lower() in ("percent", "%", "pct")
+                return (raw / 100.0 if (is_pct or raw > 1.0) else raw), f"[s:{quote[0]['id']}]"
+        if ccy == "USD":
+            common = shared(store, on)
+            if common is not None and "risk_free_rate" in common.get("values", {}):
+                return float(common["values"]["risk_free_rate"]), None
+    return CURRENCY_RF_DEFAULTS.get(ccy, CURRENCY_RF_DEFAULTS["USD"]), None
+
+
 # The input that carries the shared tax rate, per engine that reads the set (legacy builders):
 # holdco_sotp recorded the set without using it; ON's model and carried values have none.
 SHARED_TAX = {
@@ -2553,8 +2614,12 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
         if key not in missing:
             cites[key] = " ".join(f.cite for _, f in used)
     capex = outflow("capex", "capex_y1_m", 0.04) * rev * (1 + growth) / 1e6
+    rf_rate, rf_cite = risk_free_rate_for(store, ticker, reported, on=on)
+    if rf_cite is not None:
+        cites["risk_free_rate"] = rf_cite
     inputs: Inputs = {
         **SEED_ASSUMED,
+        **({"risk_free_rate": rf_rate} if reported != "USD" or rf_cite is not None else {}),
         "seg:Total company:base": rev / 1e6,
         "seg:Total company:near": growth,
         "margin_basis": "ex_sbc",
@@ -2592,7 +2657,10 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     if common is not None:  # the shared set replaces the seed rates; the reported rate is kept
         if "tax_rate" in cites:
             held["reported_tax_rate"] = {"value": tax_rate, "cite": cites.pop("tax_rate")}
-        inputs |= shared_inputs("fcff", inputs, common["values"])
+        shared_vals = shared_inputs("fcff", inputs, common["values"])
+        if reported != "USD":
+            shared_vals.pop("risk_free_rate", None)  # never overwrite non-USD r_f with US 10Y
+        inputs |= shared_vals
         held["shared"] = {"version": common["version"]}
     source = {
         "kind": "seeded",
@@ -2793,6 +2861,48 @@ def edit(
     }
     if kept_reasons:
         merged_source["reasons"] = kept_reasons
+    engine = str(detail["engine"])
+    if engine == "fcff" or engine in dcf_drivers.ENGINES:
+        from kernel import dcf_assume, dcf_diagnostics
+
+        with contextlib.suppress(DcfError, KeyError, ValueError, TypeError):
+            recomputed = run(engine, inputs)
+            spec = dcf_drivers.load_spec(ticker) if engine in dcf_drivers.ENGINES else None
+            preview_like: dict[str, Any] = {**recomputed, "source": merged_source}
+            if engine in dcf_drivers.ENGINES:
+                from kernel import dcf_history
+
+                preview_like["history"] = dcf_history.model_history(
+                    store,
+                    ticker,
+                    engine,
+                    inputs,
+                    on=on,
+                    spec=spec,
+                    outputs=recomputed["outputs"],
+                )
+            fresh_diag, _ = dcf_diagnostics.compute(
+                store, ticker, engine, base, inputs, preview_like, spec, on
+            )
+            preview_like["diagnostics"] = fresh_diag
+            fresh_summary = dcf_assume.build_factual_summary(preview_like, prior_run=base)
+            if isinstance(merged_source.get("assumption_pass"), dict):
+                ap = dict(cast(dict[str, Any], merged_source["assumption_pass"]))
+                ap["diagnostics"] = fresh_diag
+                cur_base = cast(
+                    Mapping[str, Any],
+                    cast(Mapping[str, Any], ap.get("facts_summary") or {}).get("headline") or {},
+                ).get("base")
+                new_base = recomputed["outputs"]["value_per_share"]
+                stale_summary = not isinstance(cur_base, (int, float)) or abs(
+                    float(cur_base) - float(new_base)
+                ) > 1e-4 * max(1.0, abs(float(new_base)))
+                if stale_summary:
+                    ap["facts_summary"] = fresh_summary
+                merged_source["assumption_pass"] = ap
+            else:
+                merged_source["diagnostics"] = fresh_diag
+                merged_source["facts_summary"] = fresh_summary
     return save(
         store,
         ticker,

@@ -48,6 +48,7 @@ def test_year5_pv_compares_unlevered_stub_and_matched_bridge_to_headline(
     inputs: dict[str, Any] = {
         **synthetic.FCFF,
         "terminal_basis": "EV/FCF",
+        "beta": 1.3,
         "wacc_override": 0.10,
         "valuation_date": start,
         "fiscal_year_end": start + 183,
@@ -130,7 +131,10 @@ def test_material_strategic_investments_require_amount_disclosure(
     tmp_path: Path, note: str, amount: float, warns: bool
 ) -> None:
     inputs = {**synthetic.ACV, "strategic_investments_m": amount}
-    source = {"assumption_pass": {"prose": {"narrative": note}}}
+    source = {
+        "from_facts": {"strategic_investments_m": "[f:1]"},
+        "assumption_pass": {"prose": {"narrative": note}},
+    }
     with closing(kit.store_for(tmp_path, "NOW")) as store:
         row = kit.saved(store, "NOW", "driver:acv", inputs, source=source)
         report = dcf_check.check_run(store, row)

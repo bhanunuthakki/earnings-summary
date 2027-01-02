@@ -429,7 +429,10 @@ def workspace_html(
     else:
         report = dcf_check.check_run(store, row)
         grade_lbl = _grade_badge(store, ticker)
-        checks_sub = f"{len(report.blocks)} blocks · {len(report.flags)} flags"
+        checks_sub = (
+            f"{len(report.blocks)} blocks · {len(report.escalations)} escalations · "
+            f"{len(report.flags)} flags"
+        )
 
     wacc_val = outputs.get("wacc")
     ke_val = outputs.get("cost_of_equity")

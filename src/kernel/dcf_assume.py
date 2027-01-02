@@ -21,6 +21,7 @@ import json
 import math
 import re
 import sqlite3
+import statistics
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
@@ -356,14 +357,138 @@ def _is_stale_prose_gap(key: str) -> bool:
     return " " in key.strip()
 
 
-def _carried_source_lines(source: Mapping[str, Any], *, hide_price: bool = False) -> list[str]:
+_CARRIED_BALANCE_KEYS: tuple[str, ...] = (
+    "strategic_investments_m",
+    "total_debt_m",
+    "cash_m",
+    "diluted_shares_m",
+    "overlay_acv_m",
+)
+_PRIMARY_CITE_RE = re.compile(r"\[[fp]:\d+\]")
+_SERIES_ONLY_CITE_RE = re.compile(r"\[s:\d+\]")
+
+
+def resolve_carried_provenance(
+    store: KernelStore,
+    ticker: str,
+    inputs: Mapping[str, Any],
+    source: Mapping[str, Any] | None,
+    on: str,
+) -> dict[str, str]:
+    """Resolve primary filing ``[f:id]`` / ``[p:id]`` citations for carried balance-sheet inputs
+    (``strategic_investments_m``, ``total_debt_m``, ``cash_m``, ``diluted_shares_m``,
+    ``overlay_acv_m``) instead of citing ``[s:prior_run_id]``."""
+    src = source or {}
+    found: dict[str, str] = {}
+    for bucket in (
+        cast(Mapping[str, Any], src.get("from_facts") or {}),
+        cast(Mapping[str, Any], src.get("refreshed") or {}),
+        cast(Mapping[str, Any], src.get("reasons") or {}),
+    ):
+        for key in _CARRIED_BALANCE_KEYS:
+            if key in found:
+                continue
+            raw = bucket.get(key) or (
+                bucket.get("open:overlay_acv_m") if key == "overlay_acv_m" else None
+            )
+            if isinstance(raw, str) and (cites := _PRIMARY_CITE_RE.findall(raw)):
+                found[key] = " ".join(dict.fromkeys(cites))
+    for entry in cast(list[dict[str, Any]], src.get("overrides") or []):
+        k = str(entry.get("key") or "")
+        k_norm = "overlay_acv_m" if k == "open:overlay_acv_m" else k
+        if (
+            k_norm in _CARRIED_BALANCE_KEYS
+            and k_norm not in found
+            and (cites := _PRIMARY_CITE_RE.findall(str(entry.get("reason") or "")))
+        ):
+            found[k_norm] = " ".join(dict.fromkeys(cites))
+
+    present = {
+        k
+        for k in _CARRIED_BALANCE_KEYS
+        if k in inputs or (k == "overlay_acv_m" and "open:overlay_acv_m" in inputs)
+    }
+    missing = present - set(found)
+    if not missing:
+        return found
+
+    if missing & {"cash_m", "total_debt_m", "diluted_shares_m"}:
+        with suppress(KeyError, ValueError, TypeError, dcf.DcfError):
+            bridge_cites = cast(
+                dict[str, tuple[str, ...]],
+                dcf.balance_sheet_bridge(store, ticker, on).get("cites") or {},
+            )
+            for k in ("cash_m", "total_debt_m", "diluted_shares_m"):
+                if k in missing and bridge_cites.get(k):
+                    found[k] = " ".join(bridge_cites[k])
+
+    issuer_id = store.issuer_id(ticker)
+    if (
+        "strategic_investments_m" in missing
+        and (_number(inputs.get("strategic_investments_m")) or 0.0) > 0
+    ):
+        strat_keys = [
+            "fin:strategic_investments",
+            "fin:long_term_investments",
+            "fin:equity_method_investments",
+            "fin:marketable_securities_non_current",
+        ]
+        strat_facts = sorted(
+            (
+                f
+                for f in facts.get(store, ticker, strat_keys, as_of=on).facts
+                if f.dims == "{}" and f.value is not None and f.value > 0 and f.period_end <= on
+            ),
+            key=lambda f: f.period_end,
+        )
+        if strat_facts:
+            found["strategic_investments_m"] = strat_facts[-1].cite
+        elif issuer_id is not None:
+            for query in ('"strategic investments"', '"equity method"', '"marketable equity"'):
+                hits = store.search_issuer_passages(query, issuer_id, "1900-01-01", on, limit=3)
+                if hits:
+                    found["strategic_investments_m"] = f"[p:{hits[0]['id']}]"
+                    break
+
+    if "overlay_acv_m" in missing:
+        ov_facts = sorted(
+            (
+                f
+                for f in facts.get(
+                    store, ticker, ["kpi:overlay_acv", "segment:acv", "fin:acv"], as_of=on
+                ).facts
+                if f.value is not None and f.period_end <= on
+            ),
+            key=lambda f: f.period_end,
+        )
+        if ov_facts:
+            found["overlay_acv_m"] = ov_facts[-1].cite
+        elif issuer_id is not None:
+            hits = store.search_issuer_passages('"ACV"', issuer_id, "1900-01-01", on, limit=3)
+            if hits:
+                found["overlay_acv_m"] = f"[p:{hits[0]['id']}]"
+    return found
+
+
+def _carried_source_lines(
+    source: Mapping[str, Any],
+    *,
+    hide_price: bool = False,
+    provenance: Mapping[str, str] | None = None,
+) -> list[str]:
     lines: list[str] = []
     reasons = cast(dict[str, Any], source.get("reasons") or {})
+    prov = provenance or {}
     for key in sorted(reasons):
         if hide_price and "price" in key.lower():
             continue
         if not key.startswith(("base:", "bear:", "bull:")):
-            lines.append(f"carried input note {key}: {reasons[key]}")
+            text = str(reasons[key])
+            p_key = "overlay_acv_m" if key == "open:overlay_acv_m" else key
+            if p_key in prov and not _PRIMARY_CITE_RE.search(text):
+                cleaned = _SERIES_ONLY_CITE_RE.sub("", text).strip()
+                text = f"{cleaned} {prov[p_key]}".strip()
+            lines.append(f"carried input note {key}: {text}")
     for key, text in sorted(cast(dict[str, Any], source.get("missing_facts") or {}).items()):
         if _is_stale_prose_gap(str(key)):
             continue
@@ -657,6 +782,7 @@ def _balance_evidence(
     equity_m: float | None,
     *,
     hide_price: bool = False,
+    provenance: Mapping[str, str] | None = None,
 ) -> list[str]:
     """What the balance sheet holds beside the business, and year-to-date cash flow that the
     reported quarters do not bear out. ``hide_price`` keeps the prior value out of a blind pass:
@@ -670,11 +796,13 @@ def _balance_evidence(
             equity = f"{strategic / equity_m:.8%} of base model equity value"
         if shares and not hide_price:
             per_share = f"${strategic / shares * scale:.15g} per traded share"
-        lines.append(
-            "; ".join(
-                filter(None, (f"strategic_investments_m: {strategic:,.15g}m", equity, per_share))
-            )
+        cite = (provenance or {}).get("strategic_investments_m")
+        label = (
+            f"strategic_investments_m: {strategic:,.15g}m {cite}"
+            if cite
+            else f"strategic_investments_m: {strategic:,.15g}m"
         )
+        lines.append("; ".join(filter(None, (label, equity, per_share))))
     ytd = inputs.get("ytd")
     model = (
         _number(cast(Mapping[str, Any], ytd).get("operating_cash_flow_m"))
@@ -737,6 +865,263 @@ def _evidence(
     )
 
 
+def _window_label(first_day: str, last_day: str) -> str:
+    days = (dt.date.fromisoformat(last_day[:10]) - dt.date.fromisoformat(first_day[:10])).days
+    if days >= 300:
+        years = max(1, round(days / 365.25))
+        return f"{years}Y"
+    months = max(1, round(days / 30.4375))
+    return f"{months}M"
+
+
+def _nearest_price(
+    prices: Sequence[tuple[dt.date, float]], target: dt.date, max_days: int = 45
+) -> float | None:
+    best: tuple[int, float] | None = None
+    for day, px in prices:
+        delta = abs((day - target).days)
+        if delta <= max_days and (best is None or delta < best[0]):
+            best = (delta, px)
+    return best[1] if best is not None else None
+
+
+def _own_historical_multiples(
+    store: KernelStore,
+    ticker: str,
+    inputs: Mapping[str, Any],
+    on: str,
+) -> list[str]:
+    """Own forward P/E, trailing GAAP P/E, and historical P/E & EV/EBITDA median/min/max with
+    exact window length (e.g., 3Y/5Y) computed from stored price + filing history."""
+    lines: list[str] = []
+    sym = issuers.kernel_ticker(ticker)
+    own = dcf_readiness.own_multiple(store, sym, on)
+    if own.now is not None:
+        usual = "" if own.usual is None else f"; median of its history {own.usual:.1f}x"
+        lines.append(f"own forward P/E: {own.now:.1f}x {own.cite}{usual} ({own.span})")
+
+    has_trailing_stats = False
+    if (past := dcf_readiness.own_trailing(store, sym, on)) is not None:
+        words = f"own trailing GAAP P/E, another basis than forward: {past.now:.1f}x {past.cite}"
+        for name, value in (("low", past.low), ("median", past.usual), ("high", past.high)):
+            words += "" if value is None else f"; {name} {value:.1f}x"
+        words += "" if past.share is None else f"; at or above {past.share:.0%} of them"
+        lines.append(f"{words} ({past.span}) {past.history}".rstrip())
+        if past.usual is not None and past.low is not None and past.high is not None:
+            has_trailing_stats = True
+            m = re.search(r"(\d{4}-\d{2}(?:-\d{2})?)\s+to\s+(\d{4}-\d{2}(?:-\d{2})?)", past.span)
+            if m:
+                d0 = m[1] if len(m[1]) == 10 else f"{m[1]}-01"
+                d1 = m[2] if len(m[2]) == 10 else f"{m[2]}-01"
+                win = _window_label(d0, d1)
+            else:
+                win = f"{valuation.PERCENTILE_YEARS}Y"
+            lines.append(
+                f"own historical P/E ({win} window): median {past.usual:.1f}x, "
+                f"min {past.low:.1f}x, max {past.high:.1f}x {past.history}".rstrip()
+            )
+
+    raw_prices = store.series(f"price:{sym}", end=on)
+    prices = sorted(
+        (dt.date.fromisoformat(str(r["observed_on"])[:10]), float(r["value"]))
+        for r in raw_prices
+        if r["value"] is not None and float(r["value"]) > 0
+    )
+    if not prices:
+        return lines
+
+    traded = float(inputs.get("adr_ratio") or issuers.adr_ratio(sym) or 1.0) * float(
+        inputs.get("fx_to_usd") or 1.0
+    )
+    if traded <= 0:
+        traded = 1.0
+
+    # Compute own historical P/E from FY net income / EPS + price history if trailing stats absent
+    metric_keys = [
+        "fin:operating_income",
+        "fin:depreciation_and_amortization",
+        "fin:net_income",
+        "fin:eps_diluted",
+        "fin:weighted_avg_shares_diluted",
+        "fin:common_shares_outstanding",
+        "fin:total_debt",
+        "fin:long_term_debt",
+        "fin:short_term_debt",
+        "fin:cash_and_equivalents",
+        "fin:short_term_investments",
+        "fin:cash_and_short_term_investments",
+    ]
+    plain = [
+        f
+        for f in facts.get(store, sym, metric_keys).facts
+        if f.dims == "{}" and f.value is not None and f.period_end <= on
+    ]
+    by_end: dict[str, dict[str, facts.ResolvedFact]] = {}
+    for f in plain:
+        if f.period_type == "FY":
+            by_end.setdefault(f.period_end, {})[f.metric_key] = f
+
+    if not has_trailing_stats:
+        pe_pts: list[tuple[str, float]] = []
+        for end_str in sorted(by_end):
+            row_f = by_end[end_str]
+            px = _nearest_price(prices, dt.date.fromisoformat(end_str[:10]))
+            if px is None:
+                continue
+            local_px = px / traded
+            eps_val: float | None = None
+            if "fin:eps_diluted" in row_f and float(row_f["fin:eps_diluted"].value or 0.0) > 0:
+                eps_val = float(row_f["fin:eps_diluted"].value or 0.0)
+            elif "fin:net_income" in row_f:
+                sh_f = row_f.get("fin:weighted_avg_shares_diluted") or row_f.get(
+                    "fin:common_shares_outstanding"
+                )
+                if sh_f and float(sh_f.value or 0.0) > 0:
+                    ni = float(row_f["fin:net_income"].value or 0.0)
+                    if ni > 0:
+                        eps_val = ni / float(sh_f.value or 1.0)
+            if eps_val and eps_val > 0:
+                pe = local_px / eps_val
+                if 1.0 <= pe <= 200.0:
+                    pe_pts.append((end_str, pe))
+        if pe_pts:
+            vals = [v for _, v in pe_pts]
+            win = _window_label(pe_pts[0][0], pe_pts[-1][0]) if len(pe_pts) >= 2 else "1Y"
+            lines.append(
+                f"own historical P/E ({win} window, {pe_pts[0][0][:7]} to {pe_pts[-1][0][:7]}, "
+                f"n={len(pe_pts)}): median {statistics.median(vals):.1f}x, "
+                f"min {min(vals):.1f}x, max {max(vals):.1f}x"
+            )
+
+    # Own historical EV/EBITDA: check stored valuation series first, else compute from price + FY filings
+    ev_series = [
+        (str(r["observed_on"])[:10], float(r["value"]))
+        for r in store.series(f"valuation:{sym}:ev_ebitda", end=on)
+        if r["value"] is not None and 0.5 <= float(r["value"]) <= 200.0
+    ]
+    if len(ev_series) >= 2:
+        vals = [v for _, v in ev_series]
+        win = _window_label(ev_series[0][0], ev_series[-1][0])
+        lines.append(
+            f"own historical EV/EBITDA ({win} window, {ev_series[0][0][:7]} to "
+            f"{ev_series[-1][0][:7]}, n={len(ev_series)}): median {statistics.median(vals):.1f}x, "
+            f"min {min(vals):.1f}x, max {max(vals):.1f}x"
+        )
+    else:
+        ev_pts: list[tuple[str, float]] = []
+        for end_str in sorted(by_end):
+            row_f = by_end[end_str]
+            ebit_f = row_f.get("fin:operating_income")
+            da_f = row_f.get("fin:depreciation_and_amortization")
+            sh_f = row_f.get("fin:weighted_avg_shares_diluted") or row_f.get(
+                "fin:common_shares_outstanding"
+            )
+            if ebit_f is None or sh_f is None or not sh_f.value or float(sh_f.value) <= 0:
+                continue
+            ebitda = float(ebit_f.value or 0.0) + abs(float(da_f.value or 0.0) if da_f else 0.0)
+            if ebitda <= 0:
+                continue
+            px = _nearest_price(prices, dt.date.fromisoformat(end_str[:10]))
+            if px is None:
+                continue
+            mcap = (px / traded) * float(sh_f.value)
+            if "fin:total_debt" in row_f:
+                debt = float(row_f["fin:total_debt"].value or 0.0)
+            else:
+                lt_f = row_f.get("fin:long_term_debt")
+                st_f = row_f.get("fin:short_term_debt")
+                debt = float(lt_f.value or 0.0) if lt_f is not None else 0.0
+                debt += float(st_f.value or 0.0) if st_f is not None else 0.0
+            if "fin:cash_and_equivalents" in row_f and "fin:short_term_investments" in row_f:
+                cash = float(row_f["fin:cash_and_equivalents"].value or 0.0) + float(
+                    row_f["fin:short_term_investments"].value or 0.0
+                )
+            elif "fin:cash_and_short_term_investments" in row_f:
+                cash = float(row_f["fin:cash_and_short_term_investments"].value or 0.0)
+            elif "fin:cash_and_equivalents" in row_f:
+                cash = float(row_f["fin:cash_and_equivalents"].value or 0.0)
+            else:
+                cash = 0.0
+            ev = mcap + debt - cash
+            if ev > 0:
+                mult = ev / ebitda
+                if 1.0 <= mult <= 200.0:
+                    ev_pts.append((end_str, mult))
+        if ev_pts:
+            vals = [v for _, v in ev_pts]
+            win = _window_label(ev_pts[0][0], ev_pts[-1][0]) if len(ev_pts) >= 2 else "1Y"
+            lines.append(
+                f"own historical EV/EBITDA ({win} window, {ev_pts[0][0][:7]} to "
+                f"{ev_pts[-1][0][:7]}, n={len(ev_pts)}): median {statistics.median(vals):.1f}x, "
+                f"min {min(vals):.1f}x, max {max(vals):.1f}x"
+            )
+    return lines
+
+
+def _stub_fraction(inputs: Mapping[str, Any]) -> float | None:
+    """Remaining un-reported fraction of Year 1 when ``ytd:quarters`` is 1, 2, or 3."""
+    raw = _number(inputs.get("ytd:quarters"))
+    if raw is None:
+        return None
+    q = round(raw)
+    return (4 - q) / 4.0 if q in (1, 2, 3) else None
+
+
+_STUB_GROWTH_KEYS = frozenset({"expansion", "lost_customers", "contraction"})
+
+
+def bound_stub_y1_shocks(
+    changes: Mapping[str, str],
+    inputs: Mapping[str, Any],
+    engine: str,
+    spec: dcf_drivers.Spec | None,
+) -> dict[str, str]:
+    """When ``ytd:quarters`` is 1, 2, or 3, bound newly proposed Year-1 bear/bull growth lever
+    shocks proportionally to ``(4 - ytd_quarters) / 4`` so reported YTD actuals are never shifted."""
+    frac = _stub_fraction(inputs)
+    if frac is None or spec is None or engine not in dcf_drivers.ENGINES:
+        return dict(changes)
+    out = dict(changes)
+    for v in spec.levers:
+        base_lev = dcf_drivers.lever_of(engine, f"base:{v.key}")
+        if base_lev is None or not base_lev.anchors or 1 not in base_lev.anchors:
+            continue
+        is_growth_lever = v.key in _STUB_GROWTH_KEYS or v.key.endswith(
+            ("_growth", "_volume", "_price")
+        )
+        if not is_growth_lever or base_lev.unit != "pct":
+            continue
+        base_y1_key = f"base:{v.key}:y1"
+        base_y1 = _number(
+            float(out[base_y1_key]) if base_y1_key in out else inputs.get(base_y1_key)
+        )
+        if base_y1 is None:
+            continue
+        base_y2_key = f"base:{v.key}:y2"
+        base_y2 = _number(
+            float(out[base_y2_key]) if base_y2_key in out else inputs.get(base_y2_key)
+        )
+        for case in ("bear", "bull"):
+            c_y1_key = f"{case}:{v.key}:y1"
+            if c_y1_key not in out:
+                continue
+            c_y1 = float(out[c_y1_key])
+            # Never mutate an unchanged carried value
+            cur_y1 = _number(inputs.get(c_y1_key))
+            if cur_y1 is not None and math.isclose(c_y1, cur_y1, rel_tol=1e-9, abs_tol=1e-9):
+                continue
+            c_y2_key = f"{case}:{v.key}:y2"
+            c_y2 = _number(float(out[c_y2_key]) if c_y2_key in out else inputs.get(c_y2_key))
+            y2_spread = abs(c_y2 - base_y2) if (c_y2 is not None and base_y2 is not None) else 0.0
+            max_delta = min(frac * 0.25, frac * max(y2_spread, 0.20))
+            delta = c_y1 - base_y1
+            if abs(delta) > max_delta + 1e-9:
+                bounded = round(base_y1 + math.copysign(max_delta, delta), 6)
+                bounded = max(base_lev.low, min(base_lev.high, bounded))
+                out[c_y1_key] = repr(bounded)
+    return out
+
+
 def context(
     store: KernelStore,
     ticker: str,
@@ -756,15 +1141,32 @@ def context(
     lines, closed = _reported(store, ticker, on)
     end = dcf_history.first_forecast_end(inputs, on)
     evidence = evidence or _evidence(store, ticker, end, on, inputs)
+    provenance = resolve_carried_provenance(store, ticker, inputs, source, on)
     lines += _stated(store, ticker, closed, on, evidence.guidance)
     if evidence.consensus_basis:
         lines.append(evidence.consensus_basis)
     lines += [p.line() for p in evidence.peers]
+    lines += _own_historical_multiples(store, ticker, inputs, on)
+    rep_ccy = issuers.currency(ticker).upper()
+    rf_val, rf_cite = dcf.risk_free_rate_for(store, ticker, rep_ccy, on=on)
+    rf_src = rf_cite if rf_cite else f"structural {rep_ccy} midpoint"
+    lines.append(f"currency-matched 10Y risk-free rate ({rep_ccy}): {rf_val:.2%} ({rf_src})")
+    if (stub_frac := _stub_fraction(inputs)) is not None:
+        q_ytd = round(float(inputs["ytd:quarters"]))
+        rem_q = 4 - q_ytd
+        lines.append(
+            f"YTD STUB CONSTRAINT: {q_ytd} of 4 quarters of Year 1 are already reported "
+            f"(immutable actuals). Only the remaining {rem_q}/4 ({stub_frac:.0%}) of Year 1 is "
+            f"un-reported; keep Year-1 bear and bull growth shocks proportional to {stub_frac:.0%} "
+            "of the full-year shock band so reported YTD actuals are never shifted."
+        )
     if equity_m is None and not hide_price and "strategic_investments_m" in inputs:
         model = engine if spec is None else dcf_drivers.PREFIX + spec.archetype
         with suppress(KeyError, ValueError, dcf.DcfError):
             equity_m = _number(dcf.ENGINES[model](inputs).get("equity_value_m"))
-    lines += _balance_evidence(store, ticker, inputs, end, on, equity_m, hide_price=hide_price)
+    lines += _balance_evidence(
+        store, ticker, inputs, end, on, equity_m, hide_price=hide_price, provenance=provenance
+    )
     for measure, label in (("revenue", "revenue"), ("eps", "EPS"), ("ebit", "EBIT")):
         for period, row in market.current_consensus(store, ticker, measure, on).items():
             val = float(row["value"])
@@ -783,7 +1185,7 @@ def context(
         lines += _history_lines(store, ticker, engine, inputs, spec, on)
         lines += _driver_evidence(store, ticker, end, spec, on, evidence.guidance)
     if source:
-        lines += _carried_source_lines(source, hide_price=hide_price)
+        lines += _carried_source_lines(source, hide_price=hide_price, provenance=provenance)
     lines += _thesis_and_readout_lines(store, ticker, on)
     if spec is None and inputs.get("margin_basis") == "gaap":
         lines.append(
@@ -869,16 +1271,6 @@ def _driver_evidence(
         lines.append(
             f"company guidance for the year to {end}, {g.line}: {g.low:g} to {g.high:g}{unit} {g.cite}"
         )
-    own = dcf_readiness.own_multiple(store, ticker, on)
-    if own.now is not None:
-        usual = "" if own.usual is None else f"; median of its history {own.usual:.1f}x"
-        lines.append(f"own forward P/E: {own.now:.1f}x {own.cite}{usual} ({own.span})")
-    if (past := dcf_readiness.own_trailing(store, ticker, on)) is not None:
-        words = f"own trailing GAAP P/E, another basis than forward: {past.now:.1f}x {past.cite}"
-        for name, value in (("low", past.low), ("median", past.usual), ("high", past.high)):
-            words += "" if value is None else f"; {name} {value:.1f}x"
-        words += "" if past.share is None else f"; at or above {past.share:.0%} of them"
-        lines.append(f"{words} ({past.span}) {past.history}".rstrip())
     return lines
 
 
@@ -1397,6 +1789,8 @@ def _read_drivers(
                             if low_chg or high_chg or (low_prop and high_prop and out_of_band):
                                 interp = round(low + (high - low) * (mid_y - a) / (b - a), 6)
                                 out.changes[mid_key] = repr(interp)
+    if inputs is not None:
+        out.changes = bound_stub_y1_shocks(out.changes, inputs, engine, spec)
     return out
 
 
@@ -1690,10 +2084,17 @@ def _review_prompt(
             + "".join(f"  - {f.id}: {f.words}.\n" for f in check_flags)
         )
     if any(f.id == "W8" for f in check_flags):
-        notes.append(
-            '  For W8, state the amount and the words "strategic investments" in one sentence, '
-            f"with the cite of the prior run that holds it, {diagnostics.get('prior_run_cite')}.\n"
-        )
+        strat_cite = diagnostics.get("strategic_investments_cite")
+        if strat_cite:
+            notes.append(
+                '  For W8, state the amount and the words "strategic investments" in one sentence, '
+                f"with its primary filing cite, {strat_cite}.\n"
+            )
+        else:
+            notes.append(
+                '  For W8, state the amount and the words "strategic investments" in one sentence, '
+                f"with the cite of the prior run that holds it, {diagnostics.get('prior_run_cite')}.\n"
+            )
     notes += [
         f"- Advisory: {note}. Fix the multiple, or justify it in its assumption record.\n"
         for note in exit_notes
@@ -2171,9 +2572,13 @@ def propose(
             end,
             on,
             _number(preview["outputs"].get("equity_value_m")),
+            provenance=resolve_carried_provenance(store, ticker, preview_inputs, source, on),
         )
         if balance:
             diag["balance_evidence"] = balance
+        prov = resolve_carried_provenance(store, ticker, preview_inputs, source, on)
+        if "strategic_investments_m" in prov:
+            diag["strategic_investments_cite"] = prov["strategic_investments_m"]
         return diag, flags
 
     audit: dict[str, Any] = {}
@@ -2669,6 +3074,7 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
             diag, _ = dcf_diagnostics.compute(
                 store, ticker, engine, base, preview["inputs"], preview, spec, on
             )
+            note["diagnostics"] = diag
             note["facts_summary"] = _summarize(store, ticker, on, preview, diag, base)
         if excluded:
             note["excluded_peers"] = excluded
@@ -2679,6 +3085,10 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
         note |= {"kept_for_owner": kept} if kept else {}
         note |= {"owner_conflicts": conflicts} if conflicts else {}
         edit_note: dict[str, Any] = {"assumption_pass": note}
+        carried_prov = resolve_carried_provenance(store, ticker, base_inputs, base_source, on)
+        if carried_prov:
+            existing_ff = cast(dict[str, str], dict(base_source.get("from_facts") or {}))
+            edit_note["from_facts"] = existing_ff | carried_prov
         # Drop stale run-specific prose missing_facts carried from superseded runs (keep structural keys)
         old_missing = base_source.get("missing_facts")
         if isinstance(old_missing, dict):

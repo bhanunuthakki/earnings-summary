@@ -326,6 +326,63 @@ def compute(
     prior_val = float(base_row["value"]) if base_row["value"] is not None else None
 
     cc_raw: Any = outputs.get("cross_check_value")
+    cc_detail: dict[str, Any] = {}
+    if engine == "fcff":
+        on_growth = inputs.get("terminal_method") == "Perpetuity"
+        cc_method = "exit_multiple" if on_growth else "perpetuity"
+        other_method = "Exit multiple" if on_growth else "Perpetuity"
+        cc_by_case: dict[str, float] = {}
+        for case in ("bear", "base", "bull"):
+            case_val = cast(dict[str, Any], scenarios.get(case) or {}).get("value_per_share")
+            if not isinstance(case_val, (int, float)) or isinstance(case_val, bool):
+                cc_detail[case] = None
+                continue
+            if case == "base":
+                case_in = dict(inputs)
+            else:
+                seed_d = dcf.BEAR_SEED if case == "bear" else dcf.BULL_SEED
+                deltas = cast(
+                    Mapping[str, Any],
+                    cast(dict[str, Any], scenarios.get(case) or {}).get("deltas")
+                    or {k: inputs.get(f"{case}:{k}", v) for k, v in seed_d.items()},
+                )
+                case_in = dcf.shift("fcff", inputs, case, deltas)
+            other_val = dcf.value_of("fcff", {**case_in, "terminal_method": other_method})
+            if other_val is not None:
+                cc_by_case[case] = other_val
+                gap_pct = (other_val - float(case_val)) / abs(float(case_val)) if case_val else None
+                cc_detail[case] = {
+                    "method": cc_method,
+                    "value_per_share": round(other_val, 2),
+                    "gap_pct": round(gap_pct, 4) if gap_pct is not None else None,
+                }
+            else:
+                cc_detail[case] = None
+        if cc_raw is None and cc_by_case:
+            cc_raw = cc_by_case
+    elif engine in dcf_drivers.ENGINES and isinstance(cc_raw, dict):
+        cc_method = "exit_multiple" if inputs.get("company_class") == "mature" else "perpetuity"
+        for case in ("bear", "base", "bull"):
+            case_val = cast(dict[str, Any], scenarios.get(case) or {}).get("value_per_share")
+            other_val = cast(dict[str, Any], cc_raw).get(case)
+            if (
+                isinstance(case_val, (int, float))
+                and not isinstance(case_val, bool)
+                and isinstance(other_val, (int, float))
+                and not isinstance(other_val, bool)
+            ):
+                gap_pct = (
+                    (float(other_val) - float(case_val)) / abs(float(case_val))
+                    if case_val
+                    else None
+                )
+                cc_detail[case] = {
+                    "method": cc_method,
+                    "value_per_share": round(float(other_val), 2),
+                    "gap_pct": round(gap_pct, 4) if gap_pct is not None else None,
+                }
+            else:
+                cc_detail[case] = None
     cc_base_raw: Any = (
         cast(dict[str, Any], cc_raw).get("base") if isinstance(cc_raw, dict) else cc_raw
     )
@@ -356,6 +413,19 @@ def compute(
         terminal_checks["class_check"] = outputs.get("class_check")
     if isinstance(outputs.get("terminal_growth"), (int, float)):
         terminal_checks["terminal_growth"] = round(float(outputs["terminal_growth"]), 4)
+    if engine == "fcff":
+        raw_curve = outputs.get("growth_fade_curvature", inputs.get("growth_fade_curvature", 2.0))
+        if isinstance(raw_curve, (int, float)) and not isinstance(raw_curve, bool):
+            terminal_checks["growth_fade_curvature"] = round(float(raw_curve), 4)
+        if (
+            tc := dcf.terminal_checks({"engine": engine, "inputs": inputs, "outputs": outputs})
+        ) is not None:
+            for k in ("implied_g", "fade_low", "fade_high"):
+                if terminal_checks.get(k) is None and isinstance(tc.get(k), (int, float)):
+                    terminal_checks[k] = round(float(tc[k]), 4 if k == "implied_g" else 2)
+            for k in ("implied_g_check", "fade_check"):
+                if terminal_checks.get(k) is None and tc.get(k) is not None:
+                    terminal_checks[k] = tc[k]
 
     diag: dict[str, Any] = {
         "base_value_per_share": round(base_val, 2),
@@ -381,6 +451,12 @@ def compute(
         else None,
         "cross_check_value": round(cc_base, 2) if cc_base is not None else None,
         "cross_check_value_by_case": _by_case_round(cc_raw, 2),
+        **({"cross_check": cc_detail} if cc_detail else {}),
+        **(
+            {"growth_fade_curvature": terminal_checks["growth_fade_curvature"]}
+            if "growth_fade_curvature" in terminal_checks
+            else {}
+        ),
         "terminal_checks": terminal_checks,
     }
     if isinstance(outputs.get("exit"), dict):
