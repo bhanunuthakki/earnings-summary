@@ -127,12 +127,10 @@ def test_process_nodes_and_wafer_specs_are_not_figures() -> None:
         "12-inch-equivalent wafers, 8-inch fabs, 1.4 nm test runs, and 18-angstrom research."
     )
     assert list(artifacts.figures(prose)) == []
-    # Financial/measurement figures beside similar words still require support.
+    # Financial figures (multiples, currency, percents) still require support; bare non-financial
+    # counts/measurements ("30-day", "2 inches", "50 mm") are ignored by the inverted rule.
     assert [f.text for f in artifacts.figures("30-day NPL was 5x with 2 inches and 50 mm.")] == [
-        "30",
-        "5x",
-        "2",
-        "50",
+        "5x"
     ]
 
 
@@ -166,18 +164,22 @@ def test_facility_generation_and_tier_ordinals_are_not_figures(store: KernelStor
     )
     assert artifacts.check(store, ok_body, require_case=False, issuer_id=1)[0] == []
 
-    # Real counts and dollar figures ("2 fabs", "$2 billion", "3 tiers") still require support.
+    # Financial figures ("$2 billion", "2%", "4x") still require support; bare counts are ignored.
     for unsupported, expected_fig in (
-        (f"Management is building 2 fabs this year [p:{pid}].", "2"),
         (f"Arizona Fab 2 capex reached $2 billion [p:{pid}].", "$2 billion"),
-        (f"Revenue spanned 3 tiers of pricing [p:{pid}].", "3"),
         (f"Yield jumped Fab 2% on Gen 4x output [p:{pid}].", "2%"),
-        (f"The top 5 made the sale [p:{pid}].", "5"),
+        (f"Valuation reached 4x sales [p:{pid}].", "4x"),
     ):
         fails, _ = artifacts.check(store, unsupported, require_case=False, issuer_id=1)
         assert any(
             f.reason == "figure_not_in_cited_source" and f.figure == expected_fig for f in fails
         ), (unsupported, fails)
+    for bare_ok in (
+        f"Management is building 2 fabs this year [p:{pid}].",
+        f"Revenue spanned 3 tiers of pricing [p:{pid}].",
+        f"The top 5 made the sale [p:{pid}].",
+    ):
+        assert artifacts.check(store, bare_ok, require_case=False, issuer_id=1)[0] == [], bare_ok
 
 
 def test_currency_qualified_and_bare_scale_headings() -> None:
@@ -756,3 +758,146 @@ def test_slot_state_and_supersession_gate_acceptance_matrix(store: KernelStore) 
     unit_states = facts.slot_state(store, [f_pct, f_usd])
     assert unit_states[f_pct] == facts.SlotState(f_pct, "same_value_superseded", f_ratio)
     assert unit_states[f_usd] == facts.SlotState(f_usd, "superseded", f_twd)
+
+
+def test_inverted_financial_gate_allowlist_and_prose_digit_exemption(store: KernelStore) -> None:
+    """PR 3: only financial figures (currency, %, pp, bps, x, scale, range partner, [e:]) fail
+    when uncited/wrong; non-financial prose digits pass cleanly with zero blocklist regexes."""
+    # Non-financial prose digits pass without citations or blocklist whack-a-mole.
+    prose_only = (
+        "1. In 2026 (as of 2026-11-28 and December 28, 2026), under IAS 34, IFRS 15, ASC 606, "
+        "and Topic 842 in the 10-K and 20-F, phase 3 trials and Year-10 / Year-11 cohorts across "
+        "3M, 6M, 9M 2026, 12M, Q3-26, 3Q'26, FY'28, Sep-24, 7974.T, 2330.TW, 005930.KS, "
+        "2-nanometer, 3 nm, 12-inch, 18-angstrom, Fab 2, Fab 18B, Gen 4, Tier 1, top-1 weight, "
+        "K-12 lending, Rule of 40, over 90 days, 30-day windows, and 2 fabs all tracked."
+    )
+    assert artifacts.check(store, prose_only, require_case=False, issuer_id=1)[0] == []
+    # Bare 4-digit year right before an ISO currency word is NOT a currency amount.
+    assert (
+        artifacts.check(
+            store, "In 2026 USD revenue grew 7.3% [f:1].", require_case=False, issuer_id=1
+        )[0]
+        == []
+    )
+
+    # Every financial shape MUST still be flagged when uncited.
+    for bad, expected in (
+        ("Revenue was $64.6 billion.", "$64.6 billion"),
+        ("Sales hit €12M.", "€12M"),
+        ("Price was £450.", "£450"),
+        ("Cash stood at USD 100.", "100"),
+        ("Revenue was TWD 920 billion.", "920 billion"),
+        ("Costs were 100 EUR.", "100"),
+        ("Margin was 7.3%.", "7.3%"),
+        ("Drag was (5.2)%.", "5.2"),
+        ("Spread widened 1.7 percentage points.", "1.7 percentage points"),
+        ("Margin fell 1.2 pp.", "1.2 pp"),
+        ("Yield rose 45 bps.", "45 bps"),
+        ("Stock trades at 14.0x.", "14.0x"),
+        ("Users reached 500 million.", "500 million"),
+        ("Shipments were 4,476 thousand.", "4,476 thousand"),
+        ("Guide was 6-8%.", "6"),
+        ("Capex ran $3-4.", "$3"),
+    ):
+        fails, _ = artifacts.check(store, bad, require_case=False, issuer_id=1)
+        assert any(f.reason == "uncited_figure" and f.figure == expected for f in fails), (
+            bad,
+            fails,
+        )
+    # Range partner on the right of a bare currency range ($3-4) is also checked.
+    range_fails, _ = artifacts.check(store, "Capex ran $3-4.", require_case=False, issuer_id=1)
+    assert [(f.figure, f.reason) for f in range_fails] == [
+        ("$3", "uncited_figure"),
+        ("4", "uncited_figure"),
+    ]
+
+    # P0-1 regression: attached single-letter scale/multiple ranges & slashes are NOT dropped.
+    assert [f.text for f in artifacts.figures("Guidance is $5B-$6B.")] == ["$5B", "$6B"]
+    assert [f.text for f in artifacts.figures("Revenue was $50M-60M and $25M-$30M.")] == [
+        "$50M",
+        "60M",
+        "$25M",
+        "$30M",
+    ]
+    assert [f.text for f in artifacts.figures("ARR was $10M/year and capex $100K/day.")] == [
+        "$10M",
+        "$100K",
+    ]
+    assert [f.text for f in artifacts.figures("Stock trades at 12x/10x or 14x/share.")] == [
+        "12x",
+        "10x",
+        "14x",
+    ]
+    assert [f.text for f in artifacts.figures("Guidance was USD 12M.")] == ["12M"]
+    assert list(artifacts.figures("Item 1B, phase 2b, and fab 18b had no figures.")) == []
+
+    # P0-2 regression: source dates/forms/standards/periods/tickers never wildcard-match stated_in.
+    for prose_fig, source_text in (
+        ("28%", "Filed on 2026-11-28."),
+        ("$28 billion", "(In billions) Report dated December 28, 2026."),
+        ("$31 million", "(In millions) Three Months Ended March 31, 2026."),
+        ("$10 million", "(In millions) See Form 10-K."),
+        ("$34 million", "(In millions) Under IAS 34."),
+        ("34%", "Prepared under IAS 34."),
+        ("10%", "See Form 10-K for details."),
+        ("26%", "Results for Q3-26 were strong."),
+        ("$2.00", "Arizona Fab 2 ramped 2-nanometer wafers."),
+        ("$2,330", "TSMC (2330.TW) reported results."),
+    ):
+        assert artifacts.stated_in(next(artifacts.figures(prose_fig)), source_text) is None, (
+            prose_fig,
+            source_text,
+        )
+
+    # P0-3 regression: forward range-unit inheritance never hijacks period/ordinal digits.
+    assert [
+        f.text
+        for f in artifacts.figures(
+            "Pre-SBC operating margins expand from 29.0% in Year 1 to 37.0% by Year 5."
+        )
+    ] == ["29.0%", "37.0%"]
+    assert [
+        f.text for f in artifacts.figures("Revenue climbs from $10B in Q3-26 to $15B in Q4-26.")
+    ] == ["$10B", "$15B"]
+    assert [
+        f.text for f in artifacts.figures("Margin rises from 48% in FY'26 to 52% in FY'27.")
+    ] == ["48%", "52%"]
+    assert [
+        f.text for f in artifacts.figures("Capex shifted from Fab 2 to $5 billion in Fab 3.")
+    ] == ["$5 billion"]
+    assert [f.text for f in artifacts.figures("Pricing moved from Tier 1 to 20% discount.")] == [
+        "20%"
+    ]
+    assert [f.text for f in artifacts.figures("Output shifted from phase 3 to 40% share.")] == [
+        "40%"
+    ]
+
+    # P1-2 regression: prefixed dollar signs, negative/paren ISO amounts, trailing-ISO & negative
+    # ranges, and bp/pct/cents units are all captured.
+    for text, expected_texts in (
+        ("HK$100, A$50, S$80, MX$20.", ["100", "50", "80", "20"]),
+        (
+            "Operating loss was USD -100, USD (100), TWD -12.35, (100) EUR.",
+            ["100", "100", "12.35", "100"],
+        ),
+        ("Guidance is 135-145 USD and 135 to 145 EUR.", ["135", "145", "135", "145"]),
+        ("Growth was -5.2 to -3.1% and -3.0--2.5%.", ["5.2", "3.1%", "3.0", "2.5%"]),
+        (
+            "Margin rose 45 bp, 1 basis point, 15 pct; EPS fell 15 cents and 50¢.",
+            ["45 bp", "1 basis point", "15 pct", "15 cents", "50¢"],
+        ),
+        (
+            "Revenue fell by 5-8%; margin rose by 100-150 bps; stock trades on 12-14x; capex came in 10-12%; costs rose by 100-120 EUR.",
+            ["5", "8%", "100", "150 bps", "12", "14x", "10", "12%", "100", "120"],
+        ),
+    ):
+        assert [f.text for f in artifacts.figures(text)] == expected_texts, text
+
+    # P1-3 regression: range_partner does not fire across em-dashes, cites, or scaled amounts.
+    for ok_after_dash in (
+        "NPL was 7.3% [f:1] — 2 reasons explain the beat.",
+        "Price was $120 [s:1] — 2 drivers matter most.",
+        "Revenue hit $10 billion — 2 fabs are ramping.",
+        "EPS was $5.00 — 3 quarters remain.",
+    ):
+        assert len(list(artifacts.figures(ok_after_dash))) == 1, ok_after_dash

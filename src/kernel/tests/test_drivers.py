@@ -94,8 +94,8 @@ def test_table_cites_every_cell_and_never_shows_a_missing_quarter_as_zero(
     retention = next(line for line in lines if line.startswith("| Net retention |"))
     assert retention.split(" | ")[1] == "n/a" and "14.2% [f:" in retention  # no first quarter
     assert "[t:" not in table  # the body cites no rule, so no threshold is shown
-    # "Rule of 40 score": its 40 is in no cited fact, so the gate would refuse the row
-    assert "Rule of 40" not in table
+    # "Rule of 40 score": bare non-financial "40" passes the inverted gate so the row stays in!
+    assert "Rule of 40" in table
     assert artifacts.check(store, table, thesis.get("ACME"), require_case=False)[0] == []
 
 

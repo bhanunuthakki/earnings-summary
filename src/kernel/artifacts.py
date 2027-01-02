@@ -2,11 +2,12 @@
 
 Rules (spec P2, with one tightening):
 
-- Every number in the body sits in a sentence that carries a cite token: ``[f:<fact id>]``
+- Every financial figure in the body sits in a sentence that carries a cite token: ``[f:<fact id>]``
   for an admitted fact (derived facts included), ``[p:<passage id>]`` for source text, or
   ``[t:<rule id>]`` for a threshold in the owner's thesis file, or ``[s:<series id>]`` for a
   dated market or model observation (a price, a consensus estimate, a valuation multiple, a
-  DCF value), which is never a company-reported fact.
+  DCF value), which is never a company-reported fact. Non-financial prose digits (years, dates,
+  quarters, form numbers, standards, ordinals, process nodes, tickers, plain counts) are ignored.
 - The number must match a cited object. A fact matches when its value equals the number
   at the number's shown precision (``64.6 billion`` covers 64.55-64.65 billion). A
   passage matches when the same number appears in its text. In a statement printed as text,
@@ -66,11 +67,12 @@ Rules (spec P2, with one tightening):
 - A text about one issuer (``issuer_id``, which ``save`` always gives) cites no fact of another
   (``issuer_mismatch``). Peers are compared on ``[s:]`` rows.
 
-Years, forecast years (``Year-10``), ISO dates (``2026-11-28``), quarter names (``Q3``,
-``FY2026``, ``Q3-26``), SEC form names (``10-K``), accounting-standard names (``IAS 34``, ``ASC 606``), trial phases (``phase 3``),
-named facility/generation/tier ordinals (``Fab 2``, ``Gen 4``, ``Tier 1``),
-numeric Asian exchange tickers (``7974.T``, ``2330.TW``) and numbers inside cite tokens are not
-figures.
+Only financial figures require support: numbers with a currency sign or ISO currency code
+(``$64.6 billion``, ``TWD 920 billion``, ``100 EUR``), a financial unit or scale (``%``, ``pp``,
+``bps``, ``x``, ``thousand/million/billion/trillion/k/m/b``), parenthesized percents (``(5.2)%``),
+range partners of financial figures (``$135-145 billion``, ``6-8%``), or figures marked with
+``[e:...]``. Non-financial prose digits (years, dates, quarters, form numbers, accounting standards,
+ordinals, process nodes, tickers, counts) are ignored without blocklist regexes.
 A refused save returns every failure, so the writer can fix them all in one revision.
 Saving is idempotent on ``input_sha256``: unchanged inputs return the existing artifact, whatever
 the new body says. A caller that keeps another version of the same evidence puts what differs (the
@@ -94,27 +96,15 @@ from kernel import calc, dcf, facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v22"  # v22: the name of a concentration measure (top-1 weight) is not a figure; v21: named facility, generation and tier ordinals (Fab 2, Gen 4, Tier 1) are not figures; v20: parenthesized negative percents, prose dates, hyphenated scales, percentile series metadata, split scale headings, negative estimate ranges, tightened prose/absence checks; v19: currency-qualified/bare scale headings and Kpcs, split-chunk scale carry-over, process-node/wafer specs (2-nanometer, 12-inch) are not figures; v18: {f:<id>} tokens written out by code; only a currency straight against a figure is read, and no label is corrected; v17: a text about one issuer cites no fact of another; v16: a figure's currency label is held against its fact's currency; a DCF run's implied growth; v15: a DCF run's own assumptions, estimates marked [e:<kind>@<period>], forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v23"  # v23: inverted uncited-number rule — only financial figures (currency, %, pp, bps, x, scale, [e:]) require gate verification, deleting prose-digit blocklist regexes; v22: the name of a concentration measure (top-1 weight) is not a figure; v21: named facility, generation and tier ordinals (Fab 2, Gen 4, Tier 1) are not figures; v20: parenthesized negative percents, prose dates, hyphenated scales, percentile series metadata, split scale headings, negative estimate ranges, tightened prose/absence checks; v19: currency-qualified/bare scale headings and Kpcs, split-chunk scale carry-over, process-node/wafer specs (2-nanometer, 12-inch) are not figures; v18: {f:<id>} tokens written out by code; only a currency straight against a figure is read, and no label is corrected; v17: a text about one issuer cites no fact of another; v16: a figure's currency label is held against its fact's currency; a DCF run's implied growth; v15: a DCF run's own assumptions, estimates marked [e:<kind>@<period>], forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 ISSUER_MISMATCH = "issuer_mismatch"
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _ESTIMATE = re.compile(r"\[e:([^\]]*)\]")  # names no source: the figure before it is an estimate
 ESTIMATE_KINDS = ("estimate", "scenario")
-_ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
-# English calendar dates ("December 28, 2026", "Feb 23, 2027") are dates, not figures.
-_PROSE_DATE = re.compile(
-    r"\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
-    r"Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+"
-    r"(?:[12]\d|3[01]|0?[1-9])(?:st|nd|rd|th)?,?\s+(?:19|20)\d{2}\b",
-    re.IGNORECASE,
-)
-# A look-back window ("over 90 days", "the past 12 months") is a period, not a figure;
-# "DSO was 45 days" and a "30-day" NPL bucket still need support.
-_WINDOW = re.compile(
-    r"\b(?:over|past|last|prior|within)\s+(?:the\s+)?(?:(?:last|past|prior)\s+)?\d+\s+"
-    r"(?:days?|weeks?|months?)\b",
-    re.IGNORECASE,
-)
 _SCALE = {
+    "cent": 0.01,
+    "cents": 0.01,
+    "\u00a2": 0.01,
     "thousand": 1e3,
     "k": 1e3,
     "million": 1e6,
@@ -127,52 +117,62 @@ _SCALE = {
     "tn": 1e12,
 }
 _SIGNS = "$€£¥"  # each makes the number after it an amount of money
-_UNIT = (
-    r"%|percent|percentage points?|pp|bps|basis points|x|"
-    r"thousand|million|billion|trillion|mn|bn|tn|[kmb](?![a-z])"
+_ISO_CURRENCIES = (
+    "USD|EUR|GBP|JPY|CNY|RMB|TWD|NTD|DKK|SEK|NOK|CHF|CAD|AUD|HKD|SGD|INR|KRW|BRL|MXN|ARS"
+    "|COP|CLP|ZAR"
 )
-# "Q3-26", "3Q'26", "FY'28", "Sep-24" (how slides print a period), "9M", "9M 2026", "6M",
-# "phase 3", "phase 2/3" and "Year-10" (a model's forecast year); not "$9M" or "Q3-50 Million".
-_PERIOD_OR_PHASE = re.compile(
-    rf"(?:(?<![{_SIGNS}\w])(?:3|6|9|12)M(?:\s*(?:['\u2019]?\d{{2}}|\d{{4}}))?\b"
-    r"|\b(?:(?:Q[1-4]|[1-4]Q|H[12]|[12]H|FY|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)"
-    r"[-\u2011\u2013'\u2019]\d{2}|[Pp]hase\s[1-4](?:/[1-4])?"
-    r"|Year[- ](?:10|[1-9]))\b)"
-    rf"(?![.,]\d|\s?(?!(?i:pp&?e|m&a|b2b|x[a-z]))(?i:{_UNIT}|points?))"
+# Multi-letter units and symbols allow an optional space; single-letter scale/multiple markers
+# (x, k, m, b) attach directly to digits so spaced acronyms ("Q3-26 M&A", "2026 K-12") stay prose.
+_WORD_UNIT = (
+    r"%|¢|(?:percent|pct|percentage points?|bps?|basis points?|cents?|"
+    r"thousand|million|billion|trillion|mn|bn|tn)(?![\w])|pp(?![\w&])"
 )
-# Numeric Asian exchange tickers ("7974.T", "2330.TW", "2269.HK", "005930.KS") are names, not figures.
-_NUMERIC_TICKER = re.compile(rf"(?<![\w{_SIGNS}.,])\d{{4,6}}\.(?:HK|TW|TWO|T|KS|KQ|SS|SZ)\b")
-# Semiconductor process nodes and hyphenated wafer sizes ("2-nanometer", "3 nm", "18-angstrom",
-# "12-inch") are technology names, not financial figures.
-_TECH_SPEC = re.compile(
-    rf"(?<![\w{_SIGNS}.,])\d+(?:\.\d+)?(?:[-\u2011\s](?:nanomet(?:er|re)s?|nm|angstroms?)|[-\u2011]inch(?:es)?)\b",
-    re.IGNORECASE,
+_ATTACHED_UNIT = r"(?:x(?![\w])|[kmb](?![\w&]))"
+# Non-financial tokens carrying an attached scale letter (M/B): multi-month labels ("3M", "6M",
+# "9M", "12M" without a currency sign/code) and lettered names ("Fab 18B", "Item 1B", "Phase 2b").
+_NON_FINANCIAL_TOKEN = re.compile(
+    rf"(?<![{_SIGNS}\w])(?<!(?:{_ISO_CURRENCIES})\s)(?:3|6|9|12)M\b"
+    r"|\b(?i:Fab|Item|Phase|Part|Note|Section)[-\u2011\s]+\d+[A-Za-z]\b"
 )
-# Named facility, generation and tier ordinals ("Fab 2", "Fab 18B", "Gen 4", "Gen4", "Tier 1")
-# and the name of a concentration measure ("top-1 weight")
-# are names, not financial figures; "2 fabs", "3 tiers" and "$2 billion" still require support.
-_NAMED_ORDINAL = re.compile(
-    r"\b(?:Fab[-\u2011\s]+\d+(?-i:[A-Z])?|Gen[-\u2011\s]*\d+|Tier[-\u2011\s]+[123]"
-    r"|Top[-\u2011\s]?\d{1,2}(?=\s+(?:weight|holding|position|name|share|concentration)))\b"
-    rf"(?![.,]\d|\s?(?!(?i:pp&?e|m&a|b2b|x[a-z]))(?i:{_UNIT}|points?))",
+# Unambiguous non-financial source tokens blanked ONLY when reading cited source passages
+# (financial_only=False) so dates, forms, standards, periods, tickers, and ordinals never act as
+# hallucination wildcards in stated_in() or _headed_figures().
+_SOURCE_NON_FIGURES = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}\b"
+    r"|\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+    r"Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+"
+    r"(?:[12]\d|3[01]|0?[1-9])(?:st|nd|rd|th)?,?\s+(?:19|20)\d{2}\b"
+    r"|\b\d{1,2}-(?:K|Q|F)\b"
+    r"|\b(?:IAS|IFRS|ASC|SFAS|FAS|Topic)\s+\d+\b"
+    r"|\b(?:Q[1-4]|[1-4]Q|H[12]|[12]H|FY|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)"
+    r"[-\u2011\u2013'\u2019]\d{2}\b"
+    rf"|(?<![\w{_SIGNS}.,])\d{{4,6}}\.(?:HK|TW|TWO|T|KS|KQ|SS|SZ)\b"
+    rf"|(?<![\w{_SIGNS}.,])\d+(?:\.\d+)?(?:[-\u2011\s](?:nanomet(?:er|re)s?|nm|angstroms?)|"
+    r"[-\u2011]inch(?:es)?)\b"
+    r"|\b(?:Fab|Gen|Tier|Phase|Year)[-\u2011\s]+\d+(?![.,]\d|\s?(?:%|"
+    r"(?:percent|pct|pp|bps?|x|thousand|million|billion|trillion|mn|bn|tn)\b))\b"
+    r"|\b(?:over|past|last|prior|within)\s+(?:the\s+)?(?:(?:last|past|prior)\s+)?\d+\s+"
+    r"(?:days?|weeks?|months?)\b",
     re.IGNORECASE,
 )
 _NUMBER = re.compile(
     rf"(?<![\w.:\[])(?P<currency>[{_SIGNS}])?"
     r"(?P<int>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<dec>\d+))?"
-    rf"(?:\s?(?P<unit>{_UNIT})|-(?P<hyphen_unit>thousand|million|billion|trillion))?(?![\w])",
+    rf"(?:(?P<attached_unit>{_ATTACHED_UNIT})|\s?(?P<unit>{_WORD_UNIT})"
+    r"|-(?P<hyphen_unit>thousand|million|billion|trillion))?(?![\w])",
     re.IGNORECASE,
 )
-_RANGE_JOIN = re.compile(r"^\s*(?:\u2013|\u2014|-|to)\s*$")  # en dash, em dash, hyphen
-_FORM = re.compile(r"-(?:K|Q|F)\b")
-_ISO_CURRENCIES = (
-    "USD|EUR|GBP|JPY|CNY|RMB|TWD|NTD|DKK|SEK|NOK|CHF|CAD|AUD|HKD|SGD|INR|KRW|BRL|MXN|ARS"
-    "|COP|CLP|ZAR"
+_RANGE_JOIN = re.compile(r"^\s*(?:\u2013|\u2014|-|to)\s*[-\u2212]?\s*$")
+_TIGHT_RANGE_JOIN = re.compile(r"^\s*(?:\u2013|-|to)\s*[-\u2212]?\s*$")
+_PRE_NON_RANGE = re.compile(
+    r"(?:\b(?:Year|FY|Q[1-4]|[1-4]Q|H[12]|[12]H|Fab|Tier|Gen|phase|"
+    r"Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+    r"Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    r"[-\u2011\u2013'\u2019\s]+)$",
+    re.IGNORECASE,
 )
 # "TWD920 billion" (TSM's transcripts): an ISO code glued to the number is a currency.
 _GLUED_CURRENCY = re.compile(rf"\b({_ISO_CURRENCIES})(?=\d)")
-# "IAS 34", "IFRS 15", "ASC 606", "Topic 842": a standard's number is part of its name.
-_STANDARD = re.compile(r"\b(?:IAS|IFRS|ASC|SFAS|FAS|Topic)\s*$")
 _LABEL_NUMBER = re.compile(r"\d+(?:\.\d+)?")
 _CURRENCY_MARK = rf"(?:(?:(?-i:U\.?S\.?|[A-Z]{{1,3}})\s?)?[{_SIGNS}]\s?|(?-i:{_ISO_CURRENCIES})\s+)"
 _HEADING_SCALE = {
@@ -215,7 +215,6 @@ _SCALE_HEADING = re.compile(
 _SERIES_SCALE = {"usd_m": 1e6, "usd_b": 1e9}  # DCF parts are stored in millions or billions
 _DIGIT = re.compile(r"\d")
 _SENTENCE = re.compile(r"(?<!^\d\.)(?<!\n\d\.)(?<=[.!?])\s+(?=[A-Z(*\"\u201c])|\n+")
-_LIST_NUM = re.compile(r"^\s*\d+\.\s+")
 
 
 @dataclass(frozen=True)
@@ -260,10 +259,14 @@ class SaveResult:
     citations: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
 
 
+def _match_unit(match: re.Match[str]) -> str | None:
+    return match.group("attached_unit") or match.group("unit") or match.group("hyphen_unit")
+
+
 def _figure(match: re.Match[str], unit_override: str | None = None) -> Figure:
     digits = match.group("int").replace(",", "")
     decimals = match.group("dec") or ""
-    unit = (unit_override or match.group("unit") or match.group("hyphen_unit") or "").lower()
+    unit = (unit_override or _match_unit(match) or "").lower()
     scale = _SCALE.get(unit, 1.0)
     value = float(f"{digits}.{decimals}" if decimals else digits)
     tolerance = 0.5 * 10 ** (-len(decimals))
@@ -273,48 +276,75 @@ def _figure(match: re.Match[str], unit_override: str | None = None) -> Figure:
         tolerance=tolerance * scale,
         scale=scale,
         percent_like=unit
-        in {"%", "percent", "pp", "percentage point", "percentage points", "bps", "basis points"},
+        in {
+            "%",
+            "percent",
+            "pct",
+            "pp",
+            "percentage point",
+            "percentage points",
+            "bp",
+            "bps",
+            "basis point",
+            "basis points",
+        },
     )
 
 
-def _is_year(match: re.Match[str]) -> bool:
+def _is_bare_year(match: re.Match[str]) -> bool:
     return (
         not match.group("currency")
-        and not match.group("unit")
-        and not match.group("hyphen_unit")
+        and not _match_unit(match)
         and not match.group("dec")
         and len(match.group("int")) == 4
         and match.group("int")[:2] in {"19", "20"}
     )
 
 
-def _placed(sentence: str) -> list[tuple[Figure, int, int]]:
-    """Each number that needs support, and where it starts and ends in the sentence. What is no
-    figure is blanked at its full length, so the places hold."""
-    text = _LIST_NUM.sub(lambda found: " " * len(found[0]), sentence)
-    for name in (
-        _ESTIMATE,
-        _CITE,
-        _NUMERIC_TICKER,
-        _TECH_SPEC,
-        _NAMED_ORDINAL,
-        _PERIOD_OR_PHASE,
-        _ISO_DATE,
-        _PROSE_DATE,
-        _WINDOW,
-    ):
+def _has_currency(match: re.Match[str], sentence: str, bare_year: bool) -> bool:
+    if match.group("currency"):
+        return True
+    start, end = match.start(), match.end()
+    if start > 0 and sentence[start - 1] in _SIGNS:
+        return True  # prefixed currency signs: HK$100, A$50, S$80, MX$20, US$38
+    if _CODE_BEFORE.search(sentence, 0, start) or _CODE_BEFORE_SIGN.search(sentence, 0, start):
+        return True
+    return not bare_year and bool(
+        _CODE_AFTER.match(sentence, end)
+        or (sentence[end : end + 1] == ")" and _CODE_AFTER.match(sentence, end + 1))
+    )
+
+
+def _placed(sentence: str, *, financial_only: bool = True) -> list[tuple[Figure, int, int]]:
+    """Each figure that needs support, and its span in ``sentence``.
+
+    When ``financial_only=True`` (the default for prose verification), uses the inverted allowlist
+    rule: only numbers carrying a currency sign or ISO code, a financial unit/scale (``%``, ``pp``,
+    ``bps``, ``x``, ``thousand/million/billion/trillion/k/m/b``), a parenthesized percent
+    ``(5.2)%``, a ``[e:...]`` estimate mark, or paired in a range with a financial figure are
+    returned. When ``financial_only=False`` (reading cited source passages/tables), bare non-year
+    numbers are also returned (after blanking unambiguous dates/forms/standards/periods/tickers)
+    so scale-headed table values match financial figures in prose.
+    """
+    text = sentence
+    blanks = (
+        (_ESTIMATE, _CITE, _NON_FINANCIAL_TOKEN)
+        if financial_only
+        else (_ESTIMATE, _CITE, _NON_FINANCIAL_TOKEN, _SOURCE_NON_FIGURES)
+    )
+    for name in blanks:
         text = name.sub(lambda found: " " * len(found[0]), text)
     text = _GLUED_CURRENCY.sub(lambda code: code[0][:-1] + " ", text)
-    matches = [
-        m
-        for m in _NUMBER.finditer(text)
-        if not _is_year(m)
-        and not _FORM.match(text, m.end())  # "10-K", "20-F" are names
-        and not _STANDARD.search(text, 0, m.start())
-    ]
+    matches = list(_NUMBER.finditer(text))
+    bare_years = [_is_bare_year(m) for m in matches]
+    ccys = [_has_currency(m, sentence, by) for m, by in zip(matches, bare_years, strict=True)]
     out: list[tuple[Figure, int, int]] = []
+    prev_bare_ccy = False
+    prev_end = 0
     for index, match in enumerate(matches):
-        unit = match.group("unit") or match.group("hyphen_unit")
+        unit = _match_unit(match)
+        bare_year = bare_years[index]
+        has_ccy = ccys[index]
         if (
             unit is None
             and match.start() > 0
@@ -322,21 +352,50 @@ def _placed(sentence: str) -> list[tuple[Figure, int, int]]:
             and text[match.end() : match.end() + 2] == ")%"
         ):
             unit = "%"
-        elif unit is None and index + 1 < len(matches):
+        inherited_ccy = False
+        if unit is None and not bare_year and index + 1 < len(matches):
             following = matches[index + 1]
-            following_unit = following.group("unit") or following.group("hyphen_unit")
-            # each end of "$900.00 [f:1] to $1.2 million [f:2]" has its own cite and scale
-            cited = "[f:" in sentence[match.end() : following.start()]
+            following_unit = _match_unit(following)
+            between = sentence[match.end() : following.start()]
+            cited = bool(_CITE.search(between) or _ESTIMATE.search(between))
             joined = _RANGE_JOIN.match(text[match.end() : following.start()])
-            if joined and not cited and following_unit:
-                unit = following_unit
-        out.append((_figure(match, unit), match.start(), match.end()))
+            pre_non_range = not has_ccy and bool(_PRE_NON_RANGE.search(sentence, 0, match.start()))
+            if joined and not cited and not pre_non_range:
+                if following_unit and (has_ccy or not ccys[index + 1]):
+                    unit = following_unit
+                elif (
+                    not has_ccy
+                    and not bare_years[index + 1]
+                    and _TIGHT_RANGE_JOIN.match(text[match.end() : following.start()])
+                    and _CODE_AFTER.match(sentence, following.end())
+                ):
+                    inherited_ccy = True
+        between_prev = sentence[prev_end : match.start()]
+        range_partner = (
+            prev_bare_ccy
+            and not bare_year
+            and not _CITE.search(between_prev)
+            and not _ESTIMATE.search(between_prev)
+            and bool(_TIGHT_RANGE_JOIN.match(text[prev_end : match.start()]))
+        )
+        marked = bool(_MARK.match(sentence, match.end()))
+        if (
+            has_ccy
+            or inherited_ccy
+            or unit
+            or range_partner
+            or marked
+            or (not financial_only and not bare_year)
+        ):
+            out.append((_figure(match, unit), match.start(), match.end()))
+        prev_bare_ccy = has_ccy and unit is None
+        prev_end = match.end()
     return out
 
 
-def figures(sentence: str) -> Iterator[Figure]:
+def figures(sentence: str, *, financial_only: bool = True) -> Iterator[Figure]:
     """Numbers that need support, with a range like ``$135-145 billion`` sharing its unit."""
-    return (figure for figure, _, _ in _placed(sentence))
+    return (figure for figure, _, _ in _placed(sentence, financial_only=financial_only))
 
 
 def sentences(body: str) -> list[str]:
@@ -606,14 +665,14 @@ def _headed_figures(text: str, prefix: str = "") -> Iterator[tuple[float, str]]:
             last = carried[-1]
             scale, per_share = _heading_info(last)
             start = max(0, last.end() - len(prefix) - 1)
-            for found in figures(text[start:first_end]):
+            for found in figures(text[start:first_end], financial_only=False):
                 bare = found.scale == 1.0 and not found.percent_like
                 if bare and not (per_share and "." in found.text):
                     yield found.value * scale, f"{last[0]} … {found.text}"
     for heading, following in zip(headings, [*headings, None][1:], strict=True):
         scale, per_share = _heading_info(heading)
         under = text[heading.end() : following.start() if following else len(text)]
-        for found in figures(under):
+        for found in figures(under, financial_only=False):
             bare = found.scale == 1.0 and not found.percent_like
             if bare and not (per_share and "." in found.text):
                 yield found.value * scale, f"{heading[0]} … {found.text}"
@@ -623,7 +682,7 @@ def stated_in(figure: Figure, text: str, *, prefix: str = "") -> str | None:
     """The part of a source text that states the figure, or ``None``."""
     text = html.unescape(text)  # older extractions kept codes: "3.64&#160;billion"
     for sentence in sentences(text) or [text]:
-        for found in figures(sentence):
+        for found in figures(sentence, financial_only=False):
             if abs(found.value - figure.value) <= max(figure.tolerance, found.tolerance) + 1e-9:
                 return sentence
     if figure.scale == 1.0 or figure.percent_like:
@@ -691,7 +750,7 @@ def _label_states(figure: Figure, cells: Sequence[Mapping[str, Any]]) -> bool:
     amounts = {
         (found.value, float(cell.get("scale") or 1.0) if found.text[0] in _SIGNS else 1.0)
         for cell in cells
-        for found in figures(html.unescape(str(cell["label"])))
+        for found in figures(html.unescape(str(cell["label"])), financial_only=False)
         if found.scale == 1.0 and not found.percent_like and len(_DIGIT.findall(found.text)) >= 4
     }
     return any(_matches(figure, v) or _matches(figure, v * scale) for v, scale in amounts)
@@ -858,7 +917,23 @@ _CURRENCIES = {  # ISO code -> its marks, read as they are written, and the word
     "CAD": (r"CAD|C\$", r"canadian dollars?"),
     "GBP": (r"GBP|\N{POUND SIGN}", r"pounds? sterling|sterling|british pounds?"),
     "CNY": (r"CNY|RMB|CN\N{YEN SIGN}", r"renminbi|(?:chinese )?yuan"),
-    **{code: (code, "(?!)") for code in ("HKD", "KRW", "SEK", "NOK", "AUD", "SGD", "INR", "MXN")},
+    "HKD": (r"HKD|HK\$", "(?!)"),
+    "AUD": (r"AUD|A\$", "(?!)"),
+    "SGD": (r"SGD|S\$", "(?!)"),
+    "MXN": (r"MXN|MX\$", "(?!)"),
+    **{
+        code: (code, "(?!)")
+        for code in (
+            "KRW",
+            "SEK",
+            "NOK",
+            "INR",
+            "ARS",
+            "COP",
+            "CLP",
+            "ZAR",
+        )
+    },
 }
 _SYMBOLS = {  # the yen and the yuan have one sign
     "$": ("USD",),
@@ -869,6 +944,7 @@ _SYMBOLS = {  # the yen and the yuan have one sign
 _CODE = "|".join(f"(?P<{code}>{marks})" for code, (marks, _) in _CURRENCIES.items())
 _CODE = f"(?<![A-Za-z])(?:{_CODE})(?![A-Za-z])"
 _CODE_BEFORE = re.compile(rf"{_CODE}\s?$")  # "TWD 989.9 billion", "US$38 billion"
+_CODE_BEFORE_SIGN = re.compile(rf"{_CODE}\s?[+\-\u2212(]\s?$")  # "USD -100", "USD (100)"
 _CODE_AFTER = re.compile(rf"\s?(\()?{_CODE}(?(1)\)|(?!\s?[\d{_SIGNS}]))")  # "50.9% (USD)"
 _CURRENCY_NAME = re.compile(
     "(?<![A-Za-z])(?:"
