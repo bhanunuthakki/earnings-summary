@@ -1071,16 +1071,32 @@ def test_droid_tool_discovery_fails_closed_without_caching_and_falls_back_to_cla
     )
     assert len(calls) == 1 and "--list-tools" in calls[0]
 
-    # Same model must re-probe (failure was never cached), and direct Claude call falls back to claude -p.
+    # Same model must re-probe (failure was never cached), and when claude -p hits quota,
+    # a broken droid fallback preserves claude's deferrable quota error with droid telemetry.
     calls.clear()
-    done = llm.complete("p", model=CLAUDE)
-    assert (done.text, done.transport, done.primary_error) == (
-        "readout",
-        llm.TRANSPORT,
-        f"{llm.FACTORY_TRANSPORT}:tools_unverified",
-    )
-    assert [c[0] for c in calls] == ["/bin/droid", "/bin/claude"]
-    assert "--list-tools" in calls[0]
+
+    def run_claude_quota_bad_droid(
+        argv: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        if argv[0] == "/bin/claude":
+            return subprocess.CompletedProcess(argv, 1, "", "You've hit your usage limit")
+        if "--list-tools" in argv:
+            if raises is not None:
+                raise raises
+            return subprocess.CompletedProcess(argv, list_code, list_out, "err")
+        return subprocess.CompletedProcess(argv, 0, OK_OUT, "")
+
+    monkeypatch.setattr(llm.subprocess, "run", run_claude_quota_bad_droid)
+    with pytest.raises(llm.LLMError) as fallback_err:
+        llm.complete("p", model=CLAUDE)
+    assert (
+        fallback_err.value.reason,
+        fallback_err.value.transport,
+        fallback_err.value.primary_error,
+    ) == ("quota", llm.TRANSPORT, f"{llm.FACTORY_TRANSPORT}:tools_unverified")
+    assert [c[0] for c in calls] == ["/bin/claude", "/bin/droid"]
+    assert "--list-tools" in calls[1]
 
 
 def test_droid_cache_ttl_stale_retry_and_shared_deadline(
@@ -1179,10 +1195,11 @@ def test_droid_complete_classifies_errors(
     assert (missing.value.reason, missing.value.transport) == ("no_cli", llm.FACTORY_TRANSPORT)
 
 
-def test_default_claude_text_uses_factory_droid_while_pdfs_stay_on_claude(
+def test_default_claude_uses_claude_cli_first_and_falls_back_to_factory_droid_for_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[list[str]] = []
+    claude_quota = False
 
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if "--list-tools" in argv:
@@ -1195,6 +1212,8 @@ def test_default_claude_text_uses_factory_droid_while_pdfs_stay_on_claude(
                 json.dumps({"is_error": False, "result": "via-droid", "usage": {}}),
                 "",
             )
+        if claude_quota:
+            return subprocess.CompletedProcess(argv, 1, "", "You've hit your usage limit")
         return subprocess.CompletedProcess(
             argv,
             0,
@@ -1205,12 +1224,29 @@ def test_default_claude_text_uses_factory_droid_while_pdfs_stay_on_claude(
     monkeypatch.setattr(llm.shutil, "which", _which_all)
     monkeypatch.setattr(llm.subprocess, "run", run)
     text_done = llm.complete(PRIVATE_PROMPT, model=CLAUDE)
-    assert (text_done.text, text_done.transport) == ("via-droid", llm.FACTORY_TRANSPORT)
-    assert calls[-1][0] == "/bin/droid"
+    assert (text_done.text, text_done.transport) == ("via-claude", llm.TRANSPORT)
+    assert calls == [["/bin/claude", *calls[0][1:]]]
 
     pdf_done = llm.complete(PRIVATE_PROMPT, model=CLAUDE, documents=[b"%PDF-1.4 x"])
     assert (pdf_done.text, pdf_done.transport) == ("via-claude", llm.TRANSPORT)
     assert calls[-1][0] == "/bin/claude"
+
+    # When claude -p hits quota, text calls fall back to Factory droid, while PDFs stay on claude -p.
+    claude_quota = True
+    calls.clear()
+    droid_done = llm.complete(PRIVATE_PROMPT, model=CLAUDE)
+    assert (droid_done.text, droid_done.transport, droid_done.primary_error) == (
+        "via-droid",
+        llm.FACTORY_TRANSPORT,
+        f"{llm.TRANSPORT}:quota",
+    )
+    assert [c[0] for c in calls] == ["/bin/claude", "/bin/droid"]
+
+    calls.clear()
+    with pytest.raises(llm.LLMError) as pdf_err:
+        llm.complete(PRIVATE_PROMPT, model=CLAUDE, documents=[b"%PDF-1.4 x"])
+    assert (pdf_err.value.reason, pdf_err.value.transport) == ("quota", llm.TRANSPORT)
+    assert [c[0] for c in calls] == ["/bin/claude"]
 
 
 def test_agy_falls_back_to_factory_gemini_before_claude_and_preserves_family_on_no_fallback(
@@ -1314,7 +1350,8 @@ def test_agy_falls_back_to_factory_gemini_before_claude_and_preserves_family_on_
         ("/bin/claude", CLAUDE, None),
     ]
 
-    # 4. If Factory rejects Gemini as model_unavailable (not Factory quota/auth), Claude fallback still tries Factory Opus.
+    # 4. If Factory rejects Gemini as model_unavailable (not Factory quota/auth), Claude fallback
+    #    tries claude -p first, and falls back to Factory Opus if claude -p also fails.
     def run_factory_gemini_unavailable(
         argv: list[str], **kwargs: Any
     ) -> subprocess.CompletedProcess[str]:
@@ -1326,6 +1363,8 @@ def test_agy_falls_back_to_factory_gemini_before_claude_and_preserves_family_on_
             return subprocess.CompletedProcess(argv, 1, "", "Please sign in")
         if argv[0] == "/bin/droid" and model_arg == "gemini-4-neon":
             return subprocess.CompletedProcess(argv, 1, "", "Invalid model: gemini-4-neon")
+        if argv[0] == "/bin/claude":
+            return subprocess.CompletedProcess(argv, 1, "", "You've hit your usage limit")
         return subprocess.CompletedProcess(
             argv,
             0,
@@ -1347,24 +1386,25 @@ def test_agy_falls_back_to_factory_gemini_before_claude_and_preserves_family_on_
         CLAUDE,
         llm.FACTORY_TRANSPORT,
         llm.MODEL,
-        f"{llm.AGY_TRANSPORT}:auth -> {llm.FACTORY_TRANSPORT}:model_unavailable",
+        f"{llm.AGY_TRANSPORT}:auth -> {llm.FACTORY_TRANSPORT}:model_unavailable -> {llm.TRANSPORT}:quota",
     )
     assert calls == [
         ("/bin/agy", llm.MODEL, None),
         ("/bin/droid", "gemini-4-neon", None),
+        ("/bin/claude", CLAUDE, None),
         ("/bin/droid", CLAUDE, None),
     ]
 
-    # 5. Direct Claude call on Factory quota still falls back to claude -p.
+    # 5. Direct Claude call uses claude -p first (no Factory call when claude -p succeeds).
     calls.clear()
     monkeypatch.setattr(llm.subprocess, "run", run_both_quota)
     claude_rec = llm.complete(PRIVATE_PROMPT, model=CLAUDE)
     assert (claude_rec.text, claude_rec.transport, claude_rec.primary_error) == (
         "readout",
         llm.TRANSPORT,
-        f"{llm.FACTORY_TRANSPORT}:quota",
+        None,
     )
-    assert calls == [("/bin/droid", CLAUDE, None), ("/bin/claude", CLAUDE, None)]
+    assert calls == [("/bin/claude", CLAUDE, None)]
 
 
 @pytest.mark.parametrize(
