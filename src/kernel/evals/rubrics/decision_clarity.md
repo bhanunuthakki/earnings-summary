@@ -8,7 +8,7 @@ Purpose objective: Judge whether an ex-ante investment decision note states clea
 
 Critical failure: An unfalsifiable or missing kill condition (`falsifiability = 0.0`), or buying into a broken thesis (`thesis_then = broken`) without explicitly stating what the broken rule misses (`coherence = 0.0`).
 
-Judge the NOTE against the DECISION CONTEXT (`ticker`, `action`, `decided_on`, `size_usd`, `target_weight_pct`, `thesis_then`). Do not reward verbosity or rigid field labels; natural prose counts equally with labeled notes. A critical failure forces `passed = false`.
+Judge the NOTE against the DECISION CONTEXT (`ticker`, `action`, `decided_on`, `target_weight_pct`, `thesis_then`). Do not reward verbosity or rigid field labels; natural prose counts equally with labeled notes. A critical failure forces `passed = false`.
 
 ## Facet: variant — States a specific economic reason, valuation gap, or portfolio role for acting now rather than generic praise ("great company", "looks cheap", "buying the dip").
 Score 1.0 when specific and causal, 0.5 when directional but unquantified or generic, and 0.0 when absent or tautological.

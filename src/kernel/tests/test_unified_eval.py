@@ -544,7 +544,14 @@ def test_dcf_eval_uses_gate_without_judge_when_one_side_is_refused(
 
 
 @pytest.mark.parametrize("purpose", sorted(modeleval.PRIVATE_PURPOSES))
-def test_private_eval_blocks_cloud_models_model_ab_and_judges(tmp_path: Path, purpose: str) -> None:
+def test_private_eval_blocks_cloud_models_model_ab_and_judges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, purpose: str
+) -> None:
+    monkeypatch.setitem(
+        harness.ROUTES,
+        modeleval.KINDS[purpose],
+        harness.Route(harness.OWNER, harness.PRIVATE, "ollama:qwen3.8:27b", "2026-12-31", "test"),
+    )
     store = _store(tmp_path)
     try:
         case = {
@@ -604,7 +611,14 @@ def test_private_eval_blocks_cloud_models_model_ab_and_judges(tmp_path: Path, pu
         store.close()
 
 
-def test_private_decision_clarity_prompt_ab_runs_local_without_judge(tmp_path: Path) -> None:
+def test_private_decision_clarity_prompt_ab_runs_local_without_judge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        harness.ROUTES,
+        "decision_clarity",
+        harness.Route(harness.OWNER, harness.PRIVATE, "ollama:qwen3.8:27b", "2026-12-31", "test"),
+    )
     store = _store(tmp_path)
     try:
         alt_rubric = (
@@ -661,5 +675,63 @@ def test_private_decision_clarity_prompt_ab_runs_local_without_judge(tmp_path: P
         assert detail["deterministic"]["passed_a"] == 4
         assert detail["deterministic"]["passed_b"] == 4
         assert harness.evidence(store, "decision_clarity")["compared"][-1]["judge"] is None
+    finally:
+        store.close()
+
+
+def test_cloud_decision_clarity_model_ab_runs_deterministically_without_size_usd(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    try:
+        cases = [
+            {
+                "id": f"decision_clarity:{i}",
+                "purpose": "decision_clarity",
+                "ticker": "ACME",
+                "period_end": "2026-12-01",
+                "context": {
+                    "ticker": "ACME",
+                    "action": "buy",
+                    "decided_on": "2026-12-01",
+                    "size_usd": 25000.0,
+                    "target_weight_pct": 5.0,
+                    "thesis_then": "intact",
+                },
+                "notes": "Adding because margin expands; wrong if retention falls below 100%.",
+                "expect": {"passed": True, "min_score": 0.67},
+                "prompt_sha256": str(i),
+            }
+            for i in range(4)
+        ]
+        seen_models: list[str] = []
+
+        def complete(prompt: str, model: str, ticker: str) -> llm.Completion:
+            assert "size_usd" not in prompt
+            assert "25000" not in prompt
+            assert "<response_a>" not in prompt
+            seen_models.append(model)
+            return _reply(
+                json.dumps(
+                    {
+                        "scores": {"variant": 1.0, "falsifiability": 1.0, "coherence": 1.0},
+                        "critique": "clear",
+                    }
+                ),
+                model,
+            )
+
+        out = modeleval.run(
+            store,
+            cases,
+            candidate="claude-opus-5-6",
+            complete=complete,
+        )
+        assert out[0]["recommendation"] == modeleval.SWITCH
+        assert "no judge used (deterministic)" in out[0]["reason"]
+        assert set(seen_models) == {llm.MODEL, "claude-opus-5-6"}
+        detail = json.loads(store.runs(modeleval.JOB)[-1]["detail_json"])
+        assert detail["judge"] is None
+        assert detail["judge_independence"] == modeleval.NO_JUDGE_DETERMINISTIC
     finally:
         store.close()

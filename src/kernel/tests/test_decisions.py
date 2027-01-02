@@ -447,11 +447,7 @@ def test_cli_capture_gate_and_eval_decisions(
             )
         return llm.Completion(text=body, model=model, transport="test", elapsed_ms=5)
 
-    def fake_local(prompt: str, **_: object) -> llm.Completion:
-        return fake_complete(prompt, model="ollama:test")
-
-    monkeypatch.setattr(llm, "ollama_complete", fake_local)  # a decision note stays local
-    monkeypatch.setattr(llm, "complete", fake_complete)  # the eval's own made-up notes do not
+    monkeypatch.setattr(llm, "complete", fake_complete)
     monkeypatch.setattr(llm, "agy_complete", fake_complete)
     rc_fail = cli.main(
         [
