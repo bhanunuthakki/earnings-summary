@@ -10,8 +10,9 @@ A subscription is the only automatic path for kernel work. Callers go through ``
 same Gemini model on Factory ``droid`` when installed), falls back once across families to
 ``FALLBACK_MODEL`` (``claude-opus-5-6``) when Gemini cannot run and ``fallback=True``, and
 records every attempt in ``runs``. Text Claude calls default to ``CLAUDE_TRANSPORT``
-(``factory_cli`` via ``droid exec`` when installed, falling back to ``claude -p``); PDF document
-reads go directly to ``claude -p``. Cross-family judges and ``modeleval`` contestants pass
+(``claude -p``, falling back on quota/auth/no_cli/unavailable-model failures to Factory
+``droid exec`` when installed); PDF document
+reads stay on ``claude -p``. Cross-family judges and ``modeleval`` contestants pass
 ``fallback=False`` (keeping same-family transport fallback while refusing cross-family switches). ``CLAUDE_API_KEY`` (metered billing) is read
 only when the caller passes ``allow_api_key=True`` for one run and the Claude subscription reports
 quota exhaustion. No provider key is inherited by a child process, so an ambient key cannot switch
@@ -53,7 +54,7 @@ FALLBACK_MODEL = "claude-opus-5-6"  # Claude fallback when Gemini/agy is unavail
 CLAUDE_FALLBACK_MODEL = "claude-sonnet-5-6"  # for a Claude plan without the model asked for
 TRANSPORT = "subscription_cli"
 FACTORY_TRANSPORT = "factory_cli"
-CLAUDE_TRANSPORT = FACTORY_TRANSPORT  # owner decision 2026-12-29: Factory droid for Claude text
+CLAUDE_TRANSPORT = TRANSPORT  # owner decision 2027-01-01: Claude CLI > Factory CLI
 API_KEY_TRANSPORT = "api_key_cli"  # pragma: allowlist secret
 API_KEY_VAR = "CLAUDE_API_KEY"  # pragma: allowlist secret
 DROP_ENV: tuple[str, ...] = (
@@ -186,8 +187,7 @@ _PAUSES = {
 }
 
 
-# Factory could not give the model asked for, so ``claude -p`` is asked next.
-_DROID_SKIPS = {"model_unavailable", "tools_unverified", "model_substituted"}
+_CLAUDE_DROID_FALLBACK = frozenset({"quota", "auth", "no_cli", "model_unavailable"})
 
 
 def deferrable(error: LLMError) -> bool:
@@ -384,57 +384,57 @@ def _claude_complete(
     _start: float | None = None,
     _skip_droid: bool = False,
 ) -> Completion:
-    """Run one Claude prompt on the subscription transport. Text calls prefer Factory ``droid``
-    when ``CLAUDE_TRANSPORT == FACTORY_TRANSPORT`` and ``droid`` is installed, falling back to
-    ``claude -p`` on deferrable or unavailable-model failures. PDF ``documents`` go directly to
-    ``claude -p``. A plan without ``model`` gets one try on ``CLAUDE_FALLBACK_MODEL``; with
-    ``allow_api_key``, a ``quota`` failure retries once on ``CLAUDE_API_KEY`` using the active
-    model (failing closed as ``quota_no_api_key`` when no key is configured). All attempts share
-    one cumulative ``timeout_s`` deadline."""
+    """Run one Claude prompt on the subscription transport: ``claude -p`` primary, falling back on
+    quota/auth/no_cli/unavailable-model failures to the same model on Factory ``droid`` when
+    installed (text calls only; PDF ``documents`` stay on ``claude -p``). A plan without ``model``
+    gets one try on ``CLAUDE_FALLBACK_MODEL``; with ``allow_api_key``, a ``quota`` failure retries
+    once on ``CLAUDE_API_KEY`` using the active model (failing closed as ``quota_no_api_key`` when
+    no key is configured). All attempts share one cumulative ``timeout_s`` deadline."""
     start = time.monotonic() if _start is None else _start
     deadline = start + timeout_s if _deadline is None else _deadline
     active_model = model
     fallback_from: str | None = None
     primary_error: str | None = None
-    if (
-        not documents
-        and not _skip_droid
-        and CLAUDE_TRANSPORT == FACTORY_TRANSPORT
-        and droid_binary() is not None
-    ):
-        try:
-            return droid_complete(
-                prompt,
-                model=model,
-                timeout_s=_remaining(
-                    deadline, timeout_s, start=start, model=model, transport=FACTORY_TRANSPORT
-                ),
-            )
-        except LLMError as error:
-            if not (deferrable(error) or error.reason in _DROID_SKIPS):
-                raise
-            primary_error = f"{error.transport}:{error.reason}"
     try:
-        done = _run(
+        return _run(
             prompt,
             model=model,
             timeout_s=_remaining(
-                deadline,
-                timeout_s,
-                start=start,
-                model=model,
-                transport=TRANSPORT,
-                primary_error=primary_error,
+                deadline, timeout_s, start=start, model=model, transport=TRANSPORT
             ),
             key=None,
             documents=documents,
         )
-        return replace(done, primary_error=_chain(primary_error, done.primary_error))
     except LLMError as error:
-        error.primary_error = _chain(primary_error, error.primary_error)
         failed = error
+    if (
+        not documents
+        and not _skip_droid
+        and failed.reason in _CLAUDE_DROID_FALLBACK
+        and droid_binary() is not None
+    ):
+        claude_err = f"{failed.transport}:{failed.reason}"
+        try:
+            done = droid_complete(
+                prompt,
+                model=model,
+                timeout_s=_remaining(
+                    deadline,
+                    timeout_s,
+                    start=start,
+                    model=model,
+                    transport=FACTORY_TRANSPORT,
+                    primary_error=claude_err,
+                ),
+            )
+            return replace(done, primary_error=_chain(claude_err, done.primary_error))
+        except LLMError as droid_error:
+            primary_error = _chain(
+                droid_error.primary_error, f"{droid_error.transport}:{droid_error.reason}"
+            )
+            failed.primary_error = _chain(failed.primary_error, primary_error)
     if failed.reason == "model_unavailable" and model != CLAUDE_FALLBACK_MODEL:
-        primary_error = _chain(primary_error, f"{failed.transport}:{failed.reason}")
+        primary_error = _chain(f"{failed.transport}:{failed.reason}", primary_error)
         fallback_from = model
         active_model = CLAUDE_FALLBACK_MODEL
         try:
