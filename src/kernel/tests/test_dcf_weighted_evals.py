@@ -18,7 +18,9 @@ from kernel.tests import dcf_synthetic as synthetic
 DAY = kit.ON
 JUDGE = "gemini-9-judge-high"
 WRITER = "claude-writer-7"
-INPUTS = {k: v for k, v in synthetic.ACV.items() if k not in ("adr_ratio", "fx_to_usd")}
+INPUTS = {
+    k: v for k, v in synthetic.ACV.items() if k not in ("adr_ratio", "fx_to_usd")
+} | kit.year_to_date()
 
 
 def _logic_reply(scores: dict[str, float], *findings: dict[str, Any]) -> str:

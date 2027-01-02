@@ -119,13 +119,22 @@ def _no_ratio(ticker: str) -> float | None:
 
 def test_an_adr_is_valued_per_depositary_share_in_the_listing_currency() -> None:
     """Value per ADR = value per ordinary share (reporting currency) x ADR ratio x FX, and the
-    WACC weights put the USD quote back in the reporting currency first."""
+    WACC weights put the USD quote back in the reporting currency first (even without adr_ratio)."""
     adr = {**FCFF, "adr_ratio": 2.0, "fx_to_usd": 0.15, "price": 9.0}
-    local = {**FCFF, "fx_to_usd": 0.15, "price": 9.0 / (2.0 * 0.15)}  # same cap, local quote
-    got, same_cap = dcf.fcff(adr), dcf.fcff(local)
+    local = {**FCFF, "fx_to_usd": 1.0, "price": 9.0 / (2.0 * 0.15)}  # same cap, local quote
+    ordinary_usd = {
+        **FCFF,
+        "fx_to_usd": 0.15,
+        "price": 9.0 / 2.0,
+    }  # same cap, USD without adr_ratio
+    got, same_cap, ord_usd = dcf.fcff(adr), dcf.fcff(local), dcf.fcff(ordinary_usd)
     assert got["wacc"] == pytest.approx(same_cap["wacc"], rel=1e-12)
+    assert got["wacc"] == pytest.approx(ord_usd["wacc"], rel=1e-12)
     assert got["value_per_share_reporting"] == pytest.approx(
         same_cap["value_per_share_reporting"], rel=1e-12
+    )
+    assert got["value_per_share_reporting"] == pytest.approx(
+        ord_usd["value_per_share_reporting"], rel=1e-12
     )
     assert got["value_per_share"] == pytest.approx(got["value_per_share_reporting"] * 0.3)
     before = dcf.fcff(FCFF)  # a run without the ratio is unchanged

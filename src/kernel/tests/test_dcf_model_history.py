@@ -495,10 +495,10 @@ def _seed_meli_store(
             }
         )
 
-    # 5 FYs: 2021..2025 (SETS["MELI"] has fiscal_year_end = 2026-12-31)
+    # 5 FYs: 2021..2025 (SETS["MELI"] has fiscal_year_end = 2026-12-31, open:revenue_m = 28,600m)
     for yr_idx, yr in enumerate((2021, 2022, 2023, 2024, 2025)):
         end = f"{yr}-12-31"
-        rev = (10_000.0 + yr_idx * 4_000.0) * M
+        rev = (10_000.0 + yr_idx * 4_650.0) * M
         comm = rev * 0.56
         fint = rev - comm
         gp = rev * 0.45
@@ -571,9 +571,9 @@ def _seed_meli_store(
     store.commit()
     inputs = {
         **SETS["MELI"],
-        "bear:exit_multiple_y5": 10.0,
-        "base:exit_multiple_y5": 12.0,
-        "bull:exit_multiple_y5": 15.0,
+        "bear:exit_multiple_y5": 12.0,
+        "base:exit_multiple_y5": 18.0,
+        "bull:exit_multiple_y5": 22.0,
     }
     source = {
         "assumption_pass": {

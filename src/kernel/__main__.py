@@ -1114,12 +1114,15 @@ def _day(text: str | None) -> dt.date:
 
 
 def _dcf_check(store: KernelStore, row: sqlite3.Row) -> int:
-    """Run the 9 lean deterministic checks on the stored DCF run; 1 on a block."""
+    """Run deterministic DCF checks on the stored run; return 1 on any block."""
     ticker = str(row["ticker"])
     report = dcf_check.check_run(store, row)
     for finding in report.findings:
         print(finding)
-    print(f"{ticker}: {len(report.blocks)} blocks, {len(report.flags)} flags")
+    print(
+        f"{ticker}: {len(report.blocks)} blocks, {len(report.escalations)} escalations, "
+        f"{len(report.flags)} flags"
+    )
     return 0 if report.ok else 1
 
 

@@ -1389,9 +1389,10 @@ def test_pass_2_resolves_or_discloses_what_the_checks_would_flag(tmp_path: Path)
     got, prompts = _review(store, first, second)
     asked = prompts[1].partition("<pass1_proposal>")[0]
     assert "W8: Strategic investments add 2,434m USD" in asked
-    assert "W6: Bear implied perpetual growth" in asked
+    assert "[BLOCK] T6: Bear implied perpetual growth" in asked
+    assert "W6:" not in asked  # deduplicated against T6 in preview_flags
     assert f"the prior run that holds it, [s:{base['id']}]" in asked
-    assert "W8:" not in prompts[0] and "W6:" not in prompts[0]  # Pass 1 stays blind
+    assert "W8:" not in prompts[0] and "T6:" not in prompts[0]  # Pass 1 stays blind
     assert got["record_issues"] == []
     row = dcf_assume.save(store, "NOW", got, on=kit.ON)
     flags = {f.id for f in dcf_check.check_run(store, row).flags}
@@ -1815,7 +1816,8 @@ def test_pass_2_sees_the_year5_warning_of_an_fcff_draft_and_may_fix_it(
 
     got = dcf_assume.propose(store, "ACME", on=kit.ON, complete=fake, review=True)
     asked = prompts[1].partition("<pass1_proposal>")[0]
-    assert ("W7: " in asked) is (draft == "far")
+    assert ("X3: " in asked) is (draft == "far")
+    assert "W7: " not in asked  # deduplicated against X3 when X3 triggers at BLOCK/ESCALATE
     assert ("Year 5 exits at the Year-10 multiple (16x)" in asked) is (draft == "copied")
     diagnostics = prompts[1].partition("<computed_diagnostics>")[2]
     assert f'"exit_multiple": {first["exit_multiple_y5"]}' in diagnostics

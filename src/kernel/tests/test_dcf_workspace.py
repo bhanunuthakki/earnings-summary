@@ -379,6 +379,7 @@ def test_workspace_engine_parity_across_platform_fcfe_and_fcff(tmp_path: Path) -
         assert "Not configured" not in nvo_legacy_html and "x MOIC" in nvo_legacy_html
         # Neither WACC nor Ke present -> single clean "—", never "— / —"
         nvo_detail["outputs"].pop("wacc", None)
+        nvo_detail["outputs"].pop("cost_of_equity", None)
         no_rate_html = dcf_workspace.workspace_html(store, "NVO", nvo_row, nvo_detail)
         assert "— / —" not in no_rate_html and "Discount rate" in no_rate_html
     finally:

@@ -16,7 +16,9 @@ from kernel.tests import dcf_sheet_kit as kit
 from kernel.tests import dcf_synthetic as synthetic
 
 ENGINE = "driver:acv"
-DOLLARS = {k: v for k, v in synthetic.ACV.items() if k not in ("adr_ratio", "fx_to_usd")}
+DOLLARS = {
+    k: v for k, v in synthetic.ACV.items() if k not in ("adr_ratio", "fx_to_usd")
+} | kit.year_to_date()
 
 
 def test_xirr_solves_known_return_heavy_investment_and_rejects_multi_root() -> None:
@@ -173,8 +175,8 @@ def test_check_run_passes_clean_run_and_catches_bridge_wacc_quotes_and_brief_lin
     kit.evidence(store, "NOW")
     inputs = {
         **DOLLARS,
-        "bear:exit_multiple_y5": 14.0,
-        "base:exit_multiple_y5": 18.0,
+        "bear:exit_multiple_y5": 10.0,
+        "base:exit_multiple_y5": 16.0,
         "bull:exit_multiple_y5": 22.0,
     }
     row = kit.saved(store, "NOW", ENGINE, inputs)
@@ -504,7 +506,7 @@ def test_grade_run_enforces_family_independence_and_supports_same_family_review_
 def test_w4_flags_large_wc_ratio_jump_and_persistent_other_operating_pct(tmp_path: Path) -> None:
     store = kit.store_for(tmp_path, "NOW")
     kit.evidence(store, "NOW")
-    base_inputs = dict(synthetic.ACV) | {
+    base_inputs = dict(DOLLARS) | {
         "open:inventory_m": 6.0,
         "inventory_pct:1": 0.03,  # >2x jump and >1% of rev delta
         "other_operating_pct:5": -0.01,

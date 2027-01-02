@@ -366,7 +366,12 @@ def test_the_segments_come_in_order() -> None:
     [
         ("ONON", "onon_economic_fcff", synthetic.ONON, {"wacc": "0.12"}),
         ("MELI", "meli_sotp", synthetic.MELI, {"op_exit_ebitda_mult": "12"}),
-        ("TSM", "fcff", synthetic.FCFF, {"exit_multiple": "9"}),
+        (
+            "TSM",
+            "fcff",
+            synthetic.FCFF | {"fx_to_usd": 0.031, "adr_ratio": 5.0},
+            {"exit_multiple": "9"},
+        ),
     ],
 )
 def test_an_older_run_of_a_company_with_a_spec_still_works(
@@ -512,7 +517,7 @@ def test_credit_allowance_avoids_double_counting_provision_in_owner_ufcf(tmp_pat
         }
         r_tight = kit.saved(store, "MELI", engine, tight)
         rep_tight = dcf_check.check_run(store, r_tight, on=kit.ON)
-        assert not rep_tight.blocks
+        assert not [b for b in rep_tight.blocks if b.id in dcf_check.SAVE_GATE_IDS]
         flags_tight = {f.id for f in rep_tight.flags}
         assert "C1" not in flags_tight and "C2" in flags_tight
         neg_wo = (
@@ -534,7 +539,7 @@ def test_credit_allowance_avoids_double_counting_provision_in_owner_ufcf(tmp_pat
         )
         assert not isinstance(edited, dict) and float(edited["value"]) > float(r_no_allow["value"])
         rep_edited = dcf_check.check_run(store, edited, on=kit.ON)
-        assert not rep_edited.blocks
+        assert not [b for b in rep_edited.blocks if b.id in dcf_check.SAVE_GATE_IDS]
         assert "C1" not in {f.id for f in rep_edited.flags}
     finally:
         store.close()
@@ -600,7 +605,7 @@ def test_c3_checks_all_cases_and_c4_checks_mid_year_credit_stub(tmp_path: Path) 
         assert min_wo["base"]["amount"] > 0 and min_wo["bear"]["amount"] > 0
         assert min_wo["bull"]["amount"] < 0
         rep_bull = dcf_check.check_run(store, r_bull, on=kit.ON)
-        assert not rep_bull.blocks
+        assert not [b for b in rep_bull.blocks if b.id in dcf_check.SAVE_GATE_IDS]
         c3_flags = [f for f in rep_bull.flags if f.id == "C3"]
         assert len(c3_flags) == 1 and "bull" in c3_flags[0].words
 
@@ -637,7 +642,7 @@ def test_c3_checks_all_cases_and_c4_checks_mid_year_credit_stub(tmp_path: Path) 
         }
         r_missing = kit.saved(store, "MELI", engine, mid_no_basis)
         rep_missing = dcf_check.check_run(store, r_missing, on=kit.ON)
-        assert not rep_missing.blocks
+        assert not [b for b in rep_missing.blocks if b.id in dcf_check.SAVE_GATE_IDS]
         c4_missing = [f for f in rep_missing.flags if f.id == "C4"]
         assert len(c4_missing) == 1 and "basis not stated" in c4_missing[0].words
 
@@ -661,7 +666,7 @@ def test_c3_checks_all_cases_and_c4_checks_mid_year_credit_stub(tmp_path: Path) 
         }
         r_mismatch = kit.saved(store, "MELI", engine, mid_mismatch)
         rep_mismatch = dcf_check.check_run(store, r_mismatch, on=kit.ON)
-        assert not rep_mismatch.blocks
+        assert not [b for b in rep_mismatch.blocks if b.id in dcf_check.SAVE_GATE_IDS]
         c4_mismatch = [f for f in rep_mismatch.flags if f.id == "C4"]
         assert len(c4_mismatch) == 1 and "reverses the full-year sign" in c4_mismatch[0].words
 

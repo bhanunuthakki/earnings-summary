@@ -24,7 +24,9 @@ DAY = kit.ON
 JUDGE = "gemini-9-judge-high"
 WRITER = "claude-writer-7"
 BUILD_LOG = "The first draft failed the gate and a second pass repaired it"
-INPUTS = {k: v for k, v in synthetic.ACV.items() if k not in ("adr_ratio", "fx_to_usd")}
+INPUTS = {
+    k: v for k, v in synthetic.ACV.items() if k not in ("adr_ratio", "fx_to_usd")
+} | kit.year_to_date()
 TEXT, THRESHOLD, WEIGHTS = dcf_judge.rubric()
 DIMENSIONS = tuple(WEIGHTS)
 
