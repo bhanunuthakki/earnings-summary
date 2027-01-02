@@ -878,7 +878,7 @@ def test_dcf_assume_renders_fact_tokens_in_conflicts_and_revision_reason(tmp_pat
                 "negative_cash_floor": "Revolving credit covers peak capex.",
             },
         }
-        replies = [json.dumps(base_reply), json.dumps(p2_reply)]
+        replies = [json.dumps(base_reply), json.dumps(p2_reply), json.dumps(p2_reply)]
         got = dcf_assume.propose(
             store,
             "NOW",
@@ -1290,7 +1290,11 @@ def test_dcf_assume_drops_invalid_optional_revision_reason_from_audit(tmp_path: 
             "revision_reason": "Kept all levers unchanged with 99% confidence.",
             "review_reasons": review_reasons,
         }
-        replies = [json.dumps(base_reply), json.dumps(p2_bad_optional)]
+        replies = [
+            json.dumps(base_reply),
+            json.dumps(p2_bad_optional),
+            json.dumps(p2_bad_optional),
+        ]
         got = dcf_assume.propose(
             store,
             "NOW",
