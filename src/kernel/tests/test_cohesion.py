@@ -18,7 +18,9 @@ from kernel.tests import dcf_sheet_kit as kit
 from kernel.tests import dcf_synthetic as synthetic
 
 ENGINE = "driver:acv"
-DOLLARS = {k: v for k, v in synthetic.ACV.items() if k not in ("adr_ratio", "fx_to_usd")}
+DOLLARS = {
+    k: v for k, v in synthetic.ACV.items() if k not in ("adr_ratio", "fx_to_usd")
+} | kit.year_to_date()
 
 
 def _save_brief(
@@ -349,7 +351,12 @@ def test_c3_banners_superseded_dcf_with_exact_drift_and_passes_latest(tmp_path: 
         store,
         "NOW",
         ENGINE,
-        {**DOLLARS, "base:exit_multiple": float(DOLLARS["base:exit_multiple"]) + 6.0},
+        {
+            **DOLLARS,
+            "bear:exit_multiple": float(DOLLARS["bear:exit_multiple"]) + 2.0,
+            "base:exit_multiple": float(DOLLARS["base:exit_multiple"]) + 2.0,
+            "bull:exit_multiple": float(DOLLARS["bull:exit_multiple"]) + 2.0,
+        },
         on="2026-11-18",
         source={
             "assumption_pass": {"model": "claude-sonnet-5-6"},
