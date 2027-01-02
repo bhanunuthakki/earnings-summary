@@ -467,7 +467,11 @@ def write(
     asked = prompt(evidence)
     # code-written, capped at the same pre-release snapshot as bundle() so ## Drivers and
     # ## Valuation share one price/DCF date (preventing C2/C5 conflicts).
-    _, priced_day = _pricing_days(store, issuer_id, plan.period_end, as_of)
+    release_day = _release_cutoff(store, issuer_id, plan.period_end)
+    capped_as_of, priced_day = _pricing_days(store, issuer_id, plan.period_end, as_of)
+    # Cap supersession/look-ahead only when a stored release exists for the upcoming quarter
+    # (historical pre-brief); live runs omit as_of so next-day international filings stay valid.
+    cutoff = capped_as_of.isoformat() if release_day is not None else None
     priced = valuation.section(store, ticker, plan.last_period, priced_day)
     body = loop.assembled(
         store, ticker, plan.last_period, writer(asked, ticker), priced, as_of=priced_day
@@ -503,6 +507,7 @@ def write(
                 unported,
                 reported=reported,
                 issuer_id=issuer_id,
+                as_of=cutoff,
             )
             if not gate_fails and not blocking_prose:
                 fallback = body
@@ -536,6 +541,7 @@ def write(
             prompt_version=PROMPT_VERSION,
             thesis=owner,
             verdict_period=plan.last_period,
+            as_of=cutoff,
         )
         if result.saved:
             return BriefResult(
@@ -602,6 +608,7 @@ def write(
                 prompt_version=PROMPT_VERSION,
                 thesis=owner,
                 verdict_period=plan.last_period,
+                as_of=cutoff,
             )
             if result.saved:
                 return BriefResult(
@@ -620,6 +627,7 @@ def write(
             prompt_version=PROMPT_VERSION,
             thesis=owner,
             verdict_period=plan.last_period,
+            as_of=cutoff,
         )
         if result.saved:
             return BriefResult(ticker, "saved", artifact_id=result.artifact_id, revisions=1, **head)

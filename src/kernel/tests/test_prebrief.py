@@ -581,7 +581,7 @@ def test_prebrief_write_uses_same_capped_priced_day_for_valuation_and_drivers(
     valuation.section() AND loop.assembled(..., as_of=priced_day) on both draft and revision."""
     plan = prebrief.schedule(store, "ACME")
     assert plan is not None
-    # Simulate a pre-release price on 2026-10-25 and a later price on 2026-12-15.
+    # Simulate a pre-release price on 2026-11-25 and a later price on 2026-12-15.
     store.begin()
     store.add_series(
         [
@@ -589,13 +589,13 @@ def test_prebrief_write_uses_same_capped_priced_day_for_valuation_and_drivers(
                 "series_key": "price:ACME",
                 "ticker": "ACME",
                 "kind": "price",
-                "observed_on": "2026-10-25",
+                "observed_on": "2026-11-25",
                 "value": 100.0,
                 "unit": "USD",
                 "currency": "USD",
                 "publisher": "test",
                 "detail_json": None,
-                "captured_at": "2026-10-25T00:00:00+00:00",
+                "captured_at": "2026-11-25T00:00:00+00:00",
                 "supersedes_id": None,
             },
             {
@@ -616,13 +616,13 @@ def test_prebrief_write_uses_same_capped_priced_day_for_valuation_and_drivers(
                 "ticker": "ACME",
                 "kind": "consensus",
                 "period_end": "2027-12-31",
-                "observed_on": "2026-10-25",
+                "observed_on": "2026-11-25",
                 "value": 5.0,
                 "unit": "per_share",
                 "currency": "USD",
                 "publisher": "test",
                 "detail_json": None,
-                "captured_at": "2026-10-25T00:00:00+00:00",
+                "captured_at": "2026-11-25T00:00:00+00:00",
                 "supersedes_id": None,
             },
         ]
@@ -654,10 +654,10 @@ def test_prebrief_write_uses_same_capped_priced_day_for_valuation_and_drivers(
     monkeypatch.setattr(prebrief.valuation, "section", spy_section)
     monkeypatch.setattr(prebrief.loop, "assembled", spy_assembled)
 
-    # Pretend a release cutoff exists at 2026-10-26 (so capped_as_of = 2026-10-25) while
-    # printed() returns False so write() proceeds as if pre-release.
+    # Pretend a release cutoff exists at 2026-11-26 (so capped_as_of = 2026-11-25, after Q3's
+    # 2026-10-29 filing) while printed() returns False so write() proceeds as if pre-release.
     def fake_cutoff(_s: KernelStore, _i: int, _p: str) -> dt.date:
-        return dt.date(2026, 10, 26)
+        return dt.date(2026, 11, 26)
 
     monkeypatch.setattr(prebrief, "_release_cutoff", fake_cutoff)
 
@@ -674,13 +674,13 @@ def test_prebrief_write_uses_same_capped_priced_day_for_valuation_and_drivers(
         store, "ACME", writer, as_of=dt.date(2026, 12, 20), model="fake", window=False
     )
     assert res.status == "saved" and res.revisions == 1
-    assert seen_val == [dt.date(2026, 10, 25)]
-    assert seen_asm == [dt.date(2026, 10, 25), dt.date(2026, 10, 25)]
+    assert seen_val == [dt.date(2026, 11, 25)]
+    assert seen_asm == [dt.date(2026, 11, 25), dt.date(2026, 11, 25)]
     saved = store.artifact_by_id(res.artifact_id or 0)
     assert saved is not None
     body_md = str(saved["body_md"])
-    assert "Valuation as of 2026-10-25" in body_md
-    assert "100.00 USD (price of 2026-10-25)" in body_md
+    assert "Valuation as of 2026-11-25" in body_md
+    assert "100.00 USD (price of 2026-11-25)" in body_md
     assert "180.00" not in body_md and "2026-12-15" not in body_md
 
 

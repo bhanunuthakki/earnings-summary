@@ -545,3 +545,165 @@ def test_evidence_places_valuation_before_sections(store: KernelStore) -> None:
     keys = list(research.evidence(store, "ACME", dt.date(2026, 12, 26)).keys())
     assert keys.index("valuation") < keys.index("sections")
     assert keys.index("valuation_gaps") < keys.index("sections")
+
+
+def test_research_carries_forward_readout_facts_and_marks_superseded(store: KernelStore) -> None:
+    store.begin()
+    issuer_id = store.ensure_issuer("CARRY")
+    store.ensure_metrics(
+        [
+            {"key": "kpi:retention", "family": "kpi", "label": "Net Retention", "issuer_id": None},
+            {"key": "kpi:backlog", "family": "kpi", "label": "Backlog", "issuer_id": None},
+        ]
+    )
+    doc_old = store.insert_one(
+        "documents",
+        {
+            "issuer_id": issuer_id,
+            "source": "sec_8k",
+            "kind": "press_release",
+            "period_end": "2026-09-30",
+            "filed_at": "2026-10-20",
+            "fetched_at": "2026-10-20T12:00:00Z",
+            "sha256": "carry-old",
+        },
+    )
+    doc_fix = store.insert_one(
+        "documents",
+        {
+            "issuer_id": issuer_id,
+            "source": "sec_edgar",
+            "kind": "sec_10q",
+            "period_end": "2026-09-30",
+            "filed_at": "2026-11-10",
+            "fetched_at": "2026-11-10T12:00:00Z",
+            "sha256": "carry-fix",
+        },
+    )
+    # Retention fact from an older quarter (outside research's narrow default window).
+    f_old_kpi = store.insert_one(
+        "facts",
+        {
+            "issuer_id": issuer_id,
+            "document_id": doc_old,
+            "metric_key": "kpi:retention",
+            "period_end": "2020-09-30",
+            "period_type": "Q3",
+            "value": 118.5,
+            "unit": "percent",
+            "kind": "reported",
+            "status": "admitted",
+            "extractor": "test",
+        },
+    )
+    # Backlog fact superseded by a different value in the 10-Q.
+    f_backlog_old = store.insert_one(
+        "facts",
+        {
+            "issuer_id": issuer_id,
+            "document_id": doc_old,
+            "metric_key": "kpi:backlog",
+            "period_end": "2026-09-30",
+            "period_type": "Q3",
+            "value": 500.0e6,
+            "unit": "USD",
+            "currency": "USD",
+            "kind": "reported",
+            "status": "admitted",
+            "extractor": "test",
+        },
+    )
+    f_backlog_new = store.insert_one(
+        "facts",
+        {
+            "issuer_id": issuer_id,
+            "document_id": doc_fix,
+            "metric_key": "kpi:backlog",
+            "period_end": "2026-09-30",
+            "period_type": "Q3",
+            "value": 540.0e6,
+            "unit": "USD",
+            "currency": "USD",
+            "kind": "reported",
+            "status": "admitted",
+            "extractor": "test",
+        },
+    )
+    other_id = store.ensure_issuer("OTHER")
+    doc_other = store.insert_one(
+        "documents",
+        {
+            "issuer_id": other_id,
+            "source": "sec_8k",
+            "kind": "press_release",
+            "period_end": "2026-09-30",
+            "filed_at": "2026-10-20",
+            "fetched_at": "2026-10-20T12:00:00Z",
+            "sha256": "other-doc",
+        },
+    )
+    p_foreign = store.insert_one(
+        "passages",
+        {
+            "document_id": doc_other,
+            "locator_json": "{}",
+            "kind": "paragraph",
+            "text": "Other issuer quote.",
+        },
+    )
+    p_unseen = store.insert_one(
+        "passages",
+        {
+            "document_id": doc_old,
+            "locator_json": "{}",
+            "kind": "paragraph",
+            "text": "Press release passage not in research sections.",
+        },
+    )
+    store.insert_one(
+        "artifacts",
+        {
+            "issuer_id": issuer_id,
+            "kind": "post_earnings_readout",
+            "period_end": "2026-09-30",
+            "body_md": (
+                f"## What changed\n\n"
+                f"Historical net retention reached 118.5% [f:{f_old_kpi}] (signed +118.5% [f:{f_old_kpi}]).\n\n"
+                f"Grouped backlog cite $500.0 million [f:{f_old_kpi}, f:{f_backlog_old}].\n\n"
+                f"Foreign passage [p:{p_foreign}] must drop.\n\n"
+                f"Out-of-bundle passage [p:{p_unseen}] must drop."
+            ),
+            "citations_json": "[]",
+            "input_sha256": "carry-ro-1",
+            "verification": "passed",
+            "created_at": "2026-10-25T00:00:00+00:00",
+        },
+    )
+    store.commit()
+
+    bundle = research.evidence(store, "CARRY", dt.date(2026, 12, 1))
+    notes = bundle.get("latest_readout_notes")
+    assert notes is not None
+    excerpt = notes["excerpt"]
+    # Valid fact outside default window was kept AND folded cleanly where safe,
+    # while +118.5% was NOT folded into warped +{f:id}.
+    assert f"Historical net retention reached {{f:{f_old_kpi}}}" in excerpt
+    assert f"(signed +118.5% [f:{f_old_kpi}])" in excerpt
+    assert f"+{{f:{f_old_kpi}}}" not in excerpt
+    # Grouped superseded cite is annotated OUTSIDE the brackets naming the old ID.
+    assert (
+        f"[f:{f_old_kpi}, f:{f_backlog_old}] ([f:{f_backlog_old}] superseded by {{f:{f_backlog_new}}})"
+        in excerpt
+    )
+    # Foreign and out-of-bundle passages were dropped.
+    assert "Foreign passage" not in excerpt
+    assert "Out-of-bundle passage" not in excerpt
+    # Direct helper call without allowed_pids still drops foreign issuer passages.
+    direct, _ = research._latest_readout_notes(  # pyright: ignore[reportPrivateUsage]
+        store, issuer_id, dt.date(2026, 12, 1)
+    )
+    assert direct is not None and "Foreign passage" not in direct["excerpt"]
+    # Both carried valid fact and replacement fact are in bundle["financials"].
+    fin_cites = {row["cite"] for row in bundle["financials"]}
+    assert f"[f:{f_old_kpi}]" in fin_cites
+    assert f"[f:{f_backlog_new}]" in fin_cites

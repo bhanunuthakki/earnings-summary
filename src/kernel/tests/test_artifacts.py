@@ -376,3 +376,383 @@ def test_settled_runs_render_facts_once(
     body, failures, _ = artifacts.settled(store, "NPL was {f:1}.", require_case=False, issuer_id=1)
     assert calls == 1
     assert failures == [] and "7.3% [f:1]" in body
+
+
+def test_token_bypass_skips_regex_and_blocks_warped_tokens(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two-string bypass: {f:1} renders to 7.3% [f:1] without invoking _fact_supports on its span,
+    # while a typed figure in the same sentence is still verified against its citation.
+    support_calls: list[str] = []
+    real_supports = artifacts._fact_supports  # pyright: ignore[reportPrivateUsage]
+
+    def spy(figure: Any, row: Any, *args: Any, **kwargs: Any) -> bool:
+        support_calls.append(figure.text)
+        return real_supports(figure, row, *args, **kwargs)
+
+    monkeypatch.setattr(artifacts, "_fact_supports", spy)
+    body, failures, _ = artifacts.settled(store, "NPL was {f:1}.", require_case=False, issuer_id=1)
+    assert failures == [] and body == "NPL was 7.3% [f:1]."
+    assert support_calls == []
+
+    # Mixed sentences in either order: {f:1} skips regex matching, typed wrong figure still fails,
+    # and GateFailure.sentence contains the real rendered text (never an internal placeholder).
+    for mixed_body, bad_fig in (
+        ("NPL was {f:1} versus 9.9% [f:1].", "9.9%"),
+        ("12% versus {f:1}.", "12%"),
+    ):
+        _, mixed_fails, _ = artifacts.settled(store, mixed_body, require_case=False, issuer_id=1)
+        assert any(
+            f.reason == "figure_not_in_cited_source"
+            and f.figure == bad_fig
+            and "7.3% [f:1]" in f.sentence
+            and "\x00" not in f.sentence
+            for f in mixed_fails
+        ), (mixed_body, mixed_fails)
+
+    # Warped tokens with adjacent digit, sign, currency, scale, or unit fail with warped_fact_token.
+    for bad in (
+        "NPL was 1{f:1}.",
+        "NPL was 1,{f:1}.",
+        "NPL was ${f:1}.",
+        "NPL was **$** {f:1}.",
+        "NPL was +{f:1}.",
+        "NPL was -{f:1}.",
+        "NPL was \u2013{f:1}.",
+        "NPL was \u2212{f:1}.",
+        "NPL was \u2212 {f:1}.",
+        "NPL was USD {f:1}.",
+        "NPL was **USD** {f:1}.",
+        "NPL was {f:1}%.",
+        "NPL was {f:1} %.",
+        "NPL was {f:1}€.",
+        "NPL was {f:1} $.",
+        "NPL was {f:1},000.",
+        "NPL was {f:1}.5.",
+        "NPL was {f:1} million.",
+        "NPL was {f:1}-million.",
+        "NPL was {f:1} **million**.",
+        "NPL was {f:1} [f:1] million.",
+        "NPL was **{f:1}** million.",
+        "NPL was {f:1}M.",
+        "NPL was {f:1}MM.",
+        "NPL was {f:1}B.",
+        "NPL was {f:1} USD.",
+        "NPL was {f:1}x.",
+        "NPL was {f:1} bp.",
+        "NPL was {f:1} bps.",
+    ):
+        _, warped_fails, _ = artifacts.settled(store, bad, require_case=False, issuer_id=1)
+        assert any(f.reason == "warped_fact_token" for f in warped_fails), bad
+
+    # Normal prose after tokens (m/m, K-12, B-rated, B2B, M&A, USD-denominated, bullets) passes.
+    assert not artifacts.token_warped("NPL was ", " K-12 lending.")
+    for ok_prose in (
+        "NPL was {f:1} m/m.",
+        "NPL was {f:1} B-rated loans.",
+        "NPL was {f:1} B2B exposure.",
+        "NPL was {f:1} M&A book.",
+        "NPL was {f:1} USD-denominated loans.",
+        "- {f:1} reported NPL.",
+    ):
+        _, ok_fails, _ = artifacts.settled(store, ok_prose, require_case=False, issuer_id=1)
+        assert ok_fails == [], (ok_prose, ok_fails)
+
+    # Valid ranges (with or without explicit cite) do not trip warped_fact_token.
+    metric_key = str(store.facts_by_id([1])[0]["metric_key"])
+    store.begin()
+    f2 = store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "metric_key": metric_key,
+            "period_end": "2025-09-30",
+            "period_type": "Q3",
+            "value": 6.8,
+            "unit": "percent",
+            "kind": "reported",
+            "status": "admitted",
+            "extractor": "test",
+        },
+    )
+    store.commit()
+    rendered_range, range_fails, _ = artifacts.settled(
+        store, f"NPL ranged {{f:{f2}}}-{{f:1}}.", require_case=False, issuer_id=1
+    )
+    assert range_fails == []
+    assert rendered_range == f"NPL ranged 6.8% [f:{f2}]-7.3% [f:1]."
+    _, explicit_range_fails, _ = artifacts.settled(
+        store, f"NPL ranged {{f:{f2}}} [f:{f2}]-{{f:1}}.", require_case=False, issuer_id=1
+    )
+    assert explicit_range_fails == []
+
+
+def test_slot_state_and_supersession_gate_acceptance_matrix(store: KernelStore) -> None:
+    from kernel import facts
+
+    store.begin()
+    store.ensure_metrics(
+        [{"key": "fin:revenue", "family": "financial", "label": "Revenue", "issuer_id": None}]
+    )
+    doc_pr = store.insert_one(
+        "documents",
+        {
+            "issuer_id": 1,
+            "source": "sec_8k",
+            "kind": "press_release",
+            "period_end": END,
+            "filed_at": "2026-01-20",
+            "fetched_at": "2026-01-20T12:00:00Z",
+            "sha256": "pr-doc-1",
+        },
+    )
+    doc_10k_same = store.insert_one(
+        "documents",
+        {
+            "issuer_id": 1,
+            "source": "sec_edgar",
+            "kind": "sec_10k",
+            "period_end": END,
+            "filed_at": "2026-02-15",
+            "fetched_at": "2026-02-15T12:00:00Z",
+            "sha256": "10k-doc-same",
+        },
+    )
+    doc_10k_restate = store.insert_one(
+        "documents",
+        {
+            "issuer_id": 1,
+            "source": "sec_edgar",
+            "kind": "sec_10k",
+            "period_end": END,
+            "filed_at": "2026-04-20",
+            "fetched_at": "2026-04-20T12:00:00Z",
+            "sha256": "10k-doc-restate",
+        },
+    )
+    f_pr = store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "document_id": doc_pr,
+            "metric_key": "fin:revenue",
+            "period_end": END,
+            "period_type": "Q4",
+            "value": 100.0e6,
+            "unit": "USD",
+            "currency": "USD",
+            "kind": "reported",
+            "status": "admitted",
+            "extractor": "test",
+        },
+    )
+    store.commit()
+
+    # 1. Valid fact passes with no superseder.
+    assert facts.slot_state(store, [f_pr])[f_pr] == facts.SlotState(f_pr, "valid", None)
+    assert (
+        artifacts.settled(store, f"Revenue was {{f:{f_pr}}}.", require_case=False, issuer_id=1)[1]
+        == []
+    )
+
+    # 2. Same-value superseder (higher tier 10-K confirming PR) passes silently.
+    store.begin()
+    f_same = store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "document_id": doc_10k_same,
+            "metric_key": "fin:revenue",
+            "period_end": END,
+            "period_type": "Q4",
+            "value": 100.0e6,
+            "unit": "USD",
+            "currency": "USD",
+            "kind": "reported",
+            "status": "admitted",
+            "extractor": "test",
+        },
+    )
+    store.commit()
+    assert facts.slot_state(store, [f_pr])[f_pr] == facts.SlotState(
+        f_pr, "same_value_superseded", f_same
+    )
+    assert (
+        artifacts.settled(store, f"Revenue was {{f:{f_pr}}}.", require_case=False, issuer_id=1)[1]
+        == []
+    )
+
+    # 3. Different-value superseder (restatement) blocks standalone cite and names replacement.
+    store.begin()
+    f_restate = store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "document_id": doc_10k_restate,
+            "metric_key": "fin:revenue",
+            "period_end": END,
+            "period_type": "Q4",
+            "value": 92.0e6,
+            "unit": "USD",
+            "currency": "USD",
+            "kind": "reported",
+            "status": "admitted",
+            "extractor": "test",
+        },
+    )
+    store.commit()
+    assert facts.slot_state(store, [f_pr])[f_pr] == facts.SlotState(f_pr, "superseded", f_restate)
+    _, sup_fails, _ = artifacts.settled(
+        store, f"Revenue was {{f:{f_pr}}}.", require_case=False, issuer_id=1
+    )
+    assert len(sup_fails) == 1
+    assert sup_fails[0].reason == "superseded_fact"
+    assert f"[f:{f_restate}]" in sup_fails[0].detail
+
+    # 4. Co-citing old + replacement in EVERY sentence citing old passes (even after "vs.");
+    #    one valid restatement sentence does NOT excuse a second standalone sentence.
+    for cocite_body in (
+        f"Revenue was restated from {{f:{f_pr}}} to {{f:{f_restate}}}.",
+        f"Revenue was restated to {{f:{f_restate}}} vs. {{f:{f_pr}}}.",
+    ):
+        _, cocite_fails, _ = artifacts.settled(store, cocite_body, require_case=False, issuer_id=1)
+        assert cocite_fails == [], (cocite_body, cocite_fails)
+    _, leak_fails, _ = artifacts.settled(
+        store,
+        f"Revenue was restated from {{f:{f_pr}}} to {{f:{f_restate}}}. Revenue was {{f:{f_pr}}}.",
+        require_case=False,
+        issuer_id=1,
+    )
+    assert any(f.reason == "superseded_fact" and f.figure == f"[f:{f_pr}]" for f in leak_fails)
+
+    # 5. Historical as_of before restatement publication date ignores post-as_of superseder
+    #    AND blocks look-ahead citation of a fact filed after as_of (future_fact).
+    assert facts.slot_state(store, [f_pr], as_of="2026-03-01")[f_pr] == facts.SlotState(
+        f_pr, "same_value_superseded", f_same
+    )
+    assert (
+        facts.slot_state(store, [f_restate], as_of="2026-03-01")[f_restate].status
+        == "not_yet_published"
+    )
+    _, hist_fails, _ = artifacts.settled(
+        store,
+        f"Revenue was {{f:{f_pr}}}.",
+        require_case=False,
+        issuer_id=1,
+        as_of="2026-03-01",
+    )
+    assert hist_fails == []
+    _, future_fails, _ = artifacts.settled(
+        store,
+        f"Revenue was {{f:{f_restate}}}.",
+        require_case=False,
+        issuer_id=1,
+        as_of="2026-03-01",
+    )
+    assert any(f.reason == "future_fact" and f.figure == f"[f:{f_restate}]" for f in future_fails)
+
+    # 6. Owner-rejected fact blocks standalone, co-cited with the active winner, AND even when
+    #    as_of predates the rejection (rejections fix bad parses and always apply).
+    facts.override(store, f_restate, "reject", "bad parse")
+    assert facts.slot_state(store, [f_restate], as_of="2026-05-01")[f_restate].status == "rejected"
+    for rej_body, cutoff in (
+        (f"Revenue was {{f:{f_restate}}}.", None),
+        (f"Revenue moved from {{f:{f_restate}}} to {{f:{f_same}}}.", "2026-05-01"),
+        (f"Revenue was {{f:{f_restate}}}.", "2026-04-25"),
+    ):
+        _, rej_fails, _ = artifacts.settled(
+            store, rej_body, require_case=False, issuer_id=1, as_of=cutoff
+        )
+        assert any(
+            f.reason == "superseded_fact"
+            and f.figure == f"[f:{f_restate}]"
+            and f.detail == f"owner rejected; use [f:{f_same}]"
+            for f in rej_fails
+        ), (rej_body, cutoff, rej_fails)
+
+    # 6b. Owner pick recorded in next-day UTC still applies for local-day as_of.
+    facts.override(store, f_pr, "pick", "prefer PR figure")
+    store.begin()
+    store.conn.execute(
+        "UPDATE fact_decisions SET decided_at = '2026-12-02T01:30:00+00:00' "
+        "WHERE action = 'pick' AND issuer_id = 1"
+    )
+    store.commit()
+    assert facts.slot_state(store, [f_pr], as_of="2026-12-01")[f_pr] == facts.SlotState(
+        f_pr, "valid", None
+    )
+
+    # 7. Unit normalization (7.3 percent == 0.073 ratio) and currency check (100 USD != 100 TWD).
+    store.begin()
+    store.ensure_metrics(
+        [
+            {"key": "kpi:gm", "family": "kpi", "label": "Gross Margin", "issuer_id": None},
+            {"key": "fin:cash", "family": "financial", "label": "Cash", "issuer_id": None},
+        ]
+    )
+    f_pct = store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "document_id": doc_pr,
+            "metric_key": "kpi:gm",
+            "period_end": END,
+            "period_type": "Q4",
+            "value": 7.3,
+            "unit": "percent",
+            "kind": "reported",
+            "status": "admitted",
+            "extractor": "test",
+        },
+    )
+    f_ratio = store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "document_id": doc_10k_same,
+            "metric_key": "kpi:gm",
+            "period_end": END,
+            "period_type": "Q4",
+            "value": 0.073,
+            "unit": "ratio",
+            "kind": "reported",
+            "status": "admitted",
+            "extractor": "test",
+        },
+    )
+    f_usd = store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "document_id": doc_pr,
+            "metric_key": "fin:cash",
+            "period_end": END,
+            "period_type": "Q4",
+            "value": 100.0,
+            "unit": "USD",
+            "currency": "USD",
+            "kind": "reported",
+            "status": "admitted",
+            "extractor": "test",
+        },
+    )
+    f_twd = store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "document_id": doc_10k_same,
+            "metric_key": "fin:cash",
+            "period_end": END,
+            "period_type": "Q4",
+            "value": 100.0,
+            "unit": "TWD",
+            "currency": "TWD",
+            "kind": "reported",
+            "status": "admitted",
+            "extractor": "test",
+        },
+    )
+    store.commit()
+    unit_states = facts.slot_state(store, [f_pct, f_usd])
+    assert unit_states[f_pct] == facts.SlotState(f_pct, "same_value_superseded", f_ratio)
+    assert unit_states[f_usd] == facts.SlotState(f_usd, "superseded", f_twd)
