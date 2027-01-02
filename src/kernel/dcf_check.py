@@ -1291,7 +1291,12 @@ def _check_terminal_pillar(
         if g_t2 is None and is_number(inputs.get("long_run_g")):
             g_t2 = float(inputs["long_run_g"])
         if nopat_10 > 0 and g_t2 is not None and g_t2 > 0.005:
-            if driver_mature or (engine == "fcff" and gordon and is_number(inputs.get("ronic"))):
+            # Only treat fcff Perpetuity as analytical KVD Gordon when the engine actually
+            # computed KVD TV (outputs["terminal_tv_basis"] == "kvd_gordon"), so legacy
+            # RULES 1-2 raw-FCF Perpetuity runs carrying an unused "ronic" still get checked.
+            if driver_mature or (
+                engine == "fcff" and gordon and outputs.get("terminal_tv_basis") == "kvd_gordon"
+            ):
                 # Analytical Gordon TV uses RR = g / ronic; verify RR sits in (0, 1).
                 eff_t2: Mapping[str, Any] = (
                     cast(Mapping[str, Any], outputs["ronic_effective"])

@@ -517,10 +517,22 @@ def test_fix7_fcff_perpetuity_kvd_floor_and_pass2_gate_repair(tmp_path: Path) ->
         mid_year=False,
     )
     assert expected_tv is not None
+    assert res_kvd["terminal_tv_basis"] == "kvd_gordon"
     assert res_kvd["exit"]["base"]["10"]["exit_ev_m"] == pytest.approx(expected_tv)
     with closing(kit.store_for(tmp_path, "KVDC")) as store:
         row_kvd = kit.saved(store, "KVDC", "fcff", kvd_in)
         assert not _by_id(dcf_check.check_run(store, row_kvd), "T2")
+
+        # Legacy RULES 1-2 raw-FCF Perpetuity run carrying an unused "ronic" MUST still block T2
+        legacy_d = json.loads(row_kvd["detail_json"])
+        legacy_d["outputs"].pop("terminal_tv_basis", None)
+        legacy_d["outputs"]["rows"][-1].update(
+            {"ebit": 1000.0, "fcf": 1320.0, "da": 200.0, "revenue": 4000.0}
+        )
+        legacy_row = cast(Any, {**dict(row_kvd), "detail_json": json.dumps(legacy_d)})
+        assert any(
+            f.severity == "block" for f in _by_id(dcf_check.check_run(store, legacy_row), "T2")
+        )
 
         # Post-Pass-2 gate repair loop triggers 1 retry when actionable BLOCK/ESCALATE survives
         kit.saved(store, "KVDC", "fcff", synthetic.FCFF)

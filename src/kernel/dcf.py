@@ -191,7 +191,10 @@ def fcff(i: Mapping[str, Any], *, include_exit: bool = True) -> dict[str, Any]:
     ke = capm(f)
     last, method, g = rows[-1], i["terminal_method"], f.get("terminal_growth_g", 0.0)
 
+    kvd_perpetuity = False
+
     def perpetuity() -> tuple[float, float]:
+        nonlocal kvd_perpetuity
         if wacc <= g:
             raise DcfError(f"perpetuity needs WACC {wacc:.4f} above terminal growth {g:.4f}")
         raw_ronic = f.get("ronic")
@@ -206,6 +209,7 @@ def fcff(i: Mapping[str, Any], *, include_exit: bool = True) -> dict[str, Any]:
                 raise DcfError(
                     f"perpetuity terminal value must be positive for positive NOPAT (WACC {wacc:.4f}, g {g:.4f}, RONIC {raw_ronic:.4f})"
                 )
+            kvd_perpetuity = True
             return tv, 1.0
         return last["fcf"], (1 + g) / (wacc - g)
 
@@ -262,6 +266,7 @@ def fcff(i: Mapping[str, Any], *, include_exit: bool = True) -> dict[str, Any]:
         "terminal_share": share,
         "guidance": guidance_out,
         "rows": rows,
+        **({"terminal_tv_basis": "kvd_gordon"} if kvd_perpetuity else {}),
     }
     if include_exit and (exit_out := dcf_exit.paid_out_fcff(i, rows, wacc, cost_of_equity=ke)):
         out["exit"] = {"base": exit_out}
