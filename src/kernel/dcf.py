@@ -79,6 +79,8 @@ RULES = {
     "tag that leaves it out",
     3: "FCFF Perpetuity honors optional KVD ronic, and driver models support per-case ronic "
     "with Bear auto-capped at WACC when Bear incremental ROIC sits below WACC",
+    4: "FCFF scenarios damp Year-1 growth/margin shocks to the remaining un-reported stub "
+    "quarters when ytd:quarters is 1-3, preserving base value and full Y2-Y10 spread",
 }
 Inputs = dict[str, Any]
 
@@ -163,13 +165,22 @@ def fcff(i: Mapping[str, Any], *, include_exit: bool = True) -> dict[str, Any]:
     near_sbc, term_sbc = _sbc_rates(i)
     nwc = f.get("nwc_pct", NWC_PCT)
     rows: list[dict[str, Any]] = []
+    y1_gn_damp = f.get("_y1_gn_damp", 0.0)
+    y1_mn_damp = f.get("_y1_mn_damp", 0.0)
     for j in range(n):
         for s in names:
             near, term = f[f"seg:{s}:near"], f[f"seg:{s}:term"]
-            seg[s] = seg[s] * (1 + term + (near - term) * ((n - 1 - j) / (n - 1)) ** curve)
+            g_j = (
+                (near - y1_gn_damp)
+                if j == 0
+                else term + (near - term) * ((n - 1 - j) / (n - 1)) ** curve
+            )
+            seg[s] = seg[s] * (1 + g_j)
         rev = sum(seg.values())
         ramp = min(1.0, j / steps) if steps > 0 else 1.0
         margin = f["near_op_margin"] + (f["terminal_op_margin"] - f["near_op_margin"]) * ramp
+        if j == 0:
+            margin -= y1_mn_damp
         ebit, da = rev * margin, rev * f["da_ratio"]
         rows.append({"year": j + 1, "revenue": rev, "ebit": ebit, "da": da})
     d0 = rows[0]["da"]
@@ -539,6 +550,28 @@ def shift(engine: str, base: Mapping[str, Any], which: str, d: Mapping[str, Any]
         _add(i, tuple(f"seg:{s}:term" for s in names), gt)
         _add(i, ("near_op_margin",), mn)
         _add(i, ("terminal_op_margin",), mt)
+        # YTD stub actualization: when 1-3 quarters are already reported, damp ONLY the Year-1
+        # scenario shock to the un-reported stub fraction while preserving full Y2-Y10 spread.
+        raw_q = i.get("ytd:quarters")
+        q = (
+            round(float(raw_q))
+            if isinstance(raw_q, (int, float)) and not isinstance(raw_q, bool)
+            else 0
+        )
+        if q in (1, 2, 3):
+            stub = (4 - q) / 4.0
+            i["_y1_gn_damp"] = gn * (1.0 - stub)
+            raw_cy = i.get("consensus_years")
+            steps_y = (
+                int(raw_cy) - 1
+                if isinstance(raw_cy, (int, float)) and not isinstance(raw_cy, bool)
+                else 1
+            )
+            active_m_delta = mn if steps_y > 0 else mt
+            i["_y1_mn_damp"] = active_m_delta * (1.0 - stub)
+        else:
+            i.pop("_y1_gn_damp", None)
+            i.pop("_y1_mn_damp", None)
         if i.get("exit_multiple") is not None:
             _add(i, ("exit_multiple",), em)
         if i.get("exit_multiple_y5") is not None:
@@ -2092,8 +2125,102 @@ def liquid_cash_ceiling(
     return cur_val + mkt_val, cur_facts + mkt_facts, mkt_val, mkt_facts
 
 
+def run_balance_date(
+    inputs: Mapping[str, Any],
+    source: Mapping[str, Any] | None,
+    fallback: str | None = None,
+) -> dt.date | None:
+    """Resolve a run's balance-sheet date from ``inputs["balance_date"]`` (ordinal/ISO),
+    ``source["balance_as_of"]``, or an optional ISO ``fallback``."""
+    raw_bal = inputs.get("balance_date")
+    if isinstance(raw_bal, (int, float)) and not isinstance(raw_bal, bool):
+        with contextlib.suppress(ValueError, OverflowError):
+            return dt.date.fromordinal(int(raw_bal))
+    elif isinstance(raw_bal, str) and raw_bal:
+        with contextlib.suppress(ValueError):
+            return dt.date.fromisoformat(raw_bal[:10])
+    src = source or {}
+    if isinstance(src.get("balance_as_of"), str) and src["balance_as_of"]:
+        with contextlib.suppress(ValueError):
+            return dt.date.fromisoformat(str(src["balance_as_of"])[:10])
+    if fallback:
+        with contextlib.suppress(ValueError):
+            return dt.date.fromisoformat(fallback[:10])
+    return None
+
+
+def effective_liquid_cash(
+    bridge: Mapping[str, Any],
+    inputs: Mapping[str, Any],
+    source: Mapping[str, Any] | None,
+    *,
+    extra_strat_refs: str = "",
+) -> tuple[float | None, tuple[str, ...]]:
+    """Canonical liquid-cash ceiling from ``balance_sheet_bridge()``, deducting non-current
+    marketable securities whenever ``strategic_investments_m`` already cites that same ``[f:id]``
+    so liquid cash and strategic stakes are never double-counted."""
+    src = source or {}
+    ap = cast(Mapping[str, Any], src.get("assumption_pass") or {})
+    cites_map = cast(Mapping[str, tuple[str, ...]], bridge.get("cites") or {})
+
+    def _finite_float(v: object) -> float | None:
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            fv = float(v)
+            return fv if math.isfinite(fv) else None
+        return None
+
+    filed_cash = _finite_float(bridge.get("cash_m"))
+    liq_cash = _finite_float(bridge.get("liquid_cash_m"))
+    mkt_nc = _finite_float(bridge.get("marketable_securities_nc_m")) or 0.0
+    strategic = _finite_float(inputs.get("strategic_investments_m")) or 0.0
+
+    target_cash: float | None = liq_cash if liq_cash is not None else filed_cash
+    target_cites: tuple[str, ...] = (
+        cites_map.get("liquid_cash_m") or cites_map.get("cash_m") or ()
+        if liq_cash is not None
+        else cites_map.get("cash_m") or ()
+    )
+    if strategic > 0 and mkt_nc > 0 and target_cash is not None:
+        mkt_cites = cites_map.get("marketable_securities_nc_m") or ()
+        strat_parts: list[str] = [
+            *(
+                str(cast(Mapping[str, Any], src.get(b) or {}).get("strategic_investments_m") or "")
+                for b in ("from_facts", "refreshed", "reasons")
+            ),
+            *(
+                str(entry.get("reason") or "")
+                for entry in cast(list[dict[str, Any]], src.get("overrides") or [])
+                if str(entry.get("key") or "") == "strategic_investments_m"
+            ),
+        ]
+        for why_holder in (src.get("why"), ap.get("why")):
+            why_strat = cast(Mapping[str, Any], why_holder or {}).get("strategic_investments_m")
+            if isinstance(why_strat, str):
+                strat_parts.append(why_strat)
+            elif isinstance(why_strat, Mapping):
+                strat_parts.extend(
+                    str(v)
+                    for v in cast(Mapping[str, Any], why_strat).values()
+                    if isinstance(v, str)
+                )
+        if extra_strat_refs:
+            strat_parts.append(extra_strat_refs)
+        strat_refs = " ".join(strat_parts)
+        if any(str(c) in strat_refs for c in mkt_cites):
+            mkt_set = set(mkt_cites)
+            if filed_cash is not None and filed_cash >= target_cash - mkt_nc - 1e-6:
+                target_cash = filed_cash
+                target_cites = cites_map.get("cash_m") or tuple(
+                    c for c in target_cites if c not in mkt_set
+                )
+            else:
+                target_cash = max(0.0, target_cash - mkt_nc)
+                target_cites = tuple(c for c in target_cites if c not in mkt_set)
+    return target_cash, target_cites
+
+
 def balance_sheet_bridge(store: KernelStore, ticker: str, as_of: str) -> dict[str, Any]:
-    """Canonical cash, total debt, net debt, diluted shares, lease basis and cites as of ``as_of``."""
+    """Canonical cash, total debt, net debt, diluted shares, dilution tranches, lease basis and cites as of ``as_of``."""
     from kernel import facts
 
     keys = (
@@ -2102,6 +2229,8 @@ def balance_sheet_bridge(store: KernelStore, ticker: str, as_of: str) -> dict[st
         _SEED_FACTS["revenue"],
         _SEED_FACTS["shares"],
         "fin:common_shares_outstanding",
+        "fin:antidilutive_excluded_shares",
+        "fin:convertible_debt",
     )
     plain = [
         f
@@ -2164,19 +2293,98 @@ def balance_sheet_bridge(store: KernelStore, ticker: str, as_of: str) -> dict[st
                 "lease_basis"
             )
 
-    shares_rows = sorted(
+    from kernel import dcf_history, facts
+
+    def _shares_m(f: ResolvedFact) -> float:
+        val = float(f.value or 0.0)
+        u = str(f.unit or "").lower()
+        if "million" in u or u in {"m", "shares_m"}:
+            return val
+        if "thousand" in u or u in {"k", "shares_k"}:
+            return val / 1e3
+        return val / 1e6
+
+    dil_rows = sorted(
+        (f for f in plain if f.metric_key == _SEED_FACTS["shares"] and (f.value or 0) > 0),
+        key=lambda f: f.period_end,
+    )
+    com_rows = sorted(
         (
             f
             for f in plain
-            if f.metric_key in {_SEED_FACTS["shares"], "fin:common_shares_outstanding"}
+            if f.metric_key == "fin:common_shares_outstanding" and (f.value or 0) > 0
         ),
-        key=lambda f: (f.period_end, f.metric_key == _SEED_FACTS["shares"]),
+        key=lambda f: f.period_end,
     )
+    sh: ResolvedFact | None = None
+    if dil_rows and com_rows:
+        d_latest, c_latest = dil_rows[-1], com_rows[-1]
+        # Prefer diluted shares unless cover-page common shares are materially newer (> 60 days),
+        # preventing a post-quarter-end cover-page date from masking current diluted shares.
+        use_dil = True
+        with contextlib.suppress(ValueError):
+            if (
+                dt.date.fromisoformat(c_latest.period_end[:10])
+                - dt.date.fromisoformat(d_latest.period_end[:10])
+            ).days > 60:
+                use_dil = False
+        sh = d_latest if use_dil else c_latest
+    elif dil_rows:
+        sh = dil_rows[-1]
+    elif com_rows:
+        sh = com_rows[-1]
+
     diluted_shares_m: float | None = None
-    if shares_rows:
-        sh = shares_rows[-1]
-        diluted_shares_m = round(float(sh.value or 0.0) / 1e6, 4)
+    shares_metric: str | None = None
+    if sh is not None:
+        diluted_shares_m = round(_shares_m(sh), 4)
+        shares_metric = sh.metric_key
         cites["diluted_shares_m"] = (sh.cite,)
+
+    # Align anti-dilutive excluded shares to the latest reporting period (do not filter zeros
+    # before taking latest, and require recency within 95 days of the latest share/balance date).
+    ref_end = (sh.period_end if sh is not None else period_end) or ""
+    antidil_all = sorted(
+        (f for f in plain if f.metric_key == "fin:antidilutive_excluded_shares"),
+        key=lambda f: f.period_end,
+    )
+    antidil_m: float | None = None
+    if antidil_all:
+        ad = antidil_all[-1]
+        recent_ad = True
+        if ref_end:
+            with contextlib.suppress(ValueError):
+                recent_ad = (
+                    dt.date.fromisoformat(ref_end[:10]) - dt.date.fromisoformat(ad.period_end[:10])
+                ).days <= 95
+        if recent_ad and float(ad.value or 0.0) > 0:
+            antidil_m = round(_shares_m(ad), 4)
+            cites["antidilutive_excluded_shares_m"] = (ad.cite,)
+
+    # Align convertible_debt to latest balance-sheet period (do not filter zeros before latest,
+    # so retired convertible debt returns None instead of persisting forever).
+    bal_ccy = (currency or issuers.currency(ticker)).upper()
+    conv_all = sorted(
+        (
+            f
+            for f in plain
+            if f.metric_key == "fin:convertible_debt" and _fact_ccy(f, bal_ccy) == bal_ccy
+        ),
+        key=lambda f: f.period_end,
+    )
+    conv_m: float | None = None
+    if conv_all:
+        cv = conv_all[-1]
+        recent_cv = True
+        if period_end:
+            with contextlib.suppress(ValueError):
+                recent_cv = (
+                    dt.date.fromisoformat(period_end[:10])
+                    - dt.date.fromisoformat(cv.period_end[:10])
+                ).days <= 95
+        if recent_cv and float(cv.value or 0.0) > 0:
+            conv_m = round(dcf_history.scale_millions(cv), 3)
+            cites["convertible_debt_m"] = (cv.cite,)
 
     return {
         "period_end": period_end,
@@ -2187,6 +2395,9 @@ def balance_sheet_bridge(store: KernelStore, ticker: str, as_of: str) -> dict[st
         "total_debt_m": total_debt_m,
         "net_debt_m": net_debt_m,
         "diluted_shares_m": diluted_shares_m,
+        "shares_metric": shares_metric,
+        "antidilutive_excluded_shares_m": antidil_m,
+        "convertible_debt_m": conv_m,
         "lease_basis": lease_basis,
         "cites": cites,
     }

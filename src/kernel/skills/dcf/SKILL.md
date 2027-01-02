@@ -50,9 +50,9 @@ them in the ratio again.
 
 ## Accounting
 
-- Use the margin basis that the task states. Charge stock compensation once.
-- When the basis is `gaap`, never add stock compensation back.
-- Do not change basis between history and forecast, or between levers.
+- Use the margin basis that the task states. Charge stock compensation once; under `gaap`, never add it back.
+- Keep basis consistent across history, forecast, and levers.
+- Always value on **full economic diluted shares** (all economic share classes, RSUs/options, and in-the-money convertibles — using net-share settlement above principal, or removing converted debt from `total_debt_m` with a documented override so debt is not double-counted), never single-class basic shares alone.
 
 ## Terminal value and exit multiples
 

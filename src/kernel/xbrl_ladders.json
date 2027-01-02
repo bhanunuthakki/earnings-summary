@@ -1297,5 +1297,43 @@
     "NumberOfSharesIssued"
    ]
   ]
+ },
+ {
+  "line_item": "antidilutive_excluded_shares",
+  "kind": "shares",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "AntidilutiveSecuritiesExcludedFromComputationOfEarningsPerShareAmount"
+   ]
+  ]
+ },
+ {
+  "line_item": "convertible_debt",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "ConvertibleDebt"
+   ],
+   [
+    "us-gaap",
+    "ConvertibleNotesPayable"
+   ],
+   [
+    "us-gaap",
+    "ConvertibleDebtNoncurrent"
+   ],
+   [
+    "us-gaap",
+    "ConvertibleLongTermNotesPayable"
+   ],
+   [
+    "us-gaap",
+    "ConvertibleDebtCurrent"
+   ]
+  ]
  }
 ]

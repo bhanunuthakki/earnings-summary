@@ -1835,10 +1835,52 @@ def _check_terminal_pillar(
     return findings
 
 
+def _intangible_amort_ratio(
+    store: KernelStore | None, ticker: str, rep_ccy: str, as_of: str | None
+) -> float:
+    """Latest recent FY (<= 550 days old) ratio of admitted intangible-asset amortization to
+    revenue (0.0 when absent or stale)."""
+    if store is None or not ticker:
+        return 0.0
+    day = as_of or dt.date.today().isoformat()
+    ccy = rep_ccy.upper()
+    got = [
+        f
+        for f in facts.get(
+            store, ticker, ["fin:amortization_of_intangible_assets", "fin:revenue"], as_of=day
+        ).facts
+        if f.dims == "{}"
+        and f.value is not None
+        and f.period_type == "FY"
+        and f.period_end <= day
+        and (not f.currency or f.currency.upper() == ccy)
+    ]
+    by_end: dict[str, dict[str, float]] = {}
+    for f in got:
+        val = dcf_history.scale_millions(f)
+        by_end.setdefault(f.period_end, {})[f.metric_key] = (
+            abs(val) if f.metric_key == "fin:amortization_of_intangible_assets" else val
+        )
+    pairs: list[tuple[str, float]] = []
+    for end, d in by_end.items():
+        if "fin:amortization_of_intangible_assets" not in d or d.get("fin:revenue", 0.0) <= 0:
+            continue
+        with contextlib.suppress(ValueError):
+            if (dt.date.fromisoformat(day[:10]) - dt.date.fromisoformat(end[:10])).days > 550:
+                continue
+        pairs.append((end, d["fin:amortization_of_intangible_assets"] / d["fin:revenue"]))
+    return max(pairs, key=lambda p: p[0])[1] if pairs else 0.0
+
+
 def _check_reinvestment_pillar(
     engine: str,
     inputs: Mapping[str, Any],
     outputs: Mapping[str, Any],
+    *,
+    store: KernelStore | None = None,
+    ticker: str = "",
+    rep_ccy: str = "USD",
+    as_of: str | None = None,
 ) -> list[Finding]:
     """Pillar 2 (R1-R6): cash insolvency, CapEx blowup, PP&E roll-forward, S2C, WC non-negativity, buyback solvency."""
     if engine not in dcf_drivers.ENGINES and engine != "fcff":
@@ -2045,15 +2087,29 @@ def _check_reinvestment_pillar(
     else:
         nwc = float(inputs.get("nwc_pct", dcf.NWC_PCT))
         cum_reinv = sum_capex - sum_da + max(delta_sales, 0.0) * nwc
-    asset_light_engine = engine in ("driver:acv", "driver:take_rate") or (
-        sum_rev > 0 and (sum_da / sum_rev) < 0.03 and (sum_capex / sum_rev) < 0.04
+    # Only fcff bundles intangible amortization inside da_ratio; driver:* depreciation is already
+    # pure tangible PP&E depreciation (never subtract intangible amortization twice).
+    amort_ratio = (
+        _intangible_amort_ratio(store, ticker, rep_ccy, as_of) if engine == "fcff" else 0.0
     )
+    da_ratio_eff = (sum_da / sum_rev) if sum_rev > 0 else 0.0
+    # Cap credited amortization at 85% of modeled da_ratio so an amortization spike or already
+    # tangible-only da_ratio never blindly zeroes out PP&E depreciation.
+    credited_amort = min(amort_ratio, 0.85 * da_ratio_eff) if amort_ratio > 0 else 0.0
+    tangible_da_ratio = max(0.0, da_ratio_eff - credited_amort)
+    tangible_reinv = cum_reinv + sum_rev * credited_amort
+    asset_light_engine = (
+        engine in ("driver:acv", "driver:take_rate")
+        or (sum_rev > 0 and tangible_da_ratio < 0.03 and (sum_capex / sum_rev) < 0.04)
+        or (credited_amort > 0 and cum_reinv <= 0.0 < tangible_reinv)
+    )
+    uses_exit_mult = str(inputs.get("terminal_method") or "").strip().lower() == "exit multiple"
     if not asset_light_engine:
         if rev0 > 0 and (rev10 / rev0 - 1.0) > 0.50 and cum_reinv <= 0.0:
             findings.append(
                 Finding(
                     "R4",
-                    "escalate",
+                    "flag" if uses_exit_mult else "escalate",
                     ("run:rows:y10",),
                     f"Capital-intensive firm grows revenue {(rev10 / rev0 - 1.0):.0%} over 10Y with non-positive net reinvestment",
                 )
@@ -2704,25 +2760,6 @@ _STALE_CASH_DAYS = 180
 _PASSAGE_CITE_INLINE = re.compile(r"\[p:(\d+)\]")
 
 
-def _run_balance_date(
-    inputs: Mapping[str, Any], source: Mapping[str, Any], as_of: str
-) -> dt.date | None:
-    raw_bal = inputs.get("balance_date")
-    if is_number(raw_bal):
-        with contextlib.suppress(ValueError, OverflowError):
-            return dt.date.fromordinal(int(raw_bal))
-    elif isinstance(raw_bal, str) and raw_bal:
-        with contextlib.suppress(ValueError):
-            return dt.date.fromisoformat(raw_bal[:10])
-    if isinstance(source.get("balance_as_of"), str) and source["balance_as_of"]:
-        with contextlib.suppress(ValueError):
-            return dt.date.fromisoformat(str(source["balance_as_of"])[:10])
-    if as_of:
-        with contextlib.suppress(ValueError):
-            return dt.date.fromisoformat(as_of[:10])
-    return None
-
-
 def _cash_why_primary_cites(
     store: KernelStore, ticker: str, source: Mapping[str, Any], cash_end: str
 ) -> list[str]:
@@ -2944,37 +2981,8 @@ def _check_capital_pillar(
                     )
                 )
 
-    # K4 (store part): cash_m > 105% of total liquid cash ceiling
-    # (max(cash_and_st_inv, cash + st_inv) + marketable_securities_non_current, without
-    # double-counting a non-current marketable security cited to strategic_investments_m)
-    filed_cash = bridge.get("cash_m")
-    liq_ceiling = (
-        bridge.get("liquid_cash_m") if is_number(bridge.get("liquid_cash_m")) else filed_cash
-    )
-    mkt_nc = float(bridge.get("marketable_securities_nc_m") or 0.0)
-    if strategic > 0 and mkt_nc > 0 and is_number(liq_ceiling):
-        mkt_cites = (
-            cast(Mapping[str, Any], bridge.get("cites") or {}).get("marketable_securities_nc_m")
-            or ()
-        )
-        strat_refs = " ".join(
-            [
-                *(
-                    str(
-                        cast(Mapping[str, Any], source.get(b) or {}).get("strategic_investments_m")
-                        or ""
-                    )
-                    for b in ("from_facts", "refreshed", "reasons")
-                ),
-                *(
-                    str(entry.get("reason") or "")
-                    for entry in cast(list[dict[str, Any]], source.get("overrides") or [])
-                    if str(entry.get("key") or "") == "strategic_investments_m"
-                ),
-            ]
-        )
-        if any(str(c) in strat_refs for c in mkt_cites):
-            liq_ceiling = max(float(filed_cash or 0.0), float(liq_ceiling) - mkt_nc)
+    # K4 (store part): cash_m > 105% of canonical liquid cash ceiling (shared helper)
+    liq_ceiling, _ = dcf.effective_liquid_cash(bridge, inputs, source)
     if (
         is_number(inputs.get("cash_m"))
         and is_number(liq_ceiling)
@@ -2982,7 +2990,7 @@ def _check_capital_pillar(
         and not _has_documented_override(source, "cash_m")
         and float(inputs["cash_m"]) > 1.05 * float(liq_ceiling)
     ):
-        ref_date = _run_balance_date(inputs, source, as_of)
+        ref_date = dcf.run_balance_date(inputs, source, fallback=as_of)
         cash_end = str(bridge.get("period_end") or "")[:10]
         cash_lag_days: int | None = None
         if ref_date is not None and cash_end:
@@ -3069,6 +3077,39 @@ def _check_capital_pillar(
         upward = float(diluted) > float(filed_sh)
         if drift > 0.05:
             loss_antidilute = upward and _is_loss_making_high_sbc(store, ticker, rep_ccy, as_of)
+            # Basic/single-class cover-page fallback (no diluted shares in facts): cap un-cited
+            # upward drift at <= 15% (multi-class/RSU dilution); larger jumps still need a cite.
+            basic_only_filing = (
+                upward
+                and drift <= 0.15
+                and bridge.get("shares_metric") == "fin:common_shares_outstanding"
+            )
+            antidil_sh = bridge.get("antidilutive_excluded_shares_m")
+            antidil_backed = (
+                upward
+                and is_number(antidil_sh)
+                and float(antidil_sh) > 0
+                and float(diluted) <= float(filed_sh) + float(antidil_sh) * 1.05
+            )
+            # Convertible tranche dilution bounded by economic materiality (convertible debt /
+            # filed market cap in reporting currency): tiny notes cannot clear arbitrary inflation.
+            conv_m = bridge.get("convertible_debt_m")
+            conv_backed = False
+            if (
+                upward
+                and is_number(conv_m)
+                and float(conv_m) > 0
+                and is_number(inputs.get("price"))
+            ):
+                traded = float(inputs.get("adr_ratio") or 1.0) * float(
+                    inputs.get("fx_to_usd") or 1.0
+                )
+                mcap_rep = (float(inputs["price"]) * float(filed_sh)) / (
+                    traded if traded > 0 else 1.0
+                )
+                if mcap_rep > 0:
+                    conv_ratio = float(conv_m) / mcap_rep
+                    conv_backed = conv_ratio >= 0.01 and drift <= min(0.35, conv_ratio * 1.15)
             cited_shares = upward and _has_verified_share_cite(
                 store,
                 ticker,
@@ -3078,10 +3119,26 @@ def _check_capital_pillar(
                 as_of,
                 allow_passage=(drift <= 0.25),
             )
-            if upward and drift <= 0.30 and (loss_antidilute or cited_shares):
+            if (
+                upward
+                and drift <= 0.35
+                and (
+                    loss_antidilute
+                    or basic_only_filing
+                    or antidil_backed
+                    or conv_backed
+                    or cited_shares
+                )
+            ):
                 why = (
                     "GAAP loss anti-dilution trap (net income < 0, SBC > 2%)"
                     if loss_antidilute
+                    else "filing facts hold basic/single-class shares only (multi-class/RSU full dilution)"
+                    if basic_only_filing
+                    else "within filing anti-dilutive excluded share tranche"
+                    if antidil_backed
+                    else "convertible debt tranche dilution on file"
+                    if conv_backed
                     else "verified primary cover-page/share-count cite"
                 )
                 findings.append(
@@ -4062,7 +4119,9 @@ def _check_damodaran_pure(
     day = as_of or dt.date.today().isoformat()
     findings: list[Finding] = []
     findings += _check_terminal_pillar(engine, inputs, outputs, scenarios, store, rep_ccy, as_of)
-    findings += _check_reinvestment_pillar(engine, inputs, outputs)
+    findings += _check_reinvestment_pillar(
+        engine, inputs, outputs, store=store, ticker=ticker, rep_ccy=rep_ccy, as_of=day
+    )
     findings += _check_discount_pillar(
         ticker, engine, inputs, outputs, store, rep_ccy, quote_ccy, as_of
     )

@@ -352,12 +352,19 @@ def test_r3_r4_r5_r6_capital_and_solvency_checks(tmp_path: Path) -> None:
             f.severity == "block" for f in _by_id(dcf_check.check_run(store, r_neg_ppe), "R3")
         )
 
-        # R4: capital-intensive >50% growth with <=0 net reinvestment -> ESCALATE
+        # R4: capital-intensive Perpetuity >50% growth with <=0 net reinvestment -> ESCALATE
         r_fcff = kit.saved(
             store,
             "ACME",
             "fcff",
-            synthetic.FCFF | {"da_ratio": 0.08, "capex_y1_m": 500.0, "terminal_capex_da": 0.90},
+            synthetic.FCFF
+            | {
+                "terminal_method": "Perpetuity",
+                "terminal_growth_g": 0.03,
+                "da_ratio": 0.08,
+                "capex_y1_m": 500.0,
+                "terminal_capex_da": 0.90,
+            },
         )
         assert any(
             f.severity == "escalate" for f in _by_id(dcf_check.check_run(store, r_fcff), "R4")
