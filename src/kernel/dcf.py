@@ -1399,7 +1399,8 @@ def signoff(
 
 def _apply(engine: str, inputs: Inputs, changes: Mapping[str, str]) -> Inputs:
     """The inputs with the owner's text values. A driver run also takes a lever's year between
-    its anchors or an optional lever such as ``exit_multiple_y5``, and drops one again when empty."""
+    its anchors, and any run an optional lever of its engine such as ``exit_multiple_y5``; each
+    is dropped again when empty."""
     out: Inputs = dict(inputs)
     for key, text in changes.items():
         optional = dcf_drivers.between_anchors(engine, key) or dcf_drivers.optional_lever(
