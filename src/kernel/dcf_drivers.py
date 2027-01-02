@@ -392,15 +392,17 @@ def between_anchors(engine: str, key: str) -> bool:
 
 
 def optional_lever(engine: str, key: str) -> bool:
-    """Whether an input is an optional driver lever (such as ``exit_multiple_y5``) or optional
-    overlay credit-allowance / credit-stub input (``open:credit_allowance_m``,
-    ``credit_allowance_pct``, ``credit_allowance_pct:1..10``, ``ytd:credit_provision_addback_m``)
-    a run may add or drop."""
+    """Whether an input is an optional driver lever (such as ``exit_multiple_y5``, which an
+    ``fcff`` run holds bare) or optional overlay credit-allowance / credit-stub input
+    (``open:credit_allowance_m``, ``credit_allowance_pct``, ``credit_allowance_pct:1..10``,
+    ``ytd:credit_provision_addback_m``) a run may add or drop."""
     if engine == f"{PREFIX}take_rate" and (
         key in ("open:credit_allowance_m", "credit_allowance_pct", CREDIT_PROVISION_ADDBACK)
         or key in ALLOWANCE_YEAR_KEYS
     ):
         return True
+    if engine == "fcff":
+        return key == "exit_multiple_y5"
     lever = lever_of(engine, key)
     if lever is None or lever.part != EXIT_Y5:
         return False

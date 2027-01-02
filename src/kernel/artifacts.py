@@ -458,6 +458,8 @@ def dcf_held(detail: Mapping[str, Any]) -> dict[str, Any]:
         held["ke"] = free + beta * premium  # ``fintech_sotp`` stores no rate of its own
     if inputs.get("terminal_method") == "Perpetuity":
         held.pop("exit_multiple", None)
+        if detail.get("engine") == "fcff":
+            held.pop("exit_multiple_y5", None)
     for unread in _DCF_UNREAD.get(str(detail.get("engine")), ()):
         held.pop(unread, None)
     raw_rows: object = outputs.get("rows")

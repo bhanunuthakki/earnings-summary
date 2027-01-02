@@ -24,6 +24,7 @@ DRIVERS = (
     "segments.New.near_term_growth",
     "near_term_op_margin",
     "terminal_op_margin",
+    "exit_multiple_y5",
     "exit_multiple",
 )
 
@@ -59,7 +60,8 @@ def assumption_answer(cite: str, **over: Any) -> dict[str, Any]:
                      "New": {"near_term_growth": 0.25, "terminal_growth": 0.05}},
         "near_term_op_margin": 0.22, "terminal_op_margin": 0.28, "tax_rate": 0.21,
         "capex_pct_revenue": 0.05, "terminal_capex_da": 1.0, "terminal_method": "Exit multiple",
-        "exit_basis": "EV/EBIT", "exit_multiple": 16.0, "terminal_growth_g": 0.03,
+        "exit_basis": "EV/EBIT", "exit_multiple_y5": 18.0, "exit_multiple": 16.0,
+        "terminal_growth_g": 0.03,
         "narrative": f"Revenue was $12.0 billion {cite}. Growth fades as the base gets larger.",
         "reasoning": "Margins expand through operating leverage.",
         "consensus_comparison": "No consensus revenue is stored, so no gap is measured.",
@@ -94,7 +96,7 @@ def test_the_assumption_pass_keeps_legacy_prose_and_a_record_beside_each_edit(
     assert bad_got["changes"]["near_op_margin"] == "0.22"
     assert bad_got["why"]["near_op_margin"]["anchor"].endswith(f"{cite}.")
     assert set(bad_got["why"]) == {"seg:Core:near", "seg:New:near", "near_op_margin",
-                                   "terminal_op_margin", "exit_multiple"}  # fmt: skip
+                                   "terminal_op_margin", "exit_multiple_y5", "exit_multiple"}  # fmt: skip
     assert set(bad_got["prose"]) == {"narrative", "consensus_comparison"}
     assert bad_got["withheld"]["reasoning"][0]["reason"] == "uncited_figure"  # the gate held it
     assert any("reasoning: withheld" in i for i in bad_got["record_issues"])

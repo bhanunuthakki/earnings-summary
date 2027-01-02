@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import socket
 import threading
 import urllib.error
@@ -13,6 +14,7 @@ from typing import Any
 
 from kernel import dcf, reader
 from kernel.store import KernelStore
+from kernel.tests.dcf_synthetic import FCFF
 from kernel.tests.test_dcf_model_history import seed_meli_store
 
 
@@ -200,7 +202,7 @@ def test_workspace_engine_parity_across_platform_fcfe_and_fcff(tmp_path: Path) -
     import json
 
     from kernel import dcf_judge, dcf_tier, reader_v4
-    from kernel.tests.dcf_synthetic import FCFF, PLATFORM
+    from kernel.tests.dcf_synthetic import PLATFORM
 
     store = KernelStore.create(tmp_path / "parity.db")
     try:
@@ -380,5 +382,36 @@ def test_workspace_engine_parity_across_platform_fcfe_and_fcff(tmp_path: Path) -
         nvo_detail["outputs"].pop("wacc", None)
         no_rate_html = dcf_workspace.workspace_html(store, "NVO", nvo_row, nvo_detail)
         assert "— / —" not in no_rate_html and "Discount rate" in no_rate_html
+    finally:
+        store.close()
+
+
+def test_an_fcff_workspace_shows_and_edits_the_year5_exit_multiple(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    lever = "name='in:exit_multiple_y5' value='{}' aria-label='exit_multiple_y5'"
+    try:
+        store.begin()
+        store.add_to_list("evaluation", "NVO", added_at="2026-11-01T00:00:00+00:00")
+        store.ensure_issuer("NVO")
+        dcf.save(store, "NVO", "fcff", FCFF, on="2026-12-30", source={})
+        store.commit()
+        panel = reader.dcf_panel(store, "NVO")
+        assert lever.format("") in panel  # blank until set: Year 5 uses the Year-10 multiple
+        assert "Y5 Exit Multiple (x)" in panel and "Y10 Exit Multiple (x)" in panel
+        assert panel.count("14.0x EBITDA") == 2
+
+        dcf.edit(store, "NVO", {"exit_multiple_y5": "18"}, on="2026-12-30", preview=False)
+        panel = reader.dcf_panel(store, "NVO")
+        assert lever.format("18.0") in panel
+        assert panel.count("18.0x EBITDA") == 1 and panel.count("14.0x EBITDA") == 1
+        latest = dcf.latest(store, "NVO")
+        assert latest is not None
+        exits = json.loads(latest["detail_json"])["outputs"]["exit"]["base"]
+        assert exits["5"]["irr"] != exits["10"]["irr"]
+        assert all(f"{exits[h]['irr']:.1%}" in panel for h in ("5", "10"))
+
+        changes = {"terminal_method": "Perpetuity", "exit_multiple_y5": ""}
+        dcf.edit(store, "NVO", changes, on="2026-12-30", preview=False)
+        assert "in:exit_multiple_y5" not in reader.dcf_panel(store, "NVO")
     finally:
         store.close()
