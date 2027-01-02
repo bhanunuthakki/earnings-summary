@@ -260,8 +260,12 @@ def grade(
     *,
     decision_id: int | None = None,
     force: bool = False,
+    limit: int | None = None,
+    only_with_notes: bool = False,
 ) -> dict[str, Any]:
-    """Grade one or all ungraded non-``size`` decisions, caching by ``notes_sha256``."""
+    """Grade one or all ungraded non-``size`` decisions, caching by ``notes_sha256``.
+    When ``limit`` is set, evaluates newest ungraded rows first and stops after ``limit``
+    attempts (useful for bounded background backfill)."""
     rows = (
         store.decisions(ids=[decision_id])
         if decision_id is not None
@@ -269,13 +273,20 @@ def grade(
     )
     if decision_id is not None and not rows:
         raise ValueError(f"no decision {decision_id}")
+    if limit is not None and decision_id is None:
+        rows = sorted(rows, key=lambda r: int(r["id"]), reverse=True)
     counts = {"graded": 0, "skipped": 0, "degraded": 0}
     results: list[dict[str, Any]] = []
     for row in rows:
+        if limit is not None and (counts["graded"] + counts["degraded"]) >= limit:
+            break
         if str(row["action"]) == "size":
             counts["skipped"] += 1
             continue
         if not force and _stored_grade(row) is not None:
+            counts["skipped"] += 1
+            continue
+        if only_with_notes and not _clean_text(row["notes"]):
             counts["skipped"] += 1
             continue
         ticker = str(row["ticker"] or "").upper()
@@ -1224,11 +1235,14 @@ def format_inbox(rows: Sequence[Mapping[str, Any]], store: KernelStore | None = 
 # --- CLI registration & dispatch --------------------------------------------------------------
 
 
-def _live_grader(store: KernelStore, purpose: str = "decision_clarity") -> Grader:
+def live_grader(store: KernelStore, purpose: str = "decision_clarity") -> Grader:
     def run_llm(prompt: str, ticker: str) -> str:
         return llm.call(store, prompt, ticker=ticker, purpose=purpose).text
 
     return run_llm
+
+
+_live_grader = live_grader
 
 
 def register(commands: Any) -> None:

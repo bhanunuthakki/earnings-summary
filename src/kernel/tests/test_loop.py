@@ -1327,3 +1327,63 @@ def test_mid_flight_protected_window_between_draft_and_revision_skips_and_retrie
     monkeypatch.setattr(lens_cli, "_dispatch", blocked_dispatch)
     assert cli.main(["lens", "bear_case", "--db", str(db), "--ticker", "ACME"]) == 4
     assert "protected LLM window" in capsys.readouterr().err
+
+
+def test_loop_backfills_ungraded_decisions_and_tolerates_llm_errors(tmp_path: Path) -> None:
+    from kernel import decisions
+
+    db = tmp_path / "loop_decisions.db"
+    store = KernelStore.create(db)
+    try:
+        dec_id = decisions.record(
+            store,
+            ticker="ACME",
+            action="buy",
+            decided_on="2026-11-01",
+            note="Variant view on enterprise mix; wrong if NRR < 110%.",
+        )
+
+        def noon() -> dt.datetime:
+            return dt.datetime(2026, 11, 2, 12, 0, tzinfo=loop.PT)
+
+        def failing_grader(_p: str, _t: str) -> str:
+            raise llm.LLMError("ollama_unavailable", transport=llm.OLLAMA_TRANSPORT)
+
+        first = loop.run_once(
+            store,
+            db,
+            since="2026-06-30",
+            writer=None,
+            model=None,
+            decision_grader=failing_grader,
+            now=noon,
+            sec=False,
+            root=tmp_path,
+        )
+        assert first["status"] == "ok"
+        assert first["decisions_graded"] == {"status": "failed", "reason": "ollama_unavailable"}
+        assert store.decisions(ids=[dec_id])[0]["clarity_score"] is None
+
+        def ok_grader(_p: str, _t: str) -> str:
+            return json.dumps(
+                {
+                    "scores": {"variant": 1.0, "falsifiability": 1.0, "coherence": 1.0},
+                    "critique": "Clear falsifier.",
+                }
+            )
+
+        second = loop.run_once(
+            store,
+            db,
+            since="2026-06-30",
+            writer=None,
+            model=None,
+            decision_grader=ok_grader,
+            now=noon,
+            sec=False,
+            root=tmp_path,
+        )
+        assert second["status"] == "ok" and second["decisions_graded"]["graded"] == 1
+        assert store.decisions(ids=[dec_id])[0]["clarity_score"] == 1.0
+    finally:
+        store.close()

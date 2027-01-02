@@ -349,6 +349,8 @@ def _recent_runs(req: dict[str, Any]) -> dict[str, Any]:
         if status_ in fine:
             recovered += len(failing.pop(work, []))
             recovered += len(failing.pop(("sign-in", transport), [])) if transport else 0
+            if job != "llm_call" and ticker:
+                recovered += len(failing.pop(("llm_call", ticker, job), []))
         elif waits:
             why = "quota" if paused or reason.startswith("quota") or not reason else reason
             held = queued.setdefault((job, why), [0, ""])
