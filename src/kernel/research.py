@@ -679,16 +679,8 @@ def _latest_readout_notes(
     states = facts.slot_state(store, all_fids, as_of=cutoff) if all_fids else {}
     if allowed_pids is not None:
         valid_pids: set[int] = set(allowed_pids)
-    elif all_pids:
-        marks = ", ".join("?" for _ in all_pids)
-        rows = store.conn.execute(
-            f"SELECT p.id FROM passages AS p JOIN documents AS d ON d.id = p.document_id "  # nosec B608
-            f"WHERE d.issuer_id = ? AND p.id IN ({marks})",
-            (issuer_id, *all_pids),
-        ).fetchall()
-        valid_pids = {int(r["id"]) for r in rows}
     else:
-        valid_pids = set()
+        valid_pids = store.issuer_passage_ids(issuer_id, all_pids)
     kept: list[str] = []
     total = 0
     for raw_para in re.split(r"\n\s*\n", head):

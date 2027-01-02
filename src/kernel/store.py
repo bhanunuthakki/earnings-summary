@@ -555,6 +555,18 @@ class KernelStore:
             list(ids),
         ).fetchall()
 
+    def issuer_passage_ids(self, issuer_id: int, ids: Sequence[int]) -> set[int]:
+        """Subset of ``ids`` whose passage belongs to a document of ``issuer_id``."""
+        if not ids:
+            return set()
+        marks = ", ".join("?" for _ in ids)
+        rows = self.conn.execute(
+            f"SELECT p.id FROM passages AS p JOIN documents AS d ON d.id = p.document_id "  # nosec B608
+            f"WHERE d.issuer_id = ? AND p.id IN ({marks})",
+            (issuer_id, *ids),
+        ).fetchall()
+        return {int(r["id"]) for r in rows}
+
     def documents(self, *, issuer_id: int, kinds: Sequence[str] = ()) -> list[sqlite3.Row]:
         marks = ", ".join("?" for _ in kinds)
         kind_filter = f"AND kind IN ({marks}) " if kinds else ""
