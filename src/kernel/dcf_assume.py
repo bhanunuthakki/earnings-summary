@@ -1503,71 +1503,23 @@ def refresh_cash_changes(
         return {}, {}, {}
 
     src = source or {}
-    ap = cast(Mapping[str, Any], src.get("assumption_pass") or {})
-    cites_map = cast(Mapping[str, tuple[str, ...]], bridge.get("cites") or {})
-    filed_cash = _number(bridge.get("cash_m"))
-    liq_cash = _number(bridge.get("liquid_cash_m"))
-    mkt_nc = float(bridge.get("marketable_securities_nc_m") or 0.0)
-    strategic = float(_number(inputs.get("strategic_investments_m")) or 0.0)
-
-    target_cash: float | None = liq_cash if liq_cash is not None else filed_cash
-    target_cites: tuple[str, ...] = (
-        cites_map.get("liquid_cash_m") or cites_map.get("cash_m") or ()
-        if liq_cash is not None
-        else cites_map.get("cash_m") or ()
+    need_strat_prov = (
+        float(_number(inputs.get("strategic_investments_m")) or 0.0) > 0
+        and float(bridge.get("marketable_securities_nc_m") or 0.0) > 0
     )
-    if strategic > 0 and mkt_nc > 0 and target_cash is not None:
-        mkt_cites = cites_map.get("marketable_securities_nc_m") or ()
-        strat_parts: list[str] = [
-            *(
-                str(cast(Mapping[str, Any], src.get(b) or {}).get("strategic_investments_m") or "")
-                for b in ("from_facts", "refreshed", "reasons")
-            ),
-            *(
-                str(entry.get("reason") or "")
-                for entry in cast(list[dict[str, Any]], src.get("overrides") or [])
-                if str(entry.get("key") or "") == "strategic_investments_m"
-            ),
-        ]
-        for why_holder in (src.get("why"), ap.get("why")):
-            why_strat = cast(Mapping[str, Any], why_holder or {}).get("strategic_investments_m")
-            if isinstance(why_strat, str):
-                strat_parts.append(why_strat)
-            elif isinstance(why_strat, Mapping):
-                strat_parts.extend(
-                    str(v)
-                    for v in cast(Mapping[str, Any], why_strat).values()
-                    if isinstance(v, str)
-                )
-        prov_strat = resolve_carried_provenance(store, ticker, inputs, src, on).get(
-            "strategic_investments_m"
-        )
-        if isinstance(prov_strat, str):
-            strat_parts.append(prov_strat)
-        strat_refs = " ".join(strat_parts)
-        if any(str(c) in strat_refs for c in mkt_cites):
-            mkt_set = set(mkt_cites)
-            if filed_cash is not None and filed_cash >= target_cash - mkt_nc - 1e-6:
-                target_cash = filed_cash
-                target_cites = cites_map.get("cash_m") or tuple(
-                    c for c in target_cites if c not in mkt_set
-                )
-            else:
-                target_cash = max(0.0, target_cash - mkt_nc)
-                target_cites = tuple(c for c in target_cites if c not in mkt_set)
-
+    prov_strat = (
+        resolve_carried_provenance(store, ticker, inputs, src, on).get("strategic_investments_m")
+        if need_strat_prov
+        else ""
+    )
+    target_cash, target_cites = dcf.effective_liquid_cash(
+        bridge, inputs, src, extra_strat_refs=str(prov_strat or "")
+    )
     if target_cash is None or target_cash <= 0 or not target_cites:
         return {}, {}, {}
 
     is_driver = engine.startswith("driver:") or ("balance_date" in inputs)
-    prior_date: dt.date | None = None
-    bal_ord = _number(inputs.get("balance_date"))
-    if bal_ord is not None:
-        with suppress(ValueError, OverflowError):
-            prior_date = dt.date.fromordinal(int(bal_ord))
-    elif isinstance(src.get("balance_as_of"), str) and src["balance_as_of"]:
-        with suppress(ValueError):
-            prior_date = dt.date.fromisoformat(str(src["balance_as_of"])[:10])
+    prior_date = dcf.run_balance_date(inputs, src)
 
     if prior_date is not None:
         prior_bal_iso = prior_date.isoformat()
