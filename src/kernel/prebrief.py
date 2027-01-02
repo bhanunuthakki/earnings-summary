@@ -33,7 +33,7 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "pre_earnings_brief"
-PROMPT_VERSION = "kernel-prebrief@10"  # 10: plain-spoken voice, prose/absence checks; 9: fact tokens; 8: 3-lane DCF model drivers table; 7: dated valuation in evidence, price-implied setup, grounding rules
+PROMPT_VERSION = "kernel-prebrief@11"  # 11: snapshot evidence keys (standing_guidance, calendar, annual_consensus); 10: plain-spoken voice, prose/absence checks; 9: fact tokens; 8: 3-lane DCF model drivers table; 7: dated valuation in evidence, price-implied setup, grounding rules
 PRINT_LAG_DAYS = 364  # a year on, the same weekday
 MAX_RELEASE_LAG_DAYS = 150  # ignore late backfilled fetch timestamps as proxy filing dates
 DUE_DAYS = 3  # the brief exists this many days before the print

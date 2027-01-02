@@ -378,6 +378,13 @@ def test_prebrief_bundle_uses_snapshot_standing_guidance_calendar_and_consensus(
     )
     assert res.status == "saved", res.failures
 
+    # Prebrief skill documents the snapshot evidence keys and drops removed legacy keys.
+    skill_text = loop.skill("prebrief")
+    for key in ("`standing_guidance`", "`calendar`", "`annual_consensus`"):
+        assert key in skill_text, key
+    for removed in ("`guidance_passages`", "`last_readout`"):
+        assert removed not in skill_text, removed
+
 
 def test_a_refused_brief_is_not_rewritten_on_unchanged_input(store: KernelStore) -> None:
     prompts: list[str] = []
