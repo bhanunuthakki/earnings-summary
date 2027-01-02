@@ -122,11 +122,11 @@ def test_window_gate_reuse_refresh_and_printed(store: KernelStore) -> None:
     first = write("2027-01-25")
     assert (first.status, first.revisions, first.period_end) == ("saved", 1, "2026-12-31")
     assert "uncited_figure" in prompts[1]
-    assert (
-        "no consensus estimate for this quarter" in prompts[0]
-        and "What to verify next quarter" in prompts[0]
-    )
-    assert "$1.3 and $1.4 billion" in prompts[0]  # guidance passages
+    assert "no consensus estimate for this quarter" in prompts[0]
+    assert '"standing_guidance":' in prompts[0]
+    assert '"calendar":' in prompts[0]
+    assert '"guidance_passages":' not in prompts[0]
+    assert '"last_readout":' not in prompts[0]
     assert write("2027-01-26").status == "reused" and len(prompts) == 2
 
     journal.add(store, body="Ask about pricing", kind="question", ticker="ACME")
@@ -157,62 +157,226 @@ def test_window_gate_reuse_refresh_and_printed(store: KernelStore) -> None:
     assert write("2027-02-03").status == "printed"
 
 
-@pytest.mark.parametrize("passes", [True, False])
-def test_a_slide_deck_informs_a_brief_but_never_causes_one(
-    store: KernelStore, passes: bool
+def test_prebrief_bundle_uses_snapshot_standing_guidance_calendar_and_consensus(
+    store: KernelStore,
 ) -> None:
-    prompts: list[str] = []
+    """PR 2: prebrief.bundle() reads structured standing_guidance, calendar, and annual_consensus
+    from snapshot.build() (with 52/53-week target matching, pre-dedup made_period cap, raw-unit
+    gateable annual consensus, and no FTS guidance_passages, last_readout slice, or open_loops)."""
+    from kernel import commitments, loop
 
-    def writer(prompt: str, ticker: str) -> str:
-        prompts.append(prompt)
-        cite = " [f:1]" if passes else ""
-        return f"## What this quarter must show\n\nRevenue was $1.2 billion last quarter{cite}."
-
-    def write(day: str) -> prebrief.BriefResult:
-        as_of = dt.date.fromisoformat(day)
-        return prebrief.write(store, "ACME", writer, as_of=as_of, model="fake")
-
-    def deck(first: int, text: str) -> None:
-        store.begin()
-        if first == 10:
-            store.insert_rows("documents", [
-                {"id": 9, "issuer_id": 1, "kind": "ir_presentation", "sha256": "c" * 64,
-                 "url": "https://example.com/deck.pdf", "period_end": "2026-09-30"},
-            ])  # fmt: skip
-        store.insert_rows("passages", [
-            {"id": first, "document_id": 9, "kind": "deck_note", "text": text,
-             "locator_json": '{"page": 3, "current": true}'},
-        ])  # fmt: skip
-        store.index_passages(9, after=first - 1)
-        store.commit()
-
-    deck(10, 'Slide deck: Targets\n"We target a 25% margin by 2028."')
-    assert write("2027-01-27").status == ("saved" if passes else "refused")
-    assert "25% margin by 2028" in prompts[0] and prebrief.DECK_SOURCE in prompts[0]
-    spent = len(prompts)
-    deck(11, 'Slide deck: Outlook\n"We expect a 30% margin by 2030."')
-    assert write("2027-01-28").status == ("reused" if passes else "refused_unchanged")
-    assert len(prompts) == spent
-
-
-def test_a_checked_deck_note_comes_before_raw_slide_text_in_a_brief(store: KernelStore) -> None:
-    prompts: list[str] = []
-    raw = [{"id": 100 + i, "document_id": 9, "kind": "page", "locator_json": "{}",
-            "text": f"Outlook {i} guidance forecast target expect expects expected"}
-           for i in range(3 * prebrief.GUIDANCE_LIMIT)]  # fmt: skip
-    note = {"id": 500, "document_id": 9, "kind": "deck_note", "locator_json": "{}",
-            "text": "Slide deck: Targets\nWe target a 25% margin by 2028 in every region we serve."}  # fmt: skip
     store.begin()
-    store.insert_rows("documents", [
-        {"id": 9, "issuer_id": 1, "kind": "ir_presentation", "sha256": "c" * 64,
-         "url": "https://example.com/deck.pdf", "period_end": "2026-09-30"},
-    ])  # fmt: skip
-    store.insert_rows("passages", [*raw, note])
-    store.index_passages(9, after=99)
+    f_guid = store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "document_id": 2,
+            "metric_key": "fin:revenue",
+            "period_end": "2026-12-31",
+            "period_type": "Q4",
+            "value": 1.35e9,
+            "unit": "USD",
+            "currency": "USD",
+            "kind": "management_claim",
+            "status": "admitted",
+            "extractor": "test",
+        },
+    )
+    f_cand = store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "document_id": 2,
+            "metric_key": "fin:revenue",
+            "period_end": "2026-12-31",
+            "period_type": "Q4",
+            "value": 1.40e9,
+            "unit": "USD",
+            "currency": "USD",
+            "kind": "management_claim",
+            "status": "candidate",
+            "extractor": "test",
+        },
+    )
+    store.insert_rows(
+        "guidance",
+        [
+            # 52/53-week target_period_end (2026-12-27 vs plan.period_end 2026-12-31) must be kept.
+            {
+                "issuer_id": 1,
+                "document_id": 2,
+                "passage_id": 1,
+                "fact_id": f_guid,
+                "metric_key": "fin:revenue",
+                "segment_dim": "",
+                "made_period_end": "2026-09-30",
+                "made_at": "2026-10-29",
+                "target_period_end": "2026-12-27",
+                "target_span": "quarter",
+                "comparator": "range",
+                "low": 1.3e9,
+                "high": 1.4e9,
+                "unit": "USD",
+                "currency": "USD",
+                "accounting_basis": "gaap",
+                "fx_basis": "reported",
+                "speaker": "CFO",
+                "quote": "We expect fourth-quarter revenue between $1.3 and $1.4 billion.",
+                "status": "active",
+                "created_at": "2026-10-29T21:00:00Z",
+            },
+            # Undated future release row in the same slot must NOT evict Q3's guidance.
+            {
+                "issuer_id": 1,
+                "document_id": 2,
+                "passage_id": 1,
+                "fact_id": f_guid,
+                "metric_key": "fin:revenue",
+                "segment_dim": "",
+                "made_period_end": "2026-12-31",
+                "made_at": None,
+                "target_period_end": "2026-12-27",
+                "target_span": "quarter",
+                "comparator": "eq",
+                "low": 9.9e9,
+                "high": None,
+                "unit": "USD",
+                "currency": "USD",
+                "accounting_basis": "gaap",
+                "fx_basis": "reported",
+                "speaker": "CFO",
+                "quote": "Future Q4 release row.",
+                "status": "active",
+                "created_at": "2027-01-20T00:00:00Z",
+            },
+            # Non-admitted fact_id falls back to [p:1] (never un-gateable [g:id]).
+            {
+                "issuer_id": 1,
+                "document_id": 2,
+                "passage_id": 1,
+                "fact_id": f_cand,
+                "metric_key": "fin:revenue",
+                "segment_dim": "cloud",
+                "made_period_end": "2026-09-30",
+                "made_at": "2026-10-29",
+                "target_period_end": "2026-12-31",
+                "target_span": "quarter",
+                "comparator": "eq",
+                "low": 5.0e8,
+                "high": None,
+                "unit": "USD",
+                "currency": "USD",
+                "accounting_basis": "gaap",
+                "fx_basis": "reported",
+                "speaker": "CFO",
+                "quote": "Cloud guidance.",
+                "status": "active",
+                "created_at": "2026-10-29T21:00:00Z",
+            },
+            # Expired prior-quarter guidance (no fact/passage -> cite None) must be excluded.
+            {
+                "issuer_id": 1,
+                "document_id": 1,
+                "passage_id": None,
+                "fact_id": None,
+                "metric_key": "fin:revenue",
+                "segment_dim": "",
+                "made_period_end": "2025-12-31",
+                "made_at": "2026-01-29",
+                "target_period_end": "2026-03-31",
+                "target_span": "quarter",
+                "comparator": "eq",
+                "low": 1.0e9,
+                "high": None,
+                "unit": "USD",
+                "currency": "USD",
+                "accounting_basis": "gaap",
+                "fx_basis": "reported",
+                "speaker": "CFO",
+                "quote": "Old Q1 guidance.",
+                "status": "active",
+                "created_at": "2026-01-29T21:00:00Z",
+            },
+        ],
+    )
+    store.add_series(
+        [
+            {
+                "series_key": "consensus:ACME:eps:2026-12-31",
+                "ticker": "ACME",
+                "kind": "consensus",
+                "period_end": "2026-12-31",
+                "observed_on": "2027-01-20",
+                "value": 4.5,
+                "unit": "per_share",
+                "currency": "USD",
+                "publisher": "yahoo",
+                "detail_json": json.dumps({"trend": {"90": 4.2}}),
+                "captured_at": "2027-01-20T00:00:00+00:00",
+                "supersedes_id": None,
+            },
+            {
+                "series_key": "consensus:ACME:revenue:2026-12-31",
+                "ticker": "ACME",
+                "kind": "consensus",
+                "period_end": "2026-12-31",
+                "observed_on": "2027-01-20",
+                "value": 6.0e9,
+                "unit": "amount",
+                "currency": "USD",
+                "publisher": "yahoo",
+                "detail_json": None,
+                "captured_at": "2027-01-20T00:00:00+00:00",
+                "supersedes_id": None,
+            },
+        ]
+    )
     store.commit()
-    prebrief.write(store, "ACME", lambda p, _: prompts.append(p) or "No.",
-                   as_of=dt.date(2027, 1, 27), model="fake")  # fmt: skip
-    assert "25% margin by 2028" in prompts[0]
+
+    # Direct standing_guidance cite fallback check (never [g:id]).
+    all_guid = commitments.standing_guidance(store, "ACME", max_made_period="2026-09-30")
+    by_seg_target = {(g["segment_dim"], g["target_period_end"]): g for g in all_guid}
+    assert by_seg_target[("", "2026-12-27")]["cite"] == f"[f:{f_guid}]"
+    assert by_seg_target[("", "2026-12-27")]["low"] == 1.3e9  # Q3 kept, not evicted by undated Q4
+    assert by_seg_target[("cloud", "2026-12-31")]["cite"] == "[p:1]"
+    assert by_seg_target[("", "2026-03-31")]["cite"] is None
+
+    # loop.evidence(include_passages=False) preserves sources while skipping passages.
+    ev_no_p = loop.evidence(store, "ACME", "2026-09-30", include_passages=False)
+    assert ev_no_p["passages"] == [] and len(ev_no_p["sources"]) == 1
+
+    plan = prebrief.schedule(store, "ACME")
+    assert plan is not None
+    b = prebrief.bundle(store, plan, dt.date(2027, 1, 25))
+    assert "guidance_passages" not in b
+    assert "last_readout" not in b
+    assert "open_loops" not in b
+    assert "passages" not in b
+    assert "question_passages" not in b
+    assert len(b["standing_guidance"]) == 2
+    assert b["calendar"]["latest_quarter_end"] == "2026-09-30"
+    assert b["calendar"]["current_fy_end"] == "2026-12-31"
+    est_by_m = {e["measure"]: e for e in b["annual_consensus"]["estimates"]}
+    assert est_by_m["eps"]["value"] == 4.5 and est_by_m["eps"]["unit"] == "per_share"
+    assert est_by_m["revenue"]["value"] == 6.0e9 and est_by_m["revenue"]["unit"] == "amount"
+    assert "ago_90d" not in est_by_m["eps"]
+    assert "Non-GAAP" in str(b["annual_consensus"]["basis_note"])
+
+    # End-to-end save gate: citing standing_guidance + annual_consensus revenue & EPS passes!
+    eps_cite = est_by_m["eps"]["cite"]
+    rev_cite = est_by_m["revenue"]["cite"]
+    res = prebrief.write(
+        store,
+        "ACME",
+        lambda _p, _t: (
+            "## What is priced in ahead of the print\n\n"
+            f"Management guided Q4 revenue to {{f:{f_guid}}}, while FY2026 street consensus "
+            f"sits at $6.0 billion in revenue {rev_cite} and $4.50 in EPS {eps_cite}."
+        ),
+        as_of=dt.date(2027, 1, 25),
+        model="fake",
+    )
+    assert res.status == "saved", res.failures
 
 
 def test_a_refused_brief_is_not_rewritten_on_unchanged_input(store: KernelStore) -> None:
@@ -714,21 +878,36 @@ def test_prebrief_force_replacement_does_not_consume_refresh_budget(
     assert forced.status == "saved" and forced.artifact_id != first.artifact_id and calls == 2
     normal = prebrief.write(store, "ACME", writer, as_of=early, model="gemini-4-neon-high")
     assert normal.status == "reused" and normal.artifact_id == forced.artifact_id and calls == 2
-    # 3. New guidance passage arrives inside REFRESH_DAYS -> normal refresh still runs
+    # 3. New standing guidance arrives inside REFRESH_DAYS -> normal refresh still runs
     store.begin()
     store.insert_rows(
-        "passages",
+        "guidance",
         [
             {
-                "id": 2,
+                "issuer_id": 1,
                 "document_id": 2,
-                "kind": "page_text",
-                "locator_json": '{"page": 2}',
-                "text": "Updated outlook: fourth-quarter revenue expected at $1.5 billion.",
+                "passage_id": 1,
+                "fact_id": 1,
+                "metric_key": "fin:revenue",
+                "segment_dim": "",
+                "made_period_end": "2026-09-30",
+                "made_at": "2026-10-29",
+                "target_period_end": "2026-12-31",
+                "target_span": "quarter",
+                "comparator": "eq",
+                "low": 1.5e9,
+                "high": None,
+                "unit": "USD",
+                "currency": "USD",
+                "accounting_basis": "gaap",
+                "fx_basis": "reported",
+                "speaker": "CFO",
+                "quote": "Updated outlook: fourth-quarter revenue expected at $1.5 billion.",
+                "status": "active",
+                "created_at": "2027-01-27T00:00:00Z",
             }
         ],
     )
-    store.index_passages(2, after=1)
     store.commit()
     refreshed = prebrief.write(store, "ACME", writer, as_of=near_print, model="gemini-4-neon-high")
     assert (

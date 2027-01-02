@@ -13,7 +13,6 @@ can consume one canonical ``IssuerSnapshot`` compiled purely in Python from the 
 - ``open_loops``: broken thesis rules and open red-team journal questions.
 - ``model``: latest DCF status (``cleared`` | ``working`` | ``none``), fair value (exposed
   only when ``cleared``), review state, and blocking reasons (when ``working``).
-- ``snapshot_sha256``: deterministic SHA-256 hash of the canonical JSON payload.
 
 No LLM calls and no database writes happen here.
 """
@@ -21,8 +20,6 @@ No LLM calls and no database writes happen here.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
-import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -96,17 +93,9 @@ class IssuerSnapshot:
     consensus: ConsensusSnapshot
     open_loops: OpenLoopsSnapshot
     model: ModelSnapshot
-    snapshot_sha256: str
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
-
-
-def _canonical_hash(payload: dict[str, Any]) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _next_fy_end(anchor_end: str, year_end_month: int) -> str:
@@ -122,7 +111,7 @@ def _calendar_state(store: KernelStore, issuer_id: int, ticker: str, as_of: str)
     rev_facts = [
         f
         for f in facts.get(store, ticker, ["fin:revenue"], as_of=as_of).facts
-        if f.dims == "{}" and f.value is not None and f.period_end <= as_of
+        if f.dims == "{}" and f.kind == "reported" and f.value is not None and f.period_end <= as_of
     ]
     fy_ends = sorted({f.period_end for f in rev_facts if f.period_type == "FY"})
     q_ends = sorted(
@@ -213,13 +202,15 @@ def _consensus(
             "measure": e.measure,
             "year": e.year,
             "period_end": str(e.row["period_end"] or ""),
-            "value": e.value,
-            "ago_90d": e.ago,
+            "value": float(e.row["value"]),
+            "unit": str(e.row["unit"] or ""),
             "currency": e.row["currency"],
             "observed_on": str(e.row["observed_on"] or "")[:10],
+            "publisher": e.row["publisher"],
             "cite": f"[s:{e.row['id']}]",
         }
         for e in est_rows
+        if e.row["value"] is not None
     )
     has_eps = any(e.measure == "eps" for e in est_rows)
     basis_note = (
@@ -248,6 +239,7 @@ def _open_loops(
             "created_at": str(r["created_at"]),
             "body": str(r["body"]),
             "author": str(r["author"] or "owner"),
+            "detail_json": str(r["detail_json"] or "{}"),
         }
         for r in store.journal(issuer_id=issuer_id, status="open")
         if str(r["kind"]) == "question"
@@ -295,70 +287,53 @@ def build(
     as_of: str | None = None,
     *,
     root: Path = thesis.DEFAULT_ROOT,
+    max_made_period: str | None = None,
 ) -> IssuerSnapshot:
     """Compile one deterministic ``IssuerSnapshot`` for ``ticker`` as of ``as_of``."""
     canonical = issuers.kernel_ticker(ticker)
     day = (as_of or dt.datetime.now(dt.UTC).date().isoformat())[:10]
     issuer_id = store.issuer_id(canonical)
     if issuer_id is None:
-        empty_cal = CalendarState(
-            fiscal_year_end_month=12,
-            period_months=issuers.period_months(canonical),
-            latest_quarter_end=None,
-            latest_fy_end=None,
-            current_fy_end=None,
-        )
-        empty_bs = BalanceSheetSnapshot(
-            period_end=None,
-            currency=issuers.currency(canonical),
-            cash_m=None,
-            total_debt_m=None,
-            net_debt_m=None,
-            diluted_shares_m=None,
-            lease_basis=None,
-        )
-        empty_payload: dict[str, Any] = {
-            "version": SNAPSHOT_VERSION,
-            "ticker": canonical,
-            "as_of": day,
-            "calendar": asdict(empty_cal),
-            "balance_sheet": asdict(empty_bs),
-            "standing_guidance": [],
-            "consensus": asdict(ConsensusSnapshot()),
-            "open_loops": asdict(OpenLoopsSnapshot()),
-            "model": asdict(ModelSnapshot(status="none")),
-        }
         return IssuerSnapshot(
             version=SNAPSHOT_VERSION,
             ticker=canonical,
             as_of=day,
-            calendar=empty_cal,
-            balance_sheet=empty_bs,
+            calendar=CalendarState(
+                fiscal_year_end_month=12,
+                period_months=issuers.period_months(canonical),
+                latest_quarter_end=None,
+                latest_fy_end=None,
+                current_fy_end=None,
+            ),
+            balance_sheet=BalanceSheetSnapshot(
+                period_end=None,
+                currency=issuers.currency(canonical),
+                cash_m=None,
+                total_debt_m=None,
+                net_debt_m=None,
+                diluted_shares_m=None,
+                lease_basis=None,
+            ),
             standing_guidance=(),
             consensus=ConsensusSnapshot(),
             open_loops=OpenLoopsSnapshot(),
             model=ModelSnapshot(status="none"),
-            snapshot_sha256=_canonical_hash(empty_payload),
         )
 
     cal = _calendar_state(store, issuer_id, canonical, day)
     bs = _balance_sheet(store, canonical, day)
-    guid = tuple(commitments.standing_guidance(store, canonical, as_of=day, include_segments=True))
+    guid = tuple(
+        commitments.standing_guidance(
+            store,
+            canonical,
+            as_of=day,
+            include_segments=True,
+            max_made_period=max_made_period,
+        )
+    )
     cons = _consensus(store, canonical, cal.current_fy_end, day)
     loops = _open_loops(store, issuer_id, canonical, day, root)
     model = _model_snapshot(store, canonical, day)
-
-    payload: dict[str, Any] = {
-        "version": SNAPSHOT_VERSION,
-        "ticker": canonical,
-        "as_of": day,
-        "calendar": asdict(cal),
-        "balance_sheet": asdict(bs),
-        "standing_guidance": list(guid),
-        "consensus": asdict(cons),
-        "open_loops": asdict(loops),
-        "model": asdict(model),
-    }
     return IssuerSnapshot(
         version=SNAPSHOT_VERSION,
         ticker=canonical,
@@ -369,5 +344,4 @@ def build(
         consensus=cons,
         open_loops=loops,
         model=model,
-        snapshot_sha256=_canonical_hash(payload),
     )

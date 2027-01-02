@@ -229,6 +229,7 @@ def evidence(
     *,
     as_of: dt.date | None = None,
     unpriced: bool = False,
+    include_passages: bool = True,
 ) -> dict[str, Any]:
     """Everything a readout may cite, as cite ids with values. Pure reads plus calc.derive.
     Facts and rule verdicts use the issuer's own quarter ends (``fact_end``). The valuation is
@@ -292,6 +293,8 @@ def evidence(
                 "fetched_at": doc["fetched_at"],
             }
         )
+        if not include_passages:
+            continue
         replaced = extract.replaced_tables(store, int(doc["id"]))
         for passage in passages.document(store, int(doc["id"])):
             if passage.passage_id in replaced:

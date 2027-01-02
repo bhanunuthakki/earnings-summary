@@ -161,7 +161,7 @@ def _seed_issuer(store: KernelStore) -> int:
     return issuer_id
 
 
-def test_compile_snapshot_populates_calendar_balance_sheet_guidance_and_hash(
+def test_compile_snapshot_populates_calendar_balance_sheet_guidance(
     tmp_path: Path,
 ) -> None:
     store = KernelStore.create(tmp_path / "snap.db")
@@ -170,7 +170,7 @@ def test_compile_snapshot_populates_calendar_balance_sheet_guidance_and_hash(
         snap1 = snapshot.build(store, "ACME", as_of="2026-08-15", root=tmp_path)
         snap2 = snapshot.build(store, "ACME", as_of="2026-08-15", root=tmp_path)
 
-        assert snap1.snapshot_sha256 == snap2.snapshot_sha256
+        assert snap1 == snap2
         assert snap1.calendar.latest_fy_end == "2025-12-31"
         assert snap1.calendar.latest_quarter_end == "2026-06-30"
         assert snap1.calendar.current_fy_end == "2026-12-31"
@@ -197,7 +197,7 @@ def test_compile_snapshot_populates_calendar_balance_sheet_guidance_and_hash(
         # Serializes cleanly to JSON
         roundtrip = json.loads(json.dumps(snap1.to_dict()))
         assert roundtrip["ticker"] == "ACME"
-        assert roundtrip["snapshot_sha256"] == snap1.snapshot_sha256
+        assert roundtrip["calendar"]["current_fy_end"] == "2026-12-31"
     finally:
         store.close()
 
@@ -210,7 +210,6 @@ def test_compile_snapshot_handles_unknown_issuer_cleanly(tmp_path: Path) -> None
         assert snap.model.status == "none"
         assert snap.standing_guidance == ()
         assert snap.balance_sheet.cash_m is None
-        assert len(snap.snapshot_sha256) == 64
     finally:
         store.close()
 

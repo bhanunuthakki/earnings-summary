@@ -105,13 +105,14 @@ def latest_period(store: KernelStore, issuer_id: int) -> str | None:
     return periods[0] if periods else None
 
 
-def bundle(
-    store: KernelStore, ticker: str, question: str, period_end: str, *, as_of: dt.date | None = None
-) -> dict[str, Any]:
-    issuer_id = store.issuer_id(ticker)
-    assert issuer_id is not None
-    evidence = loop.evidence(store, ticker, period_end, as_of=as_of)
-    cited = {row["cite"] for row in evidence["facts"]}
+def metric_history(
+    store: KernelStore,
+    ticker: str,
+    issuer_id: int,
+    period_end: str,
+    cited: set[str],
+) -> list[str]:
+    """Six recent single-period quarters of non-cited metrics for ``ticker`` through ``period_end``."""
     found = facts.get(store, ticker, store.issuer_metric_keys(issuer_id))
     quarters = sorted(
         {
@@ -132,7 +133,17 @@ def bundle(
             head = f"{f.metric_key} ({f.metric_label}), {f.unit}, {f.basis}"
             cell = f"{f.period_end} {f.period_type} {round(f.value, 4):.15g} {f.cite}"
             lines.setdefault(head, []).append(cell)
-    evidence["history"] = [f"{head}: " + "; ".join(cells) for head, cells in lines.items()]
+    return [f"{head}: " + "; ".join(cells) for head, cells in lines.items()]
+
+
+def bundle(
+    store: KernelStore, ticker: str, question: str, period_end: str, *, as_of: dt.date | None = None
+) -> dict[str, Any]:
+    issuer_id = store.issuer_id(ticker)
+    assert issuer_id is not None
+    evidence = loop.evidence(store, ticker, period_end, as_of=as_of)
+    cited = {row["cite"] for row in evidence["facts"]}
+    evidence["history"] = metric_history(store, ticker, issuer_id, period_end, cited)
     terms = _terms(question)
     evidence["passages"] = _trimmed(store, evidence["passages"], terms, issuer_id, period_end)
     shown = {
