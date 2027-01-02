@@ -979,6 +979,38 @@ def _check_credit_stub(
     return []
 
 
+def _check_fy1_stub(
+    engine: str, inputs: Mapping[str, Any], outputs: Mapping[str, Any]
+) -> list[Finding]:
+    """Block a FY1 forecast whose full-year revenue is at or below reported YTD actual revenue."""
+    if not engine.startswith(dcf_drivers.PREFIX):
+        return []
+    ytd_q = float(inputs.get("ytd:quarters") or 0.0)
+    ytd_rev = inputs.get("ytd:revenue_m")
+    if ytd_q <= 0 or not is_number(ytd_rev) or float(ytd_rev) <= 0:
+        return []
+    findings: list[Finding] = []
+    fy1_stub = outputs.get("fy1_stub")
+    if isinstance(fy1_stub, Mapping):
+        for case, info in cast(Mapping[str, Any], fy1_stub).items():
+            if not isinstance(info, Mapping):
+                continue
+            stub_rev = cast(Mapping[str, Any], info).get("stub_revenue_m")
+            if is_number(stub_rev) and float(stub_rev) <= 0:
+                fy_rev = float(ytd_rev) + float(stub_rev)
+                findings.append(
+                    Finding(
+                        "S1",
+                        "block",
+                        ("run:inputs:ytd:revenue_m",),
+                        f"FY1 {case} revenue ({fy_rev:,.0f}m) is at or below reported YTD actual "
+                        f"revenue ({float(ytd_rev):,.0f}m); implied stub revenue is "
+                        f"{float(stub_rev):+,.0f}m",
+                    )
+                )
+    return findings
+
+
 def _check_math(ticker: str, engine: str, detail: Mapping[str, Any], value: float) -> list[Finding]:
     """The checks that read a run's own numbers and notes and nothing from the store."""
     inputs = cast(Mapping[str, Any], detail.get("inputs") or {})
@@ -1012,6 +1044,7 @@ def check_run(store: KernelStore, row: sqlite3.Row, *, on: str | None = None) ->
     outputs = cast(dict[str, Any], detail.get("outputs") or {})
     ticker = str(row["ticker"])
     findings = _check_math(ticker, engine, detail, float(row["value"]))
+    findings += _check_fy1_stub(engine, inputs, outputs)
     findings += _check_credit_sleeve(engine, inputs, outputs)
     findings += _check_credit_stub(engine, inputs, outputs)
     findings += _check_history(store, ticker, engine, detail)

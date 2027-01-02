@@ -55,6 +55,7 @@ ENGINE_NAMES = {
     "driver:capacity_capex": "capacity driver",
     "driver:wafer": "wafer driver",
     "driver:take_rate": "take-rate driver",
+    "driver:modular": "modular driver",
 }
 
 

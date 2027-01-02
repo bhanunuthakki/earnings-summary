@@ -35,6 +35,7 @@ from kernel.dcf_archetypes import (
     DAYS,
     EXIT_Y5,
     OVERLAY,
+    REVENUE_DRIVERS,
     SLOTS,
     SUPPORT,
     YEARS,
@@ -99,6 +100,7 @@ class Segment:
     label: str
     units: str | None
     price: str | None
+    driver: str = "growth_rate"
 
 
 @dataclass(frozen=True)
@@ -202,15 +204,23 @@ def _segments(value: Any, kind: Archetype) -> tuple[Segment, ...]:
     out: list[Segment] = []
     for n, item in enumerate(_items("segments", value)):
         where = f"segments[{n}]"
-        got = _fields(where, item, _SEGMENT_KEYS)
+        opt: frozenset[str] = (
+            frozenset({"driver"}) if isinstance(item, dict) and "driver" in item else frozenset()
+        )
+        got = _fields(where, item, _SEGMENT_KEYS | opt)
         if n >= len(SLOTS) or got["key"] != SLOTS[n]:
             raise SpecError(f"{where}: the keys are {', '.join(SLOTS)}, in that order")
         if (got["units"] is None) != (got["price"] is None):
             raise SpecError(f"{where}: units and price are both named or both null")
         if kind.priced and got["units"] is None:
             raise SpecError(f"{where}: this archetype needs the units and the price of a segment")
+        driver = str(got.get("driver") or ("volume_x_price" if got["units"] else "growth_rate"))
+        if driver not in REVENUE_DRIVERS:
+            raise SpecError(
+                f"{where}: unknown driver {driver!r}; one of {', '.join(REVENUE_DRIVERS)}"
+            )
         named = [_text(f"{where} {k}", got[k]) if got[k] else None for k in ("units", "price")]
-        out.append(Segment(SLOTS[n], _text(f"{where} label", got["label"]), *named))
+        out.append(Segment(SLOTS[n], _text(f"{where} label", got["label"]), *named, driver=driver))
     low, high = kind.segments
     if not low <= len(out) <= high:
         raise SpecError(f"segments: {low} to {high} are needed, not {len(out)}")
@@ -247,9 +257,28 @@ def parse_spec(body: Any) -> Spec:
     named = _text("overlay label", overlay["label"]) if overlay["enabled"] else None
     kind = ARCHETYPES[got["archetype"]]
     segments = _segments(got["segments"], kind) if segmented else ()
-    parts = {"", *(v.key for v in segments), *(f"{v.key}_price" for v in segments if v.units)}
-    parts |= {OVERLAY} if named else set()
     listed = _items("levers", got["levers"])
+    if got["archetype"] == "modular":
+        parts: set[str] = {""}
+        for seg in segments:
+            if seg.driver == "arr_rollforward":
+                parts.add(f"{seg.key}_arr")
+            else:
+                parts.add(f"{seg.key}_vol")
+                if seg.driver == "volume_x_price":
+                    parts.add(f"{seg.key}_price")
+                elif seg.driver == "volume_x_take_rate":
+                    parts.add(f"{seg.key}_take_rate")
+        listed_keys = {
+            str(cast(dict[str, Any], v).get("key")) for v in listed if isinstance(v, dict)
+        }
+        if any(f"{seg.key}_gross_margin" in listed_keys for seg in segments):
+            parts |= {f"{seg.key}_gm" for seg in segments}
+        else:
+            parts.add("shared_gm")
+    else:
+        parts = {"", *(v.key for v in segments), *(f"{v.key}_price" for v in segments if v.units)}
+    parts |= {OVERLAY} if named else set()
     for optional in (SUPPORT, EXIT_Y5):
         names = {v.key for v in kind.levers if v.part == optional}
         if any(isinstance(v, dict) and cast(dict[str, Any], v).get("key") in names for v in listed):
@@ -416,13 +445,21 @@ def _path_keys(case: str, v: DriverLever) -> list[str]:
     return [f"{whole[0]}:y{y}" for y in range(1, YEARS + 1)] if v.anchors else whole
 
 
+def _active_slots(parts: set[str]) -> list[str]:
+    return [s for s in SLOTS if s in parts or f"{s}_vol" in parts or f"{s}_arr" in parts]
+
+
 def _needed(f: Numbers, kind: Archetype, parts: set[str]) -> list[str]:
     """The balances and yearly lines a run needs beside its levers. A yearly line that carries
     an opening figure on, and that figure, come together."""
     out = [f"open:{k}" for k in kind.opening]
-    for slot in (s for s in SLOTS if s in parts):
+    for slot in _active_slots(parts):
         out += [f"open:{slot}_{k}_m" for k in dict.fromkeys(("revenue", kind.volume))]
         out += [f"open:{slot}_units_m"] if f"{slot}_price" in parts else []
+        if f"{slot}_take_rate" in parts and f"open:{slot}_volume_m" not in out:
+            out.append(f"open:{slot}_volume_m")
+        if f"{slot}_arr" in parts:
+            out.append(f"open:{slot}_arr_m")
     if OVERLAY in parts:
         out += [f"open:{k}" for k in kind.overlay_opening]
     paths = list(kind.needed_paths)
@@ -436,7 +473,7 @@ def _needed(f: Numbers, kind: Archetype, parts: set[str]) -> list[str]:
 
 def _opening_adds_up(f: Numbers, parts: set[str]) -> None:
     """The segments must be the whole company, or the forecast would start from another one."""
-    keys = [f"open:{slot}_revenue_m" for slot in SLOTS if slot in parts]
+    keys = [f"open:{slot}_revenue_m" for slot in _active_slots(parts)]
     if bad := [k for k in f if k.startswith("open:seg_") and f[k] <= 0]:
         raise ValueError(f"{bad[0]} must be positive")
     if keys:
@@ -526,7 +563,7 @@ def _check(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
             raise ValueError(f"{CREDIT_PROVISION_ADDBACK} is set but the run has no credit book")
         if has_allow_keys:
             raise ValueError("credit allowance inputs are set but the run has no credit book")
-    slots = [slot in parts for slot in SLOTS]
+    slots = [slot in _active_slots(parts) for slot in SLOTS]
     if slots != sorted(slots, reverse=True):
         raise ValueError(f"the segments are {', '.join(SLOTS)}, in that order")
     if bad := [k for k in _POSITIVE if f[k] <= 0]:
@@ -643,6 +680,20 @@ def _statement(f: Numbers, kind: Archetype, case: str) -> list[dict[str, Any]]:
         r["ebitda"] = r["profit"] + dep
         if kind.capital:
             r["capital"] = ppe + receivables + held_stock - payables - deferred
+    ytd_q = round(float(f.get("ytd:quarters", 0.0)))
+    if ytd_q > 0 and rows:
+        first = rows[0]
+        ytd_ufcf = _reported(f)[0]
+        first["ytd_quarters"] = ytd_q
+        first["stub_quarters"] = max(0, 4 - ytd_q)
+        first["ytd_ufcf_m"] = ytd_ufcf
+        first["stub_ufcf_m"] = first["owner_ufcf"] - ytd_ufcf
+        if "ytd:revenue_m" in f:
+            first["ytd_revenue_m"] = f["ytd:revenue_m"]
+            first["stub_revenue_m"] = first["revenue"] - f["ytd:revenue_m"]
+        if "ytd:ebit_m" in f:
+            first["ytd_ebit_m"] = f["ytd:ebit_m"]
+            first["stub_ebit_m"] = first["ebit"] - f["ytd:ebit_m"]
     return rows
 
 
@@ -957,6 +1008,21 @@ def _run(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
         out["class_check"] = "OK" if stated == out["class_suggested"] else "REVIEW"
     out["rows"] = [{"year": k + 1, **r} for k, r in enumerate(base["rows"])]
     out["scenarios"] = {c: done[c]["value_per_share"] for c in CASES}
+    if round(float(f.get("ytd:quarters", 0.0))) > 0:
+        stub_keys = (
+            "ytd_quarters",
+            "stub_quarters",
+            "ytd_revenue_m",
+            "stub_revenue_m",
+            "ytd_ebit_m",
+            "stub_ebit_m",
+            "ytd_ufcf_m",
+            "stub_ufcf_m",
+        )
+        out["fy1_stub"] = {
+            c: {k: done[c]["rows"][0][k] for k in stub_keys if k in done[c]["rows"][0]}
+            for c in CASES
+        }
     return out
 
 

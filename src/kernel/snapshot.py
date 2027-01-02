@@ -371,3 +371,73 @@ def build(
         model=model,
         snapshot_sha256=_canonical_hash(payload),
     )
+
+
+_YTD_METRICS: tuple[tuple[str, str, bool], ...] = (
+    # (dcf_drivers input key, kernel metric key, positive_magnitude)
+    ("ytd:revenue_m", "fin:revenue", False),
+    ("ytd:ebit_m", "fin:operating_income", False),
+    ("ytd:sbc_m", "fin:stock_based_compensation", True),
+    ("ytd:capex_m", "fin:capital_expenditure", True),
+    ("ytd:operating_cash_flow_m", "fin:net_cash_from_operating", False),
+    ("ytd:interest_income_m", "fin:interest_income", False),
+    ("ytd:interest_expense_m", "fin:interest_expense", True),
+)
+
+
+def ytd_inputs(
+    store: KernelStore,
+    ticker: str,
+    as_of: str | None = None,
+    *,
+    root: Path = thesis.DEFAULT_ROOT,
+) -> dict[str, Any]:
+    """Deterministically compile GAAP YTD actual inputs (in millions) for FY1 stub-year DCF.
+
+    Sums admitted GAAP single-period facts across ``calendar.ytd_quarters`` ONLY when every
+    YTD quarter has a reported figure for a metric (never sums partial quarters silently).
+    """
+    snap = build(store, ticker, as_of=as_of, root=root)
+    cal = snap.calendar
+    ytd_q = list(cal.ytd_quarters)
+    inputs: dict[str, float] = {"ytd:quarters": float(len(ytd_q))}
+    cites: dict[str, list[str]] = {}
+    missing: list[str] = []
+
+    if ytd_q:
+        keys = [metric for _, metric, _ in _YTD_METRICS]
+        found = [
+            f
+            for f in facts.get(
+                store, snap.ticker, keys, periods=ytd_q, as_of=snap.as_of, basis="gaap"
+            ).facts
+            if f.dims == "{}"
+            and f.value is not None
+            and issuers.single_period(snap.ticker, f.period_type, f.metric_key)
+        ]
+        by_metric: dict[str, dict[str, facts.ResolvedFact]] = {}
+        for f in found:
+            by_metric.setdefault(f.metric_key, {}).setdefault(f.period_end, f)
+        for input_key, metric_key, pos_mag in _YTD_METRICS:
+            per_q = by_metric.get(metric_key, {})
+            matched = [per_q[q] for q in ytd_q if q in per_q]
+            if len(matched) == len(ytd_q):
+                total = sum(
+                    abs(float(f.value or 0.0)) if pos_mag else float(f.value or 0.0)
+                    for f in matched
+                )
+                inputs[input_key] = round(total / 1e6, 3)
+                cites[input_key] = [f.cite for f in matched]
+            else:
+                missing.append(input_key)
+
+    return {
+        "ticker": snap.ticker,
+        "as_of": snap.as_of,
+        "current_fy_end": cal.current_fy_end,
+        "ytd_quarters": ytd_q,
+        "stub_quarters": list(cal.stub_quarters),
+        "inputs": inputs,
+        "cites": cites,
+        "missing": missing,
+    }

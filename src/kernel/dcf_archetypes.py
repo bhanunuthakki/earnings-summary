@@ -28,6 +28,7 @@ ALLOWANCE_YEAR_KEYS = frozenset(f"credit_allowance_pct:{y}" for y in range(1, YE
 DAYS = 365
 SLOTS = ("seg_a", "seg_b", "seg_c", "seg_d")
 OVERLAY, SUPPORT, EXIT_Y5 = "overlay", "support", "exit_y5"  # parts a company can be without
+REVENUE_DRIVERS = ("growth_rate", "volume_x_price", "volume_x_take_rate", "arr_rollforward")
 
 Numbers = Mapping[str, Any]
 Paths = Mapping[str, list[Any]]
@@ -298,6 +299,119 @@ def _take_rate_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
     return rows
 
 
+def _modular_levers() -> list[DriverLever]:
+    """Composable levers for the unified ``modular`` operating chassis: any segment slot may use
+    ``growth_rate``, ``volume_x_price``, ``volume_x_take_rate``, or ``arr_rollforward``, with
+    either shared or per-segment gross margin and optional payments/credit overlay."""
+    out: list[DriverLever] = []
+    for slot in SLOTS:
+        out.append(
+            DriverLever(f"{slot}_volume", "pct", "up", -1.0, 5.0, "segment_growth", f"{slot}_vol")
+        )
+        out.append(
+            DriverLever(f"{slot}_price", "pct", "up", -0.9, 5.0, "segment_growth", f"{slot}_price")
+        )
+        out.append(
+            DriverLever(
+                f"{slot}_take_rate", "pct", "up", 0.0, 2.0, "take_rate", f"{slot}_take_rate"
+            )
+        )
+        out.append(
+            DriverLever(f"{slot}_churn", "pct", "down", 0.0, 1.0, "core_growth", f"{slot}_arr")
+        )
+        out.append(
+            DriverLever(f"{slot}_expansion", "pct", "up", -1.0, 3.0, "core_growth", f"{slot}_arr")
+        )
+        out.append(
+            DriverLever(
+                f"{slot}_gross_margin", "pct", "up", -1.0, 1.0, "gross_margin", f"{slot}_gm"
+            )
+        )
+    out.append(DriverLever("gross_margin", "pct", "up", -1.0, 1.0, "gross_margin", "shared_gm"))
+    out.extend(_SLEEVE)
+    out.extend(_COSTS)
+    return out
+
+
+def _modular_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
+    """Composable segment revenue + gross profit over the 4 standard revenue primitives."""
+    rows: list[dict[str, Any]] = [{} for _ in range(YEARS)]
+    active_slots: list[str] = []
+    for slot in SLOTS:
+        is_arr = f"{slot}_churn" in lever or f"{slot}_expansion" in lever
+        is_vol = f"{slot}_volume" in lever
+        if not is_arr and not is_vol:
+            continue
+        active_slots.append(slot)
+        if is_arr:
+            arr = f[f"open:{slot}_arr_m"]
+            for k, r in enumerate(rows):
+                y, before = k + 1, arr
+                kept = 1.0 - lever[f"{slot}_churn"][k] + lever[f"{slot}_expansion"][k]
+                arr = arr * kept
+                r[f"{slot}_arr"] = arr
+                earned = yearly(f, "acv_to_revenue", y, 1.0)
+                svc = yearly(f, "services_pct", y, 0.0)
+                r[slot] = earned * (before + arr) / 2.0 * (1.0 + svc)
+        elif f"{slot}_take_rate" in lever:
+            vol = f[f"open:{slot}_volume_m"]
+            for k, r in enumerate(rows):
+                vol = vol * (1.0 + lever[f"{slot}_volume"][k])
+                r[f"{slot}_volume_growth"] = lever[f"{slot}_volume"][k]
+                r["volume"] = r.get("volume", 0.0) + vol
+                r[slot] = vol * lever[f"{slot}_take_rate"][k]
+        elif f"{slot}_price" in lever:
+            units = f[f"open:{slot}_units_m"]
+            price = f[f"open:{slot}_revenue_m"] / units
+            for k, r in enumerate(rows):
+                units = units * (1.0 + lever[f"{slot}_volume"][k])
+                price = price * (1.0 + lever[f"{slot}_price"][k])
+                r[f"{slot}_volume_growth"] = lever[f"{slot}_volume"][k]
+                r["units"] = r.get("units", 0.0) + units
+                r[slot] = units * price
+        else:
+            rev = f[f"open:{slot}_revenue_m"]
+            for k, r in enumerate(rows):
+                rev = rev * (1.0 + lever[f"{slot}_volume"][k])
+                r[f"{slot}_volume_growth"] = lever[f"{slot}_volume"][k]
+                r[slot] = rev
+
+    sleeve = "payment_volume" in lever
+    paid = (f["open:payment_volume_m"] if f.get("overlay") == 1 else 0.0) if sleeve else 0.0
+    book = (f["open:credit_book_m"] if f.get("overlay") == 1 else 0.0) if sleeve else 0.0
+    funded = yearly(f, "credit_funded_share", 1) if sleeve else 0.0
+    per_seg_gm = bool(active_slots) and all(f"{s}_gross_margin" in lever for s in active_slots)
+
+    for k, r in enumerate(rows):
+        y, own = k + 1, _segments_of(r)
+        other = _other(f, y, own)
+        core = own + other
+        if per_seg_gm:
+            gross = sum(r[s] * lever[f"{s}_gross_margin"][k] for s in active_slots)
+            if other and "gross_margin" in lever:
+                gross += other * lever["gross_margin"][k]
+        else:
+            gross = core * lever["gross_margin"][k]
+        revenue = core
+        if sleeve:
+            paid = paid * (1.0 + lever["payment_volume"][k])
+            r["payment_volume_growth"] = lever["payment_volume"][k]
+            fees = paid * lever["payment_take_rate"][k]
+            before, book = book, book * (1.0 + lever["credit_book"][k])
+            r["credit_book"] = book
+            average = (before + book) / 2.0
+            earned = average * lever["credit_yield"][k]
+            was, funded = funded, yearly(f, "credit_funded_share", y)
+            interest = average * funded * yearly(f, "credit_funding_cost", y)
+            r["credit_losses"] = average * lever["credit_losses"][k]
+            r["credit_cash"] = before * (1.0 - was) - book * (1.0 - funded)
+            revenue = core + fees + earned
+            gross = gross + (fees + earned) * lever["sleeve_gross_margin"][k] - interest
+        r["revenue"] = revenue
+        r["gross_profit"] = gross
+    return rows
+
+
 def _channel_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
     """Channels with their own gross margins, and inventory in days of the cost of what is sold."""
     rows = _segment_rows(f, lever, "revenue")
@@ -395,6 +509,26 @@ ARCHETYPES: dict[str, Archetype] = {
         needed_paths=_EVERY_YEAR,
         balances=(_RECEIVABLES, _DEFERRED, _PAYABLES),
         segments=(1, 3),
+        depreciates=True,
+        capital=True,
+    ),
+    "modular": Archetype(
+        levers=tuple(_modular_levers()),
+        opening=_SHEET,
+        lines=_modular_lines,
+        growth=(*_volumes(4), *(f"{s}_expansion" for s in SLOTS), "payment_volume"),
+        paths=(
+            *_SEGMENT_PATHS,
+            "acv_to_revenue",
+            "services_pct",
+            "credit_funded_share",
+            "credit_funding_cost",
+            "credit_allowance_pct",
+        ),
+        needed_paths=_EVERY_YEAR,
+        balances=_BALANCES,
+        segments=(1, 4),
+        overlay_opening=("payment_volume_m", "credit_book_m", "overlay_revenue_m"),
         depreciates=True,
         capital=True,
     ),
