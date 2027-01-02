@@ -36,7 +36,7 @@ import math
 import re
 import sqlite3
 from collections import Counter, defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from html import unescape
 from html.parser import HTMLParser
@@ -1012,20 +1012,30 @@ def replaced_tables(store: KernelStore, document_id: int) -> set[int]:
     }
 
 
-def reread_release(store: KernelStore, document_id: int) -> int:
+def reread_release(
+    store: KernelStore, document_id: int, *, metrics: Collection[str] | None = None
+) -> int:
     """Read a kept release again for lines ``release_lines.json`` or ``tables.parse`` gained
-    after it was extracted. Only metrics the document has no fact for are added, cited to kept
-    passages or newly recognized table passages; nothing kept changes. A read that finds no
-    such fact adds no passage either, so it moves no readout. If a previously kept table
-    passage no longer matches the new parse at its index, nothing is added, unless the document
-    has no fact: no figure rests on the old parse, so the new tables replace it
-    (``replaced_tables``). Returns how many facts were added."""
+    after it was extracted. Only metrics the document has no fact for are added (and when
+    ``metrics`` is given, only those metric keys), cited to kept passages or newly recognized
+    table passages; nothing kept changes. A read that finds no such fact adds no passage either,
+    so it moves no readout. When the document already has facts, stability is enforced per table:
+    facts are emitted only from tables that matched their kept passage at the same index or from
+    brand-new tables (never from a kept table whose text shifted), leaving unrelated matched
+    tables usable. When the document has no fact yet, fresh tables replace the old empty-fact
+    parse (``replaced_tables``). Returns how many facts were added."""
+    wanted = set(metrics) if metrics is not None else None
+    if wanted is not None and not wanted:
+        return 0
     rows = store.documents_by_id([document_id])
     if not rows or rows[0]["kind"] not in RELEASE_KINDS or not rows[0]["sha256"]:
         return 0
     doc = rows[0]
     blob = store.blob(str(doc["sha256"]))
     if not blob.is_file():
+        return 0
+    have = store.document_metric_keys(document_id)
+    if wanted is not None and not (wanted - have):
         return 0
     content = blob.read_bytes()
     issuer_id = int(doc["issuer_id"])
@@ -1048,40 +1058,64 @@ def reread_release(store: KernelStore, document_id: int) -> int:
         for idx, (pid, text) in kept_tables.items()
         if idx in found_by_idx and found_by_idx[idx].text() == text
     }
-    have = store.document_metric_keys(document_id)
-    if have and len(by_table) < len(kept_tables):
-        return 0
-    fresh = [table for table in found if table.index not in by_table]
+    kept_texts = {text for _, text in kept_tables.values()}
+    usable = (
+        [
+            table
+            for table in found
+            if table.index in by_table
+            or (table.index not in kept_tables and table.text() not in kept_texts)
+        ]
+        if have
+        else found
+    )
+    fresh = [table for table in usable if table.index not in by_table]
     # A fresh table has no passage until a fact is found: its rows carry a stand-in id.
-    table_ids = [by_table.get(table.index, -1 - table.index) for table in found]
+    table_ids = [by_table.get(table.index, -1 - table.index) for table in usable]
     ticker, captured_at = store.ticker(issuer_id), str(doc["fetched_at"])
     prose = [(int(row["id"]), str(row["text"])) for row in kept if row["kind"] != "table"]
     read = _release_facts(
-        found, table_ids, prose, doc, ticker, issuer_id, fye_month,
+        usable, table_ids, prose, doc, ticker, issuer_id, fye_month,
         _stored_figures(store, ticker, issuer_id),
     )  # fmt: skip
-    added = [row for row in read if row["metric_key"] not in have]
+    added = [
+        row
+        for row in read
+        if row["metric_key"] not in have and (wanted is None or row["metric_key"] in wanted)
+    ]
+    want_segments = wanted is None or bool(wanted & set(segments.METRICS))
     split: list[dict[str, Any]] = []
-    if fresh or not have:
+    if want_segments and (fresh or not have or wanted is not None):
         split = [
             row
             for row in segments.table_rows(
-                found, table_ids, ticker=ticker, issuer_id=issuer_id,
+                usable, table_ids, ticker=ticker, issuer_id=issuer_id,
                 document_id=document_id, captured_at=captured_at, fye_month=fye_month,
             )
-            if row["metric_key"] not in have
+            if row["metric_key"] not in have and (wanted is None or row["metric_key"] in wanted)
         ]  # fmt: skip
     if not added and not split:
         return 0
-    if fresh:  # the first one names every table this read replaces
-        stale = [pid for idx, (pid, _) in kept_tables.items() if idx not in by_table]
-        ids = {
-            -1 - table.index: _insert_table_passage(store, document_id, table, () if n else stale)
-            for n, table in enumerate(fresh)
+    if fresh:  # when replacing an empty-fact read, the first fresh table names every replaced table
+        cited = {
+            int(row["passage_id"]) for row in (*added, *split) if row.get("passage_id") is not None
         }
-        store.index_passages(document_id, after=max((int(row["id"]) for row in kept), default=0))
-        for row in (*added, *split):
-            row["passage_id"] = ids.get(row["passage_id"], row["passage_id"])
+        to_insert = fresh if not have else [table for table in fresh if (-1 - table.index) in cited]
+        stale = (
+            [] if have else [pid for idx, (pid, _) in kept_tables.items() if idx not in by_table]
+        )
+        if to_insert:
+            ids = {
+                -1 - table.index: _insert_table_passage(
+                    store, document_id, table, () if n else stale
+                )
+                for n, table in enumerate(to_insert)
+            }
+            store.index_passages(
+                document_id, after=max((int(row["id"]) for row in kept), default=0)
+            )
+            for row in (*added, *split):
+                row["passage_id"] = ids.get(row["passage_id"], row["passage_id"])
     if added:
         store.ensure_metrics(
             release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in added})

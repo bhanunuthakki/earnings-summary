@@ -396,7 +396,8 @@ def _command(argv: list[str] | None) -> int:
         "the stored sha256 (--ticker, --limit); deck-notes: read the slide decks on file from "
         "--since not read yet (LLM; --limit, default 3 decks); deck-links: the reported quarters "
         "without a deck and the Google Finance pages to open in the owner's Chrome, or with --links "
-        "the links read there, to download; releases: read kept earnings releases again for release lines added since; "
+        "the links read there, to download; releases: read kept earnings releases from --since "
+        "again for release lines added since (optional --metric filter); "
         "sections: split kept reports from --since again with the current section parser",
     )
     feed.add_argument("--db", type=Path, required=True)
@@ -408,6 +409,11 @@ def _command(argv: list[str] | None) -> int:
     )
     feed.add_argument("--limit", type=int, help="bytes, deck-notes: at most this many documents")
     feed.add_argument("--since", default="2025-01-01", help="first period end or filing date")
+    feed.add_argument(
+        "--metric",
+        action="append",
+        help="releases: only add these metric keys (repeatable)",
+    )
     feed.add_argument("--links", type=Path, help="deck-links: a JSON list (- for stdin), each "
                       '{"ticker", "quarter": "Q3 2026", "label", "url" or null}')  # fmt: skip
     feed.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
@@ -1093,7 +1099,17 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
                 if issuer_id is not None
                 else []
             )
-            out[ticker] = sum(extract.reread_release(store, int(doc["id"])) for doc in kept)
+            if args.since:
+                kept = [
+                    doc
+                    for doc in kept
+                    if max(str(doc["period_end"] or "")[:10], str(doc["filed_at"] or "")[:10])
+                    >= args.since
+                ]
+            metrics = args.metric or None
+            out[ticker] = sum(
+                extract.reread_release(store, int(doc["id"]), metrics=metrics) for doc in kept
+            )
         else:
             issuer_id = store.issuer_id(ticker)
             out[ticker] = (

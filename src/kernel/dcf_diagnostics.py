@@ -401,6 +401,18 @@ def compute(
         else None
     )
 
+    ronic_eff_raw = outputs.get("ronic_effective")
+    ronic_eff = _by_case_round(ronic_eff_raw, 4) if isinstance(ronic_eff_raw, Mapping) else None
+    base_ronic_raw = (
+        cast(Mapping[str, Any], ronic_eff_raw).get("base")
+        if isinstance(ronic_eff_raw, Mapping)
+        else None
+    )
+    base_ronic = (
+        round(float(base_ronic_raw), 4)
+        if isinstance(base_ronic_raw, (int, float)) and not isinstance(base_ronic_raw, bool)
+        else inputs.get("base:ronic", inputs.get("ronic", dcf_terminal.RONIC))
+    )
     terminal_checks: dict[str, Any] = {
         "implied_g": _by_case_round(outputs.get("implied_g"), 4),
         "implied_g_check": outputs.get("implied_g_check"),
@@ -409,9 +421,11 @@ def compute(
         "fade_check": outputs.get("fade_check"),
         "risk_free_rate": inputs.get("risk_free_rate"),
         "long_run_g": inputs.get("long_run_g", dcf_terminal.LONG_RUN_G),
-        "ronic": inputs.get("ronic", dcf_terminal.RONIC),
+        "ronic": base_ronic,
         "cross_check_formula": _CROSS_CHECK_FORMULA,
     }
+    if ronic_eff:
+        terminal_checks["ronic_effective"] = ronic_eff
     if outputs.get("new_capital_return") is not None:
         terminal_checks["new_capital_return"] = _by_case_round(outputs.get("new_capital_return"), 4)
     if outputs.get("early_capital_return") is not None:
@@ -422,6 +436,20 @@ def compute(
         terminal_checks["late_capital_return"] = _by_case_round(
             outputs.get("late_capital_return"), 4
         )
+    late_cap = outputs.get("late_capital_return")
+    bear_late = (
+        cast(Mapping[str, Any], late_cap).get("bear") if isinstance(late_cap, Mapping) else None
+    )
+    base_late = (
+        cast(Mapping[str, Any], late_cap).get("base") if isinstance(late_cap, Mapping) else None
+    )
+    terminal_checks["bear_late_roic_inversion"] = (
+        isinstance(bear_late, (int, float))
+        and not isinstance(bear_late, bool)
+        and isinstance(base_late, (int, float))
+        and not isinstance(base_late, bool)
+        and float(bear_late) > float(base_late) + 0.005
+    )
     if outputs.get("capex_intensity_fade") is not None:
         terminal_checks["capex_intensity_fade"] = _by_case_round(
             outputs.get("capex_intensity_fade"), 4
