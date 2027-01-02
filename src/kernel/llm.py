@@ -1331,9 +1331,13 @@ def record(
     purpose: str,
     prompt: str,
     lane: str | None = None,
+    instruction_sha256: str | None = None,
 ) -> None:
     """Write one ``runs`` row (job ``llm_call``). The prompt is stored as a sha256 only."""
+    from kernel import harness
+
     ok = isinstance(outcome, Completion)
+    sha = instruction_sha256 if instruction_sha256 is not None else harness.instruction_sha(purpose)
     detail: dict[str, Any] = {
         "ticker": ticker,
         "purpose": purpose,
@@ -1347,6 +1351,8 @@ def record(
         "cost_usd": outcome.cost_usd,
         "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
     }
+    if sha is not None:
+        detail["instruction_sha256"] = sha
     if lane is not None:
         detail["lane"] = lane
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
@@ -1381,6 +1387,7 @@ def call(
     spend_budget: SpendBudget | None = None,
     check_protected: bool = True,
     allow_eval_evening: bool = False,
+    instruction_sha256: str | None = None,
 ) -> Completion:
     """Single recorded LLM gateway: enforces PT protected windows, routes subscription or capped
     metered-eval calls, controls cross-family fallback, and writes one ``llm_call`` row.
@@ -1411,7 +1418,15 @@ def call(
                     else CLAUDE_TRANSPORT
                 ),
             )
-            record(store, blocked, ticker=ticker, purpose=purpose, prompt=prompt, lane=lane)
+            record(
+                store,
+                blocked,
+                ticker=ticker,
+                purpose=purpose,
+                prompt=prompt,
+                lane=lane,
+                instruction_sha256=instruction_sha256,
+            )
             raise blocked
 
     def dispatch() -> Completion:
@@ -1446,9 +1461,25 @@ def call(
     try:
         done = dispatch()
     except LLMError as error:
-        record(store, error, ticker=ticker, purpose=purpose, prompt=prompt, lane=lane)
+        record(
+            store,
+            error,
+            ticker=ticker,
+            purpose=purpose,
+            prompt=prompt,
+            lane=lane,
+            instruction_sha256=instruction_sha256,
+        )
         raise
-    record(store, done, ticker=ticker, purpose=purpose, prompt=prompt, lane=lane)
+    record(
+        store,
+        done,
+        ticker=ticker,
+        purpose=purpose,
+        prompt=prompt,
+        lane=lane,
+        instruction_sha256=instruction_sha256,
+    )
     return done
 
 
