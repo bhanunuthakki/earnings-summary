@@ -1475,3 +1475,60 @@ def test_droid_only_models_route_to_factory_and_reject_documents(
         "documents_unsupported",
         llm.FACTORY_TRANSPORT,
     )
+
+
+@pytest.mark.parametrize(
+    "msg",
+    [
+        "RPC error: DEADLINE_EXCEEDED after 60s",
+        "Request timed out waiting for upstream",
+        "HTTP 504 Gateway Timeout",
+    ],
+)
+def test_agy_cli_timeout_classifies_and_falls_back_to_factory_same_model(
+    monkeypatch: pytest.MonkeyPatch, msg: str
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--list-tools" in argv:
+            return subprocess.CompletedProcess(argv, 0, _SAMPLE_DROID_TOOLS, "")
+        calls.append((argv[0], argv[argv.index("--model") + 1]))
+        if argv[0] == "/bin/agy":
+            return subprocess.CompletedProcess(argv, 1, "", msg)
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            json.dumps(
+                {
+                    "is_error": False,
+                    "result": "gemini-via-droid",
+                    "usage": {
+                        "by_model": {"gemini-4-neon": {"input_tokens": 5, "output_tokens": 3}}
+                    },
+                }
+            ),
+            "",
+        )
+
+    monkeypatch.setattr(llm.shutil, "which", _which_all)
+    monkeypatch.setattr(llm.subprocess, "run", run)
+    done = llm.complete(PRIVATE_PROMPT, model=llm.MODEL, fallback=False)
+    assert (done.text, done.model, done.transport, done.fallback_from, done.primary_error) == (
+        "gemini-via-droid",
+        "gemini-4-neon",
+        llm.FACTORY_TRANSPORT,
+        None,
+        f"{llm.AGY_TRANSPORT}:timeout",
+    )
+    assert calls == [("/bin/agy", llm.MODEL), ("/bin/droid", "gemini-4-neon")]
+
+    def droid_timeout(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--list-tools" in argv:
+            return subprocess.CompletedProcess(argv, 0, _SAMPLE_DROID_TOOLS, "")
+        return subprocess.CompletedProcess(argv, 1, "", msg)
+
+    monkeypatch.setattr(llm.subprocess, "run", droid_timeout)
+    with pytest.raises(llm.LLMError) as caught:
+        llm.droid_complete(PRIVATE_PROMPT, model=CLAUDE)
+    assert (caught.value.reason, caught.value.transport) == ("timeout", llm.FACTORY_TRANSPORT)

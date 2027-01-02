@@ -235,6 +235,49 @@ def test_capture_clarity_gate_reject_override_and_batch_grade(store: KernelStore
     assert got2["graded"] == 0 and got2["skipped"] == 3 and calls == []
 
 
+def test_grade_bounded_limit_orders_newest_first_and_skips_empty_notes(
+    store: KernelStore,
+) -> None:
+    d1 = decisions.record(
+        store,
+        ticker="OLD1",
+        action="buy",
+        decided_on="2026-06-01",
+        note="Old thesis; kill if growth < 10%.",
+    )
+    d2 = decisions.record(
+        store,
+        ticker="MID2",
+        action="buy",
+        decided_on="2026-06-02",
+        note="Mid thesis; kill if margin < 20%.",
+    )
+    decisions.from_fills(
+        store, [{"ticker": "EMPTY", "type": "buy", "date": "2026-06-03", "amount": -5000.0}]
+    )
+    d3 = decisions.record(
+        store,
+        ticker="NEW3",
+        action="sell",
+        decided_on="2026-06-04",
+        note="New exit thesis; revisit if NRR > 120%.",
+    )
+    seen: list[str] = []
+
+    def grader(_prompt: str, ticker: str) -> str:
+        seen.append(ticker)
+        return json.dumps(
+            {"scores": {"variant": 1.0, "falsifiability": 1.0, "coherence": 1.0}, "critique": "Ok"}
+        )
+
+    got = decisions.grade(store, grader, limit=2, only_with_notes=True)
+    assert got["graded"] == 2 and seen == ["NEW3", "MID2"]
+    assert store.decisions(ids=[d3])[0]["clarity_score"] == 1.0
+    assert store.decisions(ids=[d2])[0]["clarity_score"] == 1.0
+    assert store.decisions(ids=[d1])[0]["clarity_score"] is None
+    assert store.decisions(status="needs_why")[0]["graded_at"] is None
+
+
 def test_monthly_fill_grouping_and_symmetric_30d_collation(store: KernelStore) -> None:
     # 1. Pre-logged note on Nov 2 matches fills across all of November (calendar-month formula)
     logged = decisions.record(
