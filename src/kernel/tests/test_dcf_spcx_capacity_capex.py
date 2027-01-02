@@ -84,17 +84,18 @@ def spcx_capacity_capex_inputs() -> dict[str, Any]:
         "weight:bear": 0.25,
         "weight:base": 0.50,
         "weight:bull": 0.25,
+        "ronic": 0.35,
         "bear:exit_multiple_y5": 11.0,
-        "base:exit_multiple_y5": 15.5,
+        "base:exit_multiple_y5": 14.5,
         "bull:exit_multiple_y5": 17.5,
         "bear:exit_multiple": 8.5,
-        "base:exit_multiple": 12.5,
+        "base:exit_multiple": 11.5,
         "bull:exit_multiple": 14.0,
     }
     levers: dict[str, list[list[float]]] = {
         "seg_a_volume": [
             [2.80, 0.26, 0.09, 0.05],
-            [3.45, 0.38, 0.14, 0.07],
+            [3.45, 0.42, 0.14, 0.07],
             [4.00, 0.48, 0.18, 0.09],
         ],
         "seg_b_volume": [
