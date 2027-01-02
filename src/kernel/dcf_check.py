@@ -114,16 +114,18 @@ def _scenario_value(scenarios: Mapping[str, Any], case: str) -> float | None:
     return float(entry) if is_number(entry) else None
 
 
-def _note_text(value: Any, named: bool = False) -> Iterator[tuple[str, bool]]:
+def _note_text(
+    value: Any, named: bool = False, *, target_key: str = "strategic_investments_m"
+) -> Iterator[tuple[str, bool]]:
     if isinstance(value, str):
         for sentence in re.split(r"[;\n]|\.\s+", value):
             yield sentence, named
     elif isinstance(value, Mapping):
         for key, child in cast(Mapping[str, Any], value).items():
-            yield from _note_text(child, named or key == "strategic_investments_m")
+            yield from _note_text(child, named or key == target_key, target_key=target_key)
     elif isinstance(value, list):
         for child in cast(list[Any], value):
-            yield from _note_text(child, named)
+            yield from _note_text(child, named, target_key=target_key)
 
 
 def _discloses_strategic(source: Mapping[str, Any], strategic: float, currency: str) -> bool:
@@ -860,15 +862,19 @@ def working_capital_findings(
     return findings
 
 
+def _has_credit_sleeve(engine: str, inputs: Mapping[str, Any]) -> bool:
+    return (
+        engine == "driver:take_rate"
+        and bool(inputs.get("overlay"))
+        and float(inputs.get("open:credit_book_m") or 0.0) > 0
+    )
+
+
 def _check_credit_sleeve(
     engine: str, inputs: Mapping[str, Any], outputs: Mapping[str, Any]
 ) -> list[Finding]:
     """C1 (missing allowance on provisioning credit book), C2 (thin net-loan cover), C3 (negative implied write-offs)."""
-    if (
-        engine != "driver:take_rate"
-        or not inputs.get("overlay")
-        or float(inputs.get("open:credit_book_m") or 0.0) <= 0
-    ):
+    if not _has_credit_sleeve(engine, inputs):
         return []
     from kernel.dcf_archetypes import YEARS, yearly
 
@@ -1285,18 +1291,48 @@ def _check_terminal_pillar(
         if g_t2 is None and is_number(inputs.get("long_run_g")):
             g_t2 = float(inputs["long_run_g"])
         if nopat_10 > 0 and g_t2 is not None and g_t2 > 0.005:
-            if driver_mature:
+            if driver_mature or (engine == "fcff" and gordon and is_number(inputs.get("ronic"))):
                 # Analytical Gordon TV uses RR = g / ronic; verify RR sits in (0, 1).
-                ronic_m = float(inputs.get("ronic", dcf_terminal.RONIC))
-                if ronic_m <= 0.0 or (g_t2 / ronic_m) >= 1.0:
+                eff_t2: Mapping[str, Any] = (
+                    cast(Mapping[str, Any], outputs["ronic_effective"])
+                    if isinstance(outputs.get("ronic_effective"), Mapping)
+                    else {}
+                )
+                ronic_m = (
+                    float(inputs["base:ronic"])
+                    if is_number(inputs.get("base:ronic"))
+                    else (
+                        float(eff_t2["base"])
+                        if is_number(eff_t2.get("base"))
+                        else float(inputs.get("ronic", dcf_terminal.RONIC))
+                    )
+                )
+                g_cell = (
+                    "run:inputs:terminal_growth_g" if engine == "fcff" else "run:inputs:long_run_g"
+                )
+                if ronic_m <= g_t2 or ronic_m <= 0.0 or (g_t2 / ronic_m) >= 1.0:
                     findings.append(
                         Finding(
                             "T2",
                             "block",
-                            ("run:inputs:ronic", "run:inputs:long_run_g"),
+                            ("run:inputs:ronic", g_cell),
                             f"Mature Gordon reinvestment rate g/RONIC ({g_t2:.2%}/{ronic_m:.1%}) must sit in (0%, 100%)",
                         )
                     )
+                if driver_mature:
+                    for c_rk in ("bear", "bull"):
+                        ck = f"{c_rk}:ronic"
+                        if is_number(inputs.get(ck)):
+                            cr = float(inputs[ck])
+                            if cr <= g_t2 or cr <= 0.0 or (g_t2 / cr) >= 1.0:
+                                findings.append(
+                                    Finding(
+                                        "T2",
+                                        "block",
+                                        (f"run:inputs:{ck}", g_cell),
+                                        f"{c_rk.capitalize()} Gordon reinvestment rate g/RONIC ({g_t2:.2%}/{cr:.1%}) must sit in (0%, 100%)",
+                                    )
+                                )
             else:
                 reinv_10 = nopat_10 - fcf_10
                 rr_10 = reinv_10 / nopat_10
@@ -1384,26 +1420,65 @@ def _check_terminal_pillar(
                     )
                 )
 
-    # T4: RONIC bounds & return consistency
+    # T4: RONIC bounds & return consistency (supports optional per-case bear/base/bull:ronic
+    # and dcf_drivers auto-capped outputs["ronic_effective"])
     raw_ronic = inputs.get("ronic")
     ronic: float | None = (
         float(raw_ronic)
         if is_number(raw_ronic)
         else (dcf_terminal.RONIC if engine in dcf_drivers.ENGINES else None)
     )
-    if ronic is not None:
-        if ronic <= 0.0 or ronic > 1.0:
-            findings.append(
-                Finding(
-                    "T4",
-                    "block",
-                    ("run:inputs:ronic",),
-                    f"Assumed RONIC {ronic:.1%} is outside (0%, 100%]",
+    eff_map: Mapping[str, Any] = (
+        cast(Mapping[str, Any], outputs["ronic_effective"])
+        if isinstance(outputs.get("ronic_effective"), Mapping)
+        else {}
+    )
+    high_bar_t4 = max(0.60, 5.0 * (wacc or 0.0))
+    for case_rk in ("bear:ronic", "base:ronic", "bull:ronic"):
+        if is_number(inputs.get(case_rk)):
+            cv = float(inputs[case_rk])
+            if cv <= 0.0 or cv > 1.0:
+                findings.append(
+                    Finding(
+                        "T4",
+                        "block",
+                        (f"run:inputs:{case_rk}",),
+                        f"Assumed {case_rk} {cv:.1%} is outside (0%, 100%]",
+                    )
                 )
-            )
+            elif case_rk != "base:ronic" and cv > high_bar_t4:
+                findings.append(
+                    Finding(
+                        "T4",
+                        "escalate",
+                        (f"run:inputs:{case_rk}",),
+                        f"Assumed {case_rk} {cv:.1%} exceeds max(60%, 5x WACC={5.0 * (wacc or 0.0):.1%})",
+                    )
+                )
+    base_ronic: float | None = (
+        float(inputs["base:ronic"])
+        if is_number(inputs.get("base:ronic"))
+        else (float(eff_map["base"]) if is_number(eff_map.get("base")) else ronic)
+    )
+    bear_ronic: float | None = (
+        float(inputs["bear:ronic"])
+        if is_number(inputs.get("bear:ronic"))
+        else (float(eff_map["bear"]) if is_number(eff_map.get("bear")) else base_ronic)
+    )
+    if base_ronic is not None:
+        if base_ronic <= 0.0 or base_ronic > 1.0:
+            if "base:ronic" not in inputs:
+                findings.append(
+                    Finding(
+                        "T4",
+                        "block",
+                        ("run:inputs:ronic",),
+                        f"Assumed RONIC {base_ronic:.1%} is outside (0%, 100%]",
+                    )
+                )
         else:
-            high_bar = max(0.60, 5.0 * (wacc or 0.0))
-            if ronic > high_bar:
+            high_bar = high_bar_t4
+            if base_ronic > high_bar:
                 # Capitalize R&D proxy (+3x R&D) for R&D-heavy asset-light firms before escalating
                 rd_exempt = False
                 if rows and y10 is not None:
@@ -1425,7 +1500,7 @@ def _check_terminal_pillar(
                             "T4",
                             "escalate",
                             ("run:inputs:ronic",),
-                            f"Assumed RONIC {ronic:.1%} exceeds max(60%, 5x WACC={5.0 * (wacc or 0.0):.1%})",
+                            f"Assumed RONIC {base_ronic:.1%} exceeds max(60%, 5x WACC={5.0 * (wacc or 0.0):.1%})",
                         )
                     )
             ncr = outputs.get("new_capital_return")
@@ -1440,31 +1515,36 @@ def _check_terminal_pillar(
             elif is_number(ncr):
                 base_inc = float(ncr)
             if base_inc is not None and wacc is not None:
-                if base_inc < wacc and ronic > max(wacc + 0.05, 2.0 * max(base_inc, 0.0)):
+                if base_inc < wacc and base_ronic > max(wacc + 0.05, 2.0 * max(base_inc, 0.0)):
                     findings.append(
                         Finding(
                             "T4",
                             "block",
                             ("run:inputs:ronic", "run:outputs:new_capital_return"),
                             f"Base incremental ROIC {base_inc:.1%} is below WACC {wacc:.1%} "
-                            f"while RONIC assumes {ronic:.1%}",
+                            f"while RONIC assumes {base_ronic:.1%}",
                         )
                     )
-                elif (ronic - base_inc) > 0.15 and base_inc > 0 and ronic > 1.5 * base_inc:
+                elif (
+                    (base_ronic - base_inc) > 0.15 and base_inc > 0 and base_ronic > 1.5 * base_inc
+                ):
                     findings.append(
                         Finding(
                             "T4",
                             "escalate",
                             ("run:inputs:ronic", "run:outputs:new_capital_return"),
-                            f"Assumed RONIC {ronic:.1%} exceeds realized base incremental ROIC "
+                            f"Assumed RONIC {base_ronic:.1%} exceeds realized base incremental ROIC "
                             f"{base_inc:.1%} by > 15pp and > 1.5x",
                         )
                     )
             if (
                 bear_inc is not None
+                and bear_ronic is not None
+                and bear_ronic > 0.0
+                and bear_ronic <= 1.0
                 and wacc is not None
                 and bear_inc < wacc
-                and ronic > max(wacc + 0.05, 2.0 * max(bear_inc, 0.0))
+                and bear_ronic > max(wacc + 0.05, 2.0 * max(bear_inc, 0.0))
             ):
                 # Shared scalar RONIC with healthy base inc_ROIC >= WACC -> escalate (not block)
                 shared_scalar_ok = (
@@ -1476,7 +1556,7 @@ def _check_terminal_pillar(
                         "escalate" if shared_scalar_ok else "block",
                         ("run:inputs:ronic", "run:outputs:new_capital_return"),
                         f"Bear incremental ROIC {bear_inc:.1%} is below WACC {wacc:.1%} "
-                        f"while shared RONIC assumes {ronic:.1%}",
+                        f"while {'shared ' if 'bear:ronic' not in inputs else ''}RONIC assumes {bear_ronic:.1%}",
                     )
                 )
 
@@ -1569,6 +1649,27 @@ def _check_terminal_pillar(
                             addr,
                             f"{case.capitalize()} implied perpetual growth {float(ig):.2%} "
                             f"exceeds Year-10 revenue growth {float(g10):.2%} by +{diff * 100:.1f}pp",
+                        )
+                    )
+            elif case == "bear" and engine in dcf_drivers.ENGINES and ig is None:
+                # When Bear RONIC is auto-capped at WACC (no implied_g root), guard Bear exit
+                # multiple against fade_high so absurd Bear multiples cannot silently clear T6.
+                addr = (f"run:exit:{case}:10",)
+                fh_bear = cast(Mapping[str, Any], outputs.get("fade_high") or {}).get("bear")
+                bm = exit10.get("exit_multiple")
+                if (
+                    is_number(fh_bear)
+                    and float(fh_bear) > 0
+                    and is_number(bm)
+                    and float(bm) > 1.25 * float(fh_bear)
+                ):
+                    findings.append(
+                        Finding(
+                            "T6",
+                            "escalate",
+                            addr,
+                            f"Bear exit multiple ({float(bm):.1f}x) exceeds 1.25x zero-NPV "
+                            f"fade ceiling ({float(fh_bear):.1f}x) while Bear RONIC <= WACC",
                         )
                     )
         if _is_mature(inputs) and len(rows) >= 2 and float(rows[-2].get("revenue") or 0.0) > 0:
@@ -1966,15 +2067,26 @@ def _check_discount_pillar(
             )
         cod = inputs.get("cost_of_debt")
         debt = float(inputs.get("total_debt_m") or 0.0)
-        if is_number(cod) and debt > 0 and float(cod) < rf - 0.005 - 1e-9:
-            findings.append(
-                Finding(
-                    "D1",
-                    "escalate",
-                    ("run:inputs:cost_of_debt",),
-                    f"Pre-tax cost of debt {float(cod):.2%} is > 50bp below risk-free rate {rf:.2%}",
+        if is_number(cod) and debt > 0:
+            cod_f = float(cod)
+            if (rep_ccy == "USD" or local_10y is not None) and cod_f < rf - 0.005 - 1e-9:
+                findings.append(
+                    Finding(
+                        "D1",
+                        "escalate",
+                        ("run:inputs:cost_of_debt",),
+                        f"Pre-tax cost of debt {cod_f:.2%} is > 50bp below risk-free rate {rf:.2%}",
+                    )
                 )
-            )
+            elif rep_ccy != "USD" and local_10y is None and cod_f <= 0.005:
+                findings.append(
+                    Finding(
+                        "D1",
+                        "escalate",
+                        ("run:inputs:cost_of_debt",),
+                        f"Pre-tax cost of debt {cod_f:.2%} is implausibly low (<= 0.50%) on positive debt",
+                    )
+                )
 
     # D2: Firm vs. Equity discount matching
     wacc = float(outputs["wacc"]) if is_number(outputs.get("wacc")) else None
@@ -2279,11 +2391,161 @@ def _has_primary_cite(source: Mapping[str, Any], key: str) -> bool:
     for text, named in _note_text(
         [
             source.get("note"),
-            *(ap.get(k) for k in ("prose", "reasoning", "narrative", "why", "records")),
-        ]
+            *(
+                ap.get(k)
+                for k in ("prose", "reasoning", "narrative", "why", "records", "review_reasons")
+            ),
+        ],
+        target_key=key,
     ):
-        if (named or _STRATEGIC.search(text)) and _PRIMARY_CITE.search(text):
+        if (
+            named or (key == "strategic_investments_m" and _STRATEGIC.search(text))
+        ) and _PRIMARY_CITE.search(text):
             return True
+    return False
+
+
+_SHARE_CITE_TERMS = re.compile(r"\b(?:shares?|diluted|outstanding|class\s+[ab])\b", re.I)
+
+
+def _shares_to_millions(val: float, unit: str) -> float:
+    u = unit.lower().strip()
+    if u in {"shares_b", "billions", "billion", "b", "bn"}:
+        return val * 1_000.0
+    if u in {"shares_m", "millions", "million", "m", "mn"} or u.endswith("_m"):
+        return val
+    if u in {"shares_k", "thousands", "thousand", "k"} or u.endswith("_k"):
+        return val / 1_000.0
+    return val / 1e6 if abs(val) > 1e5 else val
+
+
+def _is_loss_making_high_sbc(store: KernelStore, ticker: str, rep_ccy: str, as_of: str) -> bool:
+    """Whether the issuer's latest admitted recent period (FY or interim, never mixing Q3 and 9M)
+    has negative GAAP net income with SBC exceeding 2% of revenue (anti-dilution trap)."""
+    try:
+        as_of_d = dt.date.fromisoformat(as_of[:10])
+    except ValueError:
+        return False
+    rows = [
+        f
+        for f in facts.get(
+            store,
+            ticker,
+            ["fin:net_income", "fin:stock_based_compensation", "fin:revenue"],
+            as_of=as_of,
+        ).facts
+        if f.dims == "{}"
+        and f.value is not None
+        and f.period_end <= as_of
+        and (not f.currency or f.currency.upper() == rep_ccy)
+    ]
+    by_period: dict[tuple[str, str], dict[str, float]] = {}
+    for f in rows:
+        pt = str(f.period_type or "")
+        if pt not in {"FY", "9M", "6M", "H1", "H2"} and not pt.startswith("Q"):
+            continue
+        try:
+            age = (as_of_d - dt.date.fromisoformat(f.period_end[:10])).days
+        except ValueError:
+            continue
+        if age < 0 or age > 550:
+            continue
+        by_period.setdefault((f.period_end, pt), {})[f.metric_key] = dcf_history.scale_millions(f)
+    complete = [
+        (end, pt, d)
+        for (end, pt), d in by_period.items()
+        if "fin:net_income" in d
+        and "fin:stock_based_compensation" in d
+        and d.get("fin:revenue", 0.0) > 0
+    ]
+    if not complete:
+        return False
+    rank = {"FY": 4, "9M": 3, "6M": 2, "H2": 2, "H1": 2}
+    _, _, latest = max(complete, key=lambda item: (item[0], rank.get(item[1], 1)))
+    return (
+        latest["fin:net_income"] < 0
+        and abs(latest["fin:stock_based_compensation"]) / latest["fin:revenue"] > 0.02
+    )
+
+
+def _has_verified_share_cite(
+    store: KernelStore,
+    ticker: str,
+    source: Mapping[str, Any],
+    dil_val: float,
+    filed_end: str | None,
+    as_of: str,
+    *,
+    allow_passage: bool = True,
+) -> bool:
+    """Whether ``diluted_shares_m`` carries a verified, recent, share-specific ``[p:id]``
+    cover-page/footnote cite or a recent admitted matching ``[f:id]`` share-count fact cite
+    within 5% of ``dil_val``."""
+    issuer_id = store.issuer_id(ticker)
+    if issuer_id is None:
+        return False
+    texts: list[str] = []
+    for bucket in (
+        cast(Mapping[str, Any], source.get("from_facts") or {}),
+        cast(Mapping[str, Any], source.get("refreshed") or {}),
+        cast(Mapping[str, Any], source.get("reasons") or {}),
+    ):
+        raw = bucket.get("diluted_shares_m")
+        if isinstance(raw, str):
+            texts.append(raw)
+    for entry in cast(list[dict[str, Any]], source.get("overrides") or []):
+        if str(entry.get("key") or "") == "diluted_shares_m":
+            texts.append(str(entry.get("reason") or ""))
+    joined = " ".join(texts)
+    if not joined:
+        return False
+    ref_day = (filed_end or as_of)[:10]
+    if allow_passage:
+        pids = [int(m) for m in re.findall(r"\[p:(\d+)\]", joined)]
+        valid_pids: set[int] = store.issuer_passage_ids(issuer_id, pids) if pids else set()
+        if valid_pids:
+            passages = store.passages(ids=sorted(valid_pids))
+            doc_ids = sorted(
+                {int(p["document_id"]) for p in passages if p["document_id"] is not None}
+            )
+            docs = {int(d["id"]): d for d in store.documents_by_id(doc_ids)} if doc_ids else {}
+            for p in passages:
+                if not _SHARE_CITE_TERMS.search(str(p["text"] or "")):
+                    continue
+                doc = docs.get(int(p["document_id"])) if p["document_id"] is not None else None
+                d_end = str(doc["period_end"] or "")[:10] if doc is not None else ""
+                if d_end and ref_day:
+                    with contextlib.suppress(ValueError):
+                        if (
+                            abs(
+                                (dt.date.fromisoformat(ref_day) - dt.date.fromisoformat(d_end)).days
+                            )
+                            > 365
+                        ):
+                            continue
+                return True
+    fids = [int(m) for m in re.findall(r"\[f:(\d+)\]", joined)]
+    if fids:
+        for row in store.resolution_rows(fids):
+            if (
+                row["issuer_id"] is None
+                or int(row["issuer_id"]) != issuer_id
+                or str(row["status"] or "") != "admitted"
+                or row["value"] is None
+                or "share" not in str(row["metric_key"] or "").lower()
+            ):
+                continue
+            r_end = str(row["period_end"] or "")[:10]
+            if not r_end:
+                continue
+            try:
+                if abs((dt.date.fromisoformat(ref_day) - dt.date.fromisoformat(r_end)).days) > 180:
+                    continue
+            except ValueError:
+                continue
+            r_m = _shares_to_millions(float(row["value"]), str(row["unit"] or ""))
+            if dil_val > 0 and abs(r_m / dil_val - 1.0) <= 0.05:
+                return True
     return False
 
 
@@ -2376,7 +2638,7 @@ def _check_capital_pillar(
         and is_number(filed_debt)
         and float(filed_debt) > 0
         and not _has_documented_override(source, "total_debt_m")
-        and not (inputs.get("overlay") and float(inputs.get("open:credit_book_m") or 0.0) > 0)
+        and not _has_credit_sleeve(engine, inputs)
     ):
         model_debt = float(inputs["total_debt_m"])
         shortfall = float(filed_debt) - model_debt
@@ -2448,21 +2710,51 @@ def _check_capital_pillar(
                     )
                 )
 
-    # K4 (store part): cash_m > 105% of filing cash + ST investments
+    # K4 (store part): cash_m > 105% of total liquid cash ceiling
+    # (max(cash_and_st_inv, cash + st_inv) + marketable_securities_non_current, without
+    # double-counting a non-current marketable security cited to strategic_investments_m)
     filed_cash = bridge.get("cash_m")
+    liq_ceiling = (
+        bridge.get("liquid_cash_m") if is_number(bridge.get("liquid_cash_m")) else filed_cash
+    )
+    mkt_nc = float(bridge.get("marketable_securities_nc_m") or 0.0)
+    if strategic > 0 and mkt_nc > 0 and is_number(liq_ceiling):
+        mkt_cites = (
+            cast(Mapping[str, Any], bridge.get("cites") or {}).get("marketable_securities_nc_m")
+            or ()
+        )
+        strat_refs = " ".join(
+            [
+                *(
+                    str(
+                        cast(Mapping[str, Any], source.get(b) or {}).get("strategic_investments_m")
+                        or ""
+                    )
+                    for b in ("from_facts", "refreshed", "reasons")
+                ),
+                *(
+                    str(entry.get("reason") or "")
+                    for entry in cast(list[dict[str, Any]], source.get("overrides") or [])
+                    if str(entry.get("key") or "") == "strategic_investments_m"
+                ),
+            ]
+        )
+        if any(str(c) in strat_refs for c in mkt_cites):
+            liq_ceiling = max(float(filed_cash or 0.0), float(liq_ceiling) - mkt_nc)
     if (
         is_number(inputs.get("cash_m"))
-        and is_number(filed_cash)
-        and float(filed_cash) > 0
+        and is_number(liq_ceiling)
+        and float(liq_ceiling) > 0
         and not _has_documented_override(source, "cash_m")
-        and float(inputs["cash_m"]) > 1.05 * float(filed_cash)
+        and float(inputs["cash_m"]) > 1.05 * float(liq_ceiling)
     ):
         findings.append(
             Finding(
                 "K4",
                 "escalate",
                 ("run:inputs:cash_m",),
-                f"cash_m ({float(inputs['cash_m']):,.1f}m) exceeds 105% of filing cash & ST investments ({float(filed_cash):,.1f}m)",
+                f"cash_m ({float(inputs['cash_m']):,.1f}m) exceeds 105% of filing liquid cash & "
+                f"marketable securities ({float(liq_ceiling):,.1f}m)",
             )
         )
 
@@ -2519,24 +2811,51 @@ def _check_capital_pillar(
         and not _has_documented_override(source, "diluted_shares_m")
     ):
         drift = abs(float(diluted) / float(filed_sh) - 1.0)
-        if drift > 0.25:
-            findings.append(
-                Finding(
-                    "K3",
-                    "block",
-                    ("run:inputs:diluted_shares_m",),
-                    f"diluted_shares_m ({float(diluted):,.2f}m) diverges {drift:.1%} (> 25%) from latest filing ({float(filed_sh):,.2f}m)",
-                )
+        upward = float(diluted) > float(filed_sh)
+        if drift > 0.05:
+            loss_antidilute = upward and _is_loss_making_high_sbc(store, ticker, rep_ccy, as_of)
+            cited_shares = upward and _has_verified_share_cite(
+                store,
+                ticker,
+                source,
+                float(diluted),
+                str(bridge.get("period_end")) if bridge.get("period_end") else None,
+                as_of,
+                allow_passage=(drift <= 0.25),
             )
-        elif drift > 0.05:
-            findings.append(
-                Finding(
-                    "K3",
-                    "escalate",
-                    ("run:inputs:diluted_shares_m",),
-                    f"diluted_shares_m ({float(diluted):,.2f}m) drifts {drift:.1%} from latest filing ({float(filed_sh):,.2f}m)",
+            if upward and drift <= 0.30 and (loss_antidilute or cited_shares):
+                why = (
+                    "GAAP loss anti-dilution trap (net income < 0, SBC > 2%)"
+                    if loss_antidilute
+                    else "verified primary cover-page/share-count cite"
                 )
-            )
+                findings.append(
+                    Finding(
+                        "K3",
+                        "flag",
+                        ("run:inputs:diluted_shares_m",),
+                        f"diluted_shares_m ({float(diluted):,.2f}m) exceeds filing "
+                        f"({float(filed_sh):,.2f}m) by {drift:.1%} ({why})",
+                    )
+                )
+            elif drift > 0.25:
+                findings.append(
+                    Finding(
+                        "K3",
+                        "block",
+                        ("run:inputs:diluted_shares_m",),
+                        f"diluted_shares_m ({float(diluted):,.2f}m) diverges {drift:.1%} (> 25%) from latest filing ({float(filed_sh):,.2f}m)",
+                    )
+                )
+            else:
+                findings.append(
+                    Finding(
+                        "K3",
+                        "escalate",
+                        ("run:inputs:diluted_shares_m",),
+                        f"diluted_shares_m ({float(diluted):,.2f}m) drifts {drift:.1%} from latest filing ({float(filed_sh):,.2f}m)",
+                    )
+                )
 
     # K5: Minority interest & preferred stock
     if ev > 0:
@@ -3037,6 +3356,13 @@ def _check_near_term_pillar(
         )
         for in_key, metric_key, use_abs in ytd_checks:
             if not is_number(inputs.get(in_key)):
+                continue
+            if (
+                in_key == "ytd:operating_cash_flow_m"
+                and _has_credit_sleeve(engine, inputs)
+                and is_number(inputs.get(dcf_drivers.CREDIT_CASH))
+            ):
+                # Credit-sleeve issuers separate credit-book funding out of OCF (checked by C1-C4).
                 continue
             mf = [
                 f

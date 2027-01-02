@@ -58,6 +58,7 @@ from kernel.dcf_terminal import (
 
 PREFIX = "driver:"
 CASES = ("bear", "base", "bull")
+CASE_RONIC_KEYS = frozenset(f"{c}:ronic" for c in CASES)
 OPENING_GAP = 0.01  # how far the opening parts of revenue may be from the whole
 SHARE_FLOOR = 0.5  # buybacks stop when this part of today's shares is left
 CREDIT_CASH = "ytd:credit_cash_m"  # the cash of a credit book in the reported part of year 1
@@ -393,16 +394,19 @@ def between_anchors(engine: str, key: str) -> bool:
 
 def optional_lever(engine: str, key: str) -> bool:
     """Whether an input is an optional driver lever (such as ``exit_multiple_y5``, which an
-    ``fcff`` run holds bare) or optional overlay credit-allowance / credit-stub input
+    ``fcff`` run holds bare, or per-case ``bear:ronic``/``base:ronic``/``bull:ronic``) or
+    optional overlay credit-allowance / credit-stub input
     (``open:credit_allowance_m``, ``credit_allowance_pct``, ``credit_allowance_pct:1..10``,
     ``ytd:credit_provision_addback_m``) a run may add or drop."""
+    if engine.startswith(PREFIX) and key in CASE_RONIC_KEYS:
+        return True
     if engine == f"{PREFIX}take_rate" and (
         key in ("open:credit_allowance_m", "credit_allowance_pct", CREDIT_PROVISION_ADDBACK)
         or key in ALLOWANCE_YEAR_KEYS
     ):
         return True
     if engine == "fcff":
-        return key == "exit_multiple_y5"
+        return key in ("exit_multiple_y5", "ronic")
     lever = lever_of(engine, key)
     if lever is None or lever.part != EXIT_Y5:
         return False
@@ -467,6 +471,9 @@ def _check(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
         raise ValueError(f"unknown company_class {stated!r}; one of {', '.join(CLASSES)}")
     if stated == "financial":
         raise ValueError("a financial company needs a financial engine, not a driver model")
+    for rk in CASE_RONIC_KEYS:
+        if rk in f and not (0.0 < f[rk] <= 1.0):
+            raise ValueError(f"{rk} must sit in (0, 1]")
     if f["overlay"] not in (0, 1):
         raise ValueError("overlay is a switch: 0 or 1")
     for key in ("open:overlay_acv_m", *(f"open:{k}" for k in kind.overlay_opening)):
@@ -651,6 +658,21 @@ def _over(part: float, whole: float) -> float | None:
     return part / whole if whole > 0 else None
 
 
+def _effective_ronic(f: Numbers, case: str, wacc: float, inc_roic: float | None = None) -> float:
+    """Per-case terminal RONIC: honors explicit ``<case>:ronic``, else falls back to
+    ``base:ronic`` or scalar ``ronic``. For ``bear`` without an explicit ``bear:ronic``,
+    auto-caps terminal RONIC at ``min(ronic, max(wacc, bear_inc_roic))`` when Bear's 10Y
+    incremental ROIC sits below WACC so heavy-CapEx bear cases never inherit an inflated
+    Base terminal return assumption."""
+    explicit = f.get(f"{case}:ronic")
+    if explicit is not None:
+        return float(explicit)
+    base_ronic = float(f.get("base:ronic", f.get("ronic", RONIC)))
+    if case == "bear" and inc_roic is not None and inc_roic < wacc:
+        return min(base_ronic, wacc)
+    return base_ronic
+
+
 def _capital_check(f: Numbers, rows: list[dict[str, Any]]) -> dict[str, Any]:
     """What the forecast's investment earns: the yearly return on operating capital, and the
     profit added for each unit of capital added, against the return the terminal value assumes
@@ -722,7 +744,13 @@ def flows_to_come(engine: str, i: Mapping[str, Any], case: str = "base") -> list
 
 
 def _valued(
-    f: Numbers, rows: list[dict[str, Any]], multiple: float, wacc: float, mature: bool
+    f: Numbers,
+    rows: list[dict[str, Any]],
+    multiple: float,
+    wacc: float,
+    mature: bool,
+    *,
+    ronic_override: float | None = None,
 ) -> dict[str, Any]:
     """A case's value from its flows and a terminal value: the exit multiple of EBITDA after
     stock compensation, or for a mature company Gordon growth with reinvestment. The other
@@ -731,7 +759,8 @@ def _valued(
     present = sum(v / (1 + wacc) ** t for v, t in zip(_flows(f, rows), years, strict=True))
     nopat = last["profit"] * (1 - f["long_run_tax_rate"])
     exit_tv = last["ebitda"] * multiple
-    g, ronic = f.get("long_run_g", LONG_RUN_G), f.get("ronic", RONIC)
+    g = f.get("long_run_g", LONG_RUN_G)
+    ronic = ronic_override if ronic_override is not None else f.get("ronic", RONIC)
     gordon_tv = gordon_value(nopat, g, wacc, ronic)
     if mature:
         if gordon_tv is None:
@@ -771,6 +800,8 @@ def _terminal_checks(
     multiple: float,
     wacc: float,
     capital_check: str | None = None,
+    *,
+    ronic_override: float | None = None,
 ) -> dict[str, Any]:
     """What the case's exit multiple assumes (``dcf_terminal``), against the Treasury yield and
     the range a fade supports. Never an input to the value. When the case's own forecast return
@@ -778,7 +809,8 @@ def _terminal_checks(
     terminal test can clear as OK."""
     last, prior = rows[-1], rows[-2]
     nopat, metric = got["terminal_nopat_m"], last["ebitda"]
-    g, ronic = f.get("long_run_g", LONG_RUN_G), f.get("ronic", RONIC)
+    g = f.get("long_run_g", LONG_RUN_G)
+    ronic = ronic_override if ronic_override is not None else f.get("ronic", RONIC)
     treasury, years = f["risk_free_rate"], f.get("fade_years", float(FADE_YEARS))
     implied = implied_growth(metric * multiple, nopat, wacc, ronic)
     growth = last["revenue"] / prior["revenue"] - 1
@@ -870,7 +902,12 @@ def value(engine: str, i: Mapping[str, Any]) -> float:
     f = _check(i, kind)
     rows = _statement(f, kind, "base")
     wacc = driver_wacc(f)
-    return float(_valued(f, rows, f["base:exit_multiple"], wacc, _mature(i))["value_per_share"])
+    base_ronic = _effective_ronic(f, "base", wacc)
+    return float(
+        _valued(f, rows, f["base:exit_multiple"], wacc, _mature(i), ronic_override=base_ronic)[
+            "value_per_share"
+        ]
+    )
 
 
 def _min_implied_writeoffs(f: Numbers, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -918,10 +955,24 @@ def _run(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
 
     def case(name: str) -> None:
         rows, multiple = _statement(f, kind, name), f[f"{name}:exit_multiple"]
-        got = _valued(f, rows, multiple, wacc, mature)
         cap = _capital_check(f, rows) if kind.capital else {}
-        checks = _terminal_checks(f, rows, got, multiple, wacc, cap.get("new_capital_check"))
-        got |= checks | _owners(f, rows, name) | cap
+        ronic_eff = _effective_ronic(f, name, wacc, cap.get("new_capital_return"))
+        if kind.capital:
+            cap_val = cap.get("new_capital_return")
+            cap["new_capital_check"] = (
+                "UNAVAILABLE" if cap_val is None else ("REVIEW" if cap_val < ronic_eff else "OK")
+            )
+        got = _valued(f, rows, multiple, wacc, mature, ronic_override=ronic_eff)
+        checks = _terminal_checks(
+            f,
+            rows,
+            got,
+            multiple,
+            wacc,
+            cap.get("new_capital_check"),
+            ronic_override=ronic_eff,
+        )
+        got |= checks | _owners(f, rows, name) | cap | {"ronic_effective": ronic_eff}
         done[name] = got | {"rows": rows}
 
     for name in ("base", "bear", "bull"):
@@ -931,10 +982,14 @@ def _run(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
         "value_per_share": base["value_per_share"],
         "wacc": wacc,
         "cost_of_equity": cost_of_equity(f),
+        "ronic_effective": {c: done[c]["ronic_effective"] for c in CASES},
     }
     whole = ("equity_value_m", "operating_value_m", "pv_flows_m", "pv_terminal_m", "terminal_share")
     out |= {k: base[k] for k in whole}
-    out["exit"] = {c: dcf_exit.paid_out(f, done[c]["rows"], c, float(wacc)) for c in CASES}
+    out["exit"] = {
+        c: dcf_exit.paid_out(f, done[c]["rows"], c, float(wacc), ronic=done[c]["ronic_effective"])
+        for c in CASES
+    }
     if base["rows"] and "credit_allowance" in base["rows"][0]:
         per_case = {
             c: got for c in CASES if (got := _min_implied_writeoffs(f, done[c]["rows"])) is not None

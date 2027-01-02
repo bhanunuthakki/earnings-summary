@@ -411,14 +411,14 @@ def test_review_mode_two_pass_diagnostics_non_monotonic_and_save(tmp_path: Path)
         "negative_cash_floor": "Revolving credit covers peak capex.",
     }
     prompts: list[str] = []
-    replies = [json.dumps(p1), json.dumps(p2)]
+    replies = [json.dumps(p1), json.dumps(p2), json.dumps(p2)]
 
     def fake(prompt: str) -> llm.Completion:
         prompts.append(prompt)
         return llm.Completion(text=replies.pop(0), model="gemini-4-neon-high")
 
     got = dcf_assume.propose(store, "NOW", on=kit.ON, complete=fake, review=True)
-    assert len(prompts) == 2
+    assert len(prompts) == 3  # Pass 1, Pass 2, and post-Pass-2 gate repair (X3 escalate)
     assert '"price":' not in prompts[0]  # Pass 1 is blind to live price
     assert "non_monotonic_levers" in prompts[1] and "non_monotonic_lever" in prompts[1]
     assert "base_min_cash" in prompts[1] and "largest_judgments_per_share" in prompts[1]
@@ -521,7 +521,10 @@ def test_review_mode_hides_owner_price_preserves_carried_reasons_and_blocks_unex
         ENGINE,
         MODELS["NOW"] | {"price": 123.45},
         source={
-            "reasons": {"ytd:operating_cash_flow_m": "Q3 10-Q CFO line."},
+            "reasons": {
+                "ytd:operating_cash_flow_m": "Q3 10-Q CFO line.",
+                "cash_yield": "Treasury ladder yield.",
+            },
             "overrides": [{"key": "price", "to": 123.45, "reason": "Owner test price 123.45"}],
         },
     )
@@ -550,7 +553,7 @@ def test_review_mode_hides_owner_price_preserves_carried_reasons_and_blocks_unex
         "class_check": "Growth class reflects durable expansion.",
     }
     prompts: list[str] = []
-    replies = [json.dumps(p1), json.dumps(p2)]
+    replies = [json.dumps(p1), json.dumps(p2), json.dumps(p2)]
 
     def fake(prompt: str) -> llm.Completion:
         prompts.append(prompt)
@@ -562,10 +565,13 @@ def test_review_mode_hides_owner_price_preserves_carried_reasons_and_blocks_unex
     # Top-level prompt_sha256 matches Pass 2 (same pass as out["model"])
     assert got["prompt_sha256"] == got["audit"]["passes"]["pass2"]["prompt_sha256"]
     assert got["model"] == got["audit"]["passes"]["pass2"]["model"]
-    # P0 #3: carried source.reasons survive save alongside synced reasons
+    # P0 #3: carried source.reasons survive save alongside synced reasons (stale YTD CFO is auto-refreshed)
     row = dcf_assume.save(store, "NOW", got, on=kit.ON)
     saved_reasons: dict[str, Any] = json.loads(row["detail_json"])["source"].get("reasons") or {}
-    assert saved_reasons.get("ytd:operating_cash_flow_m") == "Q3 10-Q CFO line."
+    assert str(saved_reasons.get("ytd:operating_cash_flow_m") or "").startswith(
+        "Refreshed from admitted 3Q YTD filing facts ("
+    )
+    assert saved_reasons.get("cash_yield") == "Treasury ladder yield."
     # P1 #6: save() blocks if open review_flags lack explanations
     bad_prop: dict[str, Any] = {
         **got,
@@ -624,7 +630,7 @@ def test_review_mode_propagates_top_level_price_cite_and_interpolates_stale_non_
             "class_check": "Growth class.",
         },
     }
-    replies = [json.dumps(p1), json.dumps(p2)]
+    replies = [json.dumps(p1), json.dumps(p2), json.dumps(p2)]
     got = dcf_assume.propose(
         store,
         "NOW",
@@ -1313,8 +1319,8 @@ def test_the_repair_restores_a_cut_guidance_range(tmp_path: Path) -> None:
     }
     whole = f"Capex guidance is $130 billion to $145 billion {cite}."
     fixed = {"prose": {"narrative": whole}, "review_reasons": {"implied_g": whole}}
-    got, prompts = _review(store, first, second, fixed)
-    repair = prompts[2]
+    got, prompts = _review(store, first, second, second, fixed)
+    repair = next(p for p in prompts if "<repair_input>" in p)
     assert (
         "guidance_range_truncated" in repair
         and "state both ends: $130.0 billion to $145.0" in repair
@@ -1330,12 +1336,12 @@ def test_reconcile_does_not_adopt_text_that_cuts_a_guidance_range(tmp_path: Path
     second = _answer("NOW", revenue, bear__expansion=[0.22, 0.18, 0.14, 0.08])
     second |= {"revision_reason": "Smoothed the bear expansion path.", "review_reasons": {}}
     cut = {"narrative": f"Capex guidance is $130 billion {cite}.", "review_reasons": _EXPLAINED}
-    got, prompts = _review(store, first, second, cut)
-    assert "<facts_summary>" in prompts[2]
+    got, prompts = _review(store, first, second, second, cut)
+    assert "<facts_summary>" in next(p for p in prompts if "<facts_summary>" in p)
     assert got["audit"]["passes"]["pass2_reconcile"]["status"] == "rejected"
     assert got["prose"]["narrative"] == second["narrative"] and got["withheld"] == {}
     good = {"narrative": f"Capex guidance is $130-145B {cite}.", "review_reasons": _EXPLAINED}
-    again, _ = _review(store, first, second, good)
+    again, _ = _review(store, first, second, second, good)
     assert again["audit"]["passes"]["pass2_reconcile"]["status"] == "applied"
     assert again["record_issues"] == []
 
@@ -1354,7 +1360,11 @@ def test_context_and_review_diagnostics_expose_strategic_investments_and_ytd_cfo
     cfo = next(line for line in asked.splitlines() if line.startswith("YTD CFO GAP"))
     assert "model 310m vs summed reported quarterly CFO 252m" in cfo
     assert cfo.count("[f:") == 3
-    assert got["diagnostics"]["balance_evidence"][1] == cfo
+    # Shift-Left Wave 2 auto-refreshes stale ytd:operating_cash_flow_m from 310 -> 252
+    assert float(got["synced_changes"]["ytd:operating_cash_flow_m"]) == pytest.approx(252.0)
+    assert not any(
+        line.startswith("YTD CFO GAP") for line in got["diagnostics"]["balance_evidence"]
+    )
     for value, show in ((289.8, False), (289.81, True)):
         text = dcf_assume.context(
             store,
@@ -1371,6 +1381,7 @@ def test_context_and_review_diagnostics_expose_strategic_investments_and_ytd_cfo
         store,
         answer := _answer("NOW", _cite(store, "NOW")),
         answer | {"review_reasons": _EXPLAINED},
+        answer | {"review_reasons": _EXPLAINED},
     )
     assert "strategic_investments_m: 123.125m\n" in prompts[0]
     assert "of base model equity value" not in prompts[0] and "per traded share" not in prompts[0]
@@ -1386,7 +1397,7 @@ def test_pass_2_resolves_or_discloses_what_the_checks_would_flag(tmp_path: Path)
     first = _answer("NOW", _cite(store, "NOW"), **flat, base__expansion=[0.21, 0.19, 0.15, 0.11])
     told = f"The value includes strategic investments of $2,434 million [s:{base['id']}]."
     second = first | {"reasoning": told, "review_reasons": _EXPLAINED}
-    got, prompts = _review(store, first, second)
+    got, prompts = _review(store, first, second, second)
     asked = prompts[1].partition("<pass1_proposal>")[0]
     assert "W8: Strategic investments add 2,434m USD" in asked
     assert "[BLOCK] T6: Bear implied perpetual growth" in asked
@@ -1399,7 +1410,12 @@ def test_pass_2_resolves_or_discloses_what_the_checks_would_flag(tmp_path: Path)
     assert "W8" not in flags and "W6" in flags
 
     # a draft that already discloses the amount is not asked to do so again
-    _, prompts = _review(store, second, second | {"narrative": "Renewals carry the case."})
+    _, prompts = _review(
+        store,
+        second,
+        second | {"narrative": "Renewals carry the case."},
+        second | {"narrative": "Renewals carry the case."},
+    )
     assert "W8:" not in prompts[1].partition("<pass1_proposal>")[0]
 
 

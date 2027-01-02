@@ -386,6 +386,157 @@ def _close_value(actual: float, expected: float) -> bool:
     return abs(actual - expected) <= _PROVENANCE_VALUE_TOL * abs(expected)
 
 
+_STRATEGIC_NOTE_RE = re.compile(r"\b(?:strategic[\s_-]+investments?|equity[\s_-]+stakes?)\b", re.I)
+_STRATEGIC_METRIC_KEYS = frozenset(
+    {
+        "fin:strategic_investments",
+        "fin:long_term_investments",
+        "fin:equity_method_investments",
+        "fin:marketable_securities_non_current",
+    }
+)
+_PROVENANCE_MAX_ANCESTOR_HOPS = 10
+_EDITABLE_GATE_IDS = frozenset(
+    {
+        "T1",
+        "T2",
+        "T3",
+        "T4",
+        "T5",
+        "T6",
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6",
+        "K2",
+        "K6",
+        "N1",
+        "N2",
+        "N3",
+        "N4",
+        "X1",
+        "X2",
+        "X3",
+        "X4",
+    }
+)
+
+
+def _verify_primary_cites(
+    store: KernelStore,
+    issuer_id: int | None,
+    raw: str,
+    *,
+    allowed_metrics: frozenset[str] | None = None,
+) -> str | None:
+    """Return deduplicated admitted ``[f:id]`` / ``[p:id]`` cites from ``raw`` that resolve in
+    ``store`` for ``issuer_id``."""
+    cites = list(dict.fromkeys(_PRIMARY_CITE_RE.findall(raw)))
+    if not cites or issuer_id is None:
+        return None
+    pids = [int(c[3:-1]) for c in cites if c.startswith("[p:")]
+    fids = [int(c[3:-1]) for c in cites if c.startswith("[f:")]
+    valid_p: set[int] = store.issuer_passage_ids(issuer_id, pids) if pids else set()
+    valid_f: set[int] = (
+        {
+            int(r["id"])
+            for r in store.resolution_rows(fids)
+            if r["issuer_id"] is not None
+            and int(r["issuer_id"]) == issuer_id
+            and str(r["status"] or "") == "admitted"
+            and (allowed_metrics is None or str(r["metric_key"] or "") in allowed_metrics)
+        }
+        if fids
+        else set()
+    )
+    kept = [
+        c
+        for c in cites
+        if (c.startswith("[p:") and int(c[3:-1]) in valid_p)
+        or (c.startswith("[f:") and int(c[3:-1]) in valid_f)
+    ]
+    return " ".join(kept) if kept else None
+
+
+def _scan_source_cites(
+    store: KernelStore,
+    issuer_id: int | None,
+    src: Mapping[str, Any],
+    keys: set[str],
+) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for bucket in (
+        cast(Mapping[str, Any], src.get("from_facts") or {}),
+        cast(Mapping[str, Any], src.get("refreshed") or {}),
+        cast(Mapping[str, Any], src.get("reasons") or {}),
+    ):
+        for key in keys:
+            if key in found:
+                continue
+            raw = bucket.get(key) or (
+                bucket.get("open:overlay_acv_m") if key == "overlay_acv_m" else None
+            )
+            if isinstance(raw, str) and (verified := _verify_primary_cites(store, issuer_id, raw)):
+                found[key] = verified
+    for entry in cast(list[dict[str, Any]], src.get("overrides") or []):
+        k = str(entry.get("key") or "")
+        k_norm = "overlay_acv_m" if k == "open:overlay_acv_m" else k
+        if (
+            k_norm in keys
+            and k_norm not in found
+            and (
+                verified := _verify_primary_cites(store, issuer_id, str(entry.get("reason") or ""))
+            )
+        ):
+            found[k_norm] = verified
+    if "strategic_investments_m" in keys and "strategic_investments_m" not in found:
+        ap = cast(Mapping[str, Any], src.get("assumption_pass") or {})
+        texts: list[str] = []
+        for field_name in ("prose", "why", "records", "review_reasons", "narrative", "reasoning"):
+            val = ap.get(field_name)
+            if isinstance(val, str):
+                texts.append(val)
+            elif isinstance(val, Mapping):
+                for child in cast(Mapping[str, Any], val).values():
+                    if isinstance(child, str):
+                        texts.append(child)
+                    elif isinstance(child, Mapping):
+                        texts.extend(
+                            str(sub)
+                            for sub in cast(Mapping[str, Any], child).values()
+                            if isinstance(sub, str)
+                        )
+            elif isinstance(val, list):
+                for item in cast(list[object], val):
+                    if isinstance(item, str):
+                        texts.append(item)
+                    elif isinstance(item, Mapping):
+                        texts.extend(
+                            str(sub)
+                            for sub in cast(Mapping[str, Any], item).values()
+                            if isinstance(sub, str)
+                        )
+        if isinstance(src.get("note"), str):
+            texts.append(str(src["note"]))
+        for blob in texts:
+            for sentence in re.split(r"[;\n]|\.\s+", blob):
+                if _STRATEGIC_NOTE_RE.search(sentence) and (
+                    verified := _verify_primary_cites(
+                        store,
+                        issuer_id,
+                        sentence,
+                        allowed_metrics=_STRATEGIC_METRIC_KEYS,
+                    )
+                ):
+                    found["strategic_investments_m"] = verified
+                    break
+            if "strategic_investments_m" in found:
+                break
+    return found
+
+
 def resolve_carried_provenance(
     store: KernelStore,
     ticker: str,
@@ -397,40 +548,80 @@ def resolve_carried_provenance(
     (``strategic_investments_m``, ``total_debt_m``, ``cash_m``, ``diluted_shares_m``,
     ``overlay_acv_m``) instead of citing ``[s:prior_run_id]``.
 
-    Only auto-attaches a primary fact ``[f:id]`` matching the issuer, reporting currency, recent
-    filing window (~18 months), and within 10% of the carried value; never attaches unverified
-    keyword-search passages so unverified carried numbers remain visible to ``K4``.
+    Preserves verified ``[p:id]`` / ``[f:id]`` cites across carried runs (including
+    ``assumption_pass`` and ancestor ``from_run`` chains while the carried value is unchanged
+    and the passage/fact still resolves in ``store``). Only auto-attaches a primary fact
+    ``[f:id]`` matching the issuer, reporting currency, recent filing window (~18 months), and
+    within 10% of the carried value; never attaches unverified keyword-search passages so
+    unverified carried numbers remain visible to ``K4``.
     """
     src = source or {}
-    found: dict[str, str] = {}
-    for bucket in (
-        cast(Mapping[str, Any], src.get("from_facts") or {}),
-        cast(Mapping[str, Any], src.get("refreshed") or {}),
-        cast(Mapping[str, Any], src.get("reasons") or {}),
-    ):
-        for key in _CARRIED_BALANCE_KEYS:
-            if key in found:
-                continue
-            raw = bucket.get(key) or (
-                bucket.get("open:overlay_acv_m") if key == "overlay_acv_m" else None
-            )
-            if isinstance(raw, str) and (cites := _PRIMARY_CITE_RE.findall(raw)):
-                found[key] = " ".join(dict.fromkeys(cites))
-    for entry in cast(list[dict[str, Any]], src.get("overrides") or []):
-        k = str(entry.get("key") or "")
-        k_norm = "overlay_acv_m" if k == "open:overlay_acv_m" else k
-        if (
-            k_norm in _CARRIED_BALANCE_KEYS
-            and k_norm not in found
-            and (cites := _PRIMARY_CITE_RE.findall(str(entry.get("reason") or "")))
-        ):
-            found[k_norm] = " ".join(dict.fromkeys(cites))
-
+    issuer_id = store.issuer_id(ticker)
     present = {
         k
         for k in _CARRIED_BALANCE_KEYS
         if k in inputs or (k == "overlay_acv_m" and "open:overlay_acv_m" in inputs)
     }
+    found = _scan_source_cites(store, issuer_id, src, present)
+
+    # Walk ancestor runs / inputs_from when value is unchanged so [p:id] footnote provenance
+    # survives price refreshes, owner edits, and re-runs.
+    still_missing = present - set(found)
+    if still_missing:
+        seen_ids: set[int] = set()
+        cursor_src: Mapping[str, Any] = src
+        for _ in range(_PROVENANCE_MAX_ANCESTOR_HOPS):
+            if not still_missing:
+                break
+            next_src: Mapping[str, Any] | None = None
+            match = _SERIES_ONLY_CITE_RE.search(str(cursor_src.get("from_run") or ""))
+            if match:
+                rid = int(match.group(0)[3:-1])
+                if rid not in seen_ids:
+                    seen_ids.add(rid)
+                    anc_rows = store.series_by_id([rid])
+                    if anc_rows and issuers.kernel_ticker(
+                        str(anc_rows[0]["ticker"])
+                    ) == issuers.kernel_ticker(ticker):
+                        anc_detail = cast(
+                            dict[str, Any], json.loads(anc_rows[0]["detail_json"] or "{}")
+                        )
+                        anc_inputs = cast(Mapping[str, Any], anc_detail.get("inputs") or {})
+                        eligible: set[str] = set()
+                        changed: set[str] = set()
+                        for k in still_missing:
+                            in_k = (
+                                "open:overlay_acv_m"
+                                if k == "overlay_acv_m" and k not in inputs
+                                else k
+                            )
+                            cur_v = _number(inputs.get(in_k))
+                            anc_v = _number(anc_inputs.get(in_k))
+                            if (
+                                cur_v is not None
+                                and anc_v is not None
+                                and math.isclose(cur_v, anc_v, rel_tol=1e-6, abs_tol=1e-6)
+                            ):
+                                eligible.add(k)
+                            else:
+                                changed.add(k)
+                        anc_src = cast(Mapping[str, Any], anc_detail.get("source") or {})
+                        if eligible:
+                            found |= _scan_source_cites(store, issuer_id, anc_src, eligible)
+                        still_missing -= changed | set(found)
+                        next_src = anc_src
+            if (
+                next_src is None
+                and cursor_src.get("kind") == "price_refresh"
+                and isinstance(cursor_src.get("inputs_from"), Mapping)
+            ):
+                next_src = cast(Mapping[str, Any], cursor_src["inputs_from"])
+                found |= _scan_source_cites(store, issuer_id, next_src, still_missing)
+                still_missing -= set(found)
+            if next_src is None:
+                break
+            cursor_src = next_src
+
     missing = present - set(found)
     if not missing:
         return found
@@ -842,6 +1033,13 @@ def _balance_evidence(
         model = _number(inputs.get("ytd:operating_cash_flow_m"))
     if model is None:
         return lines
+    credit_sleeve = (
+        bool(inputs.get("overlay"))
+        and float(_number(inputs.get("open:credit_book_m")) or 0.0) > 0
+        and _number(inputs.get(dcf_drivers.CREDIT_CASH)) is not None
+    )
+    if credit_sleeve:
+        return lines
     cutoff = (
         dt.date.fromordinal(int(inputs["balance_date"])).isoformat()
         if inputs.get("balance_date")
@@ -1150,6 +1348,149 @@ def _own_historical_multiples(
     return lines
 
 
+def refresh_ytd_changes(
+    store: KernelStore,
+    ticker: str,
+    engine: str,
+    inputs: Mapping[str, Any],
+    held_owner: Collection[str],
+    on: str,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Auto-refresh stale ``ytd:*`` inputs directly from admitted YTD filing facts (skipping
+    owner-overridden keys and skipping raw GAAP OCF equality on credit-sleeve issuers)."""
+    raw_q = _number(inputs.get("ytd:quarters"))
+    raw_fye = _number(inputs.get("fiscal_year_end"))
+    if raw_q is None or raw_fye is None or round(raw_q) not in (1, 2, 3):
+        return {}, {}
+    ytd_q = round(raw_q)
+    rep_ccy = issuers.currency(ticker).upper()
+    credit_sleeve = (
+        engine == "driver:take_rate"
+        and bool(inputs.get("overlay"))
+        and float(inputs.get("open:credit_book_m") or 0.0) > 0
+        and _number(inputs.get(dcf_drivers.CREDIT_CASH)) is not None
+    )
+    first_end = dt.date.fromordinal(int(raw_fye))
+    periods = dcf_history.spans(first_end)
+    this_yr = {q: periods[dcf_history.THIS_YEAR + q] for q in range(ytd_q)}
+    bal_ord = _number(inputs.get("balance_date"))
+    cutoff_d = (
+        dt.date.fromordinal(int(bal_ord)) + dt.timedelta(days=10)
+        if bal_ord is not None
+        else dt.date.fromisoformat(on[:10])
+    )
+    cutoff = min(cutoff_d.isoformat(), on)
+    ytd_specs = (
+        ("ytd:revenue_m", "fin:revenue", False),
+        ("ytd:operating_cash_flow_m", "fin:net_cash_from_operating", False),
+        ("ytd:capex_m", "fin:capital_expenditure", True),
+        ("ytd:sbc_m", "fin:stock_based_compensation", True),
+    )
+    changes: dict[str, str] = {}
+    reasons: dict[str, str] = {}
+    for in_key, metric_key, use_abs in ytd_specs:
+        if in_key in held_owner or in_key not in inputs:
+            continue
+        if in_key == "ytd:operating_cash_flow_m" and credit_sleeve:
+            continue
+        cur_val = _number(inputs.get(in_key))
+        if cur_val is None:
+            continue
+        mf = [
+            f
+            for f in facts.get(store, ticker, [metric_key], as_of=on).facts
+            if f.dims == "{}"
+            and f.value is not None
+            and f.period_end <= cutoff
+            and (not f.currency or f.currency.upper() == rep_ccy)
+        ]
+        held = dcf_history.facts_by_column(mf, this_yr, balance=False)
+        if len(held) != ytd_q:
+            continue
+        rep_tot = sum(
+            abs(dcf_history.scale_millions(held[q]))
+            if use_abs
+            else dcf_history.scale_millions(held[q])
+            for q in range(ytd_q)
+        )
+        if abs(cur_val - rep_tot) > 0.01 * max(abs(rep_tot), 1.0):
+            cites = " ".join(held[q].cite for q in range(ytd_q))
+            changes[in_key] = repr(round(rep_tot, 3))
+            reasons[in_key] = f"Refreshed from admitted {ytd_q}Q YTD filing facts ({cites})."
+    return changes, reasons
+
+
+def _enforce_fcff_perpetuity_floor(
+    changes: dict[str, str],
+    inputs: Mapping[str, Any],
+    held_owner: Collection[str] = (),
+) -> None:
+    """Enforce ``terminal_capex_da >= 1.05`` and KVD reinvestment floor (implied RONIC <= 60%)
+    when proposing ``fcff`` Perpetuity with terminal growth above 0.5%."""
+    if "terminal_capex_da" in held_owner:
+        return
+    method = str(changes.get("terminal_method", inputs.get("terminal_method") or ""))
+    if method != "Perpetuity":
+        return
+    g_raw = (
+        float(changes["terminal_growth_g"])
+        if "terminal_growth_g" in changes
+        else _number(inputs.get("terminal_growth_g"))
+    )
+    if g_raw is None or g_raw <= 0.005:
+        return
+    cur_tcd = (
+        float(changes["terminal_capex_da"])
+        if "terminal_capex_da" in changes
+        else _number(inputs.get("terminal_capex_da"))
+    )
+    floor = 1.05
+    # When ronic is explicitly set on fcff Perpetuity, KVD TV enforces RR = g / ronic analytically.
+    if _number(inputs.get("ronic")) is None:
+        da_ratio = _number(inputs.get("da_ratio"))
+        term_margin = (
+            float(changes["terminal_op_margin"])
+            if "terminal_op_margin" in changes
+            else _number(inputs.get("terminal_op_margin"))
+        )
+        tax = (
+            float(changes["tax_rate"]) if "tax_rate" in changes else _number(inputs.get("tax_rate"))
+        )
+        if (
+            da_ratio is not None
+            and da_ratio > 0
+            and term_margin is not None
+            and term_margin > 0
+            and tax is not None
+        ):
+            term_sbc = (
+                0.0
+                if inputs.get("margin_basis") == "gaap"
+                else float(_number(inputs.get("terminal_sbc_pct")) or 0.0)
+            )
+            ebit_post = term_margin - term_sbc
+            nopat_pct = ebit_post * (1.0 - tax)
+            if nopat_pct > 0:
+                nwc_raw = _number(inputs.get("nwc_pct"))
+                nwc_pct = dcf.NWC_PCT if nwc_raw is None else float(nwc_raw)
+                seg_terms: list[float] = []
+                for s in dcf.segments(inputs):
+                    tk = f"seg:{s}:term"
+                    sv = float(changes[tk]) if tk in changes else _number(inputs.get(tk))
+                    if sv is not None:
+                        seg_terms.append(sv)
+                g_nwc = min(seg_terms) if seg_terms else g_raw
+                min_reinv_pct = (g_raw * nopat_pct) / 0.60
+                nwc_reinv_pct = (g_nwc / (1.0 + g_nwc)) * nwc_pct if g_nwc > -0.99 else 0.0
+                needed_tcd = 1.0 + max(0.0, (min_reinv_pct - nwc_reinv_pct) / da_ratio)
+                floor = min(
+                    BOUNDS["terminal_capex_da"][1],
+                    max(floor, math.ceil(needed_tcd * 10_000) / 10_000),
+                )
+    if cur_tcd is None or cur_tcd < floor - 1e-9:
+        changes["terminal_capex_da"] = repr(floor)
+
+
 def _stub_fraction(inputs: Mapping[str, Any]) -> float | None:
     """Remaining un-reported fraction of Year 1 when ``ytd:quarters`` is 1, 2, or 3."""
     raw = _number(inputs.get("ytd:quarters"))
@@ -1411,7 +1752,10 @@ def prompt(ticker: str, text: str, names: list[str], *, gaap: bool = False) -> s
 the ex-SBC operating margin below, never from GAAP operating income over revenue. The model \
 subtracts stock compensation itself, from each year's cash flow and from the terminal EBIT and \
 EBITDA, so a GAAP margin would charge it twice. Converge capex toward maintenance (capex/D&A near \
-1.0x) by the terminal year."""
+1.0x) by the terminal year; under "Perpetuity" with positive growth, keep terminal_capex_da >= 1.05 \
+so reinvestment obeys g = RR * RONIC. If strategic_investments_m appears in <evidence>, cite its \
+footnote [p:ID] or filing [f:ID] directly alongside "strategic investments" and the dollar amount \
+(never invent a cite ID)."""
     if gaap:
         basis += """ This run stores its margins as GAAP: code takes the run's stock compensation \
 rates away from the two margins you return, and the model then subtracts no more. So the JSON \
@@ -1492,7 +1836,8 @@ def driver_prompt(ticker: str, text: str, engine: str, spec: dcf_drivers.Spec) -
 charges stock compensation once, through the lever "sbc". The gross margin and operating cost \
 levers are before {own}: do not put it in them as well. Never add it back to \
 operating income, to cash flow or to the terminal EBITDA. The exit multiple applies to EBITDA after \
-stock compensation.{_build(spec)}"""
+stock compensation. If strategic_investments_m appears in <evidence>, cite its footnote [p:ID] or \
+filing [f:ID] directly alongside "strategic investments" and the dollar amount (never invent a cite ID).{_build(spec)}"""
     record = _RECORD % (keys[0], "FY2025 figure [f:ID] over revenue [f:ID].")
     shape = f"""Give each lever for bear, base and bull. A list holds the values of forecast years \
 {years}; the model draws a straight line between them. Rates are decimals. Use null for a value \
@@ -1767,7 +2112,13 @@ def _terminal_fields(method: str) -> list[str]:
     )
 
 
-def _read_fcff(got: Mapping[str, Any], inputs: Mapping[str, Any], year1: float) -> _Read:
+def _read_fcff(
+    got: Mapping[str, Any],
+    inputs: Mapping[str, Any],
+    year1: float,
+    *,
+    held_owner: Collection[str] = (),
+) -> _Read:
     out = _Read()
     segs = cast(dict[str, dict[str, object]], got.get("segments") or {})
     for s in dcf.segments(inputs):
@@ -1805,6 +2156,7 @@ def _read_fcff(got: Mapping[str, Any], inputs: Mapping[str, Any], year1: float) 
             out.unproposed.append(key)
         else:
             out.refused[key] = got.get(name, _ABSENT)
+    _enforce_fcff_perpetuity_floor(out.changes, inputs, held_owner=held_owner)
     return out
 
 
@@ -2596,6 +2948,9 @@ def propose(
     synced_changes: dict[str, str] = {}
     sync_reasons: dict[str, str] = {}
     sync_price_cite: str | None = None
+    ytd_changes, ytd_reasons = refresh_ytd_changes(store, ticker, engine, inputs, held_owner, on)
+    synced_changes |= ytd_changes
+    sync_reasons |= ytd_reasons
     if review:
         if "price" not in held_owner:
             sync_price, sync_price_cite, price_reason = _quote_for_sync(
@@ -2631,7 +2986,12 @@ def propose(
         dict[str, Any],
     ]:
         if spec is None:
-            rd = _read_fcff(candidate, inputs, float(detail["outputs"]["rows"][0]["revenue"]))
+            rd = _read_fcff(
+                candidate,
+                inputs,
+                float(detail["outputs"]["rows"][0]["revenue"]),
+                held_owner=held_owner,
+            )
         else:
             rd = _read_drivers(candidate, engine, spec, inputs=inputs, held_owner=held_owner)
         moved = {k: v for k, v in rd.changes.items() if str(inputs.get(k)) != v}
@@ -2751,6 +3111,172 @@ def propose(
                 "passes": pass_provenance,
             }
             if preview and "error" not in valued:
+                # Deterministic post-Pass-2 gate repair: 1-shot retry if actionable BLOCK/ESCALATE
+                # findings (e.g. T2/T3/T6/R4/X3/X4/N2 Q4 spread) survived Pass 2.
+                def _post_preview_flags(
+                    cand_got: Mapping[str, Any],
+                    cand_preview: Mapping[str, Any],
+                    cand_changes: Mapping[str, str],
+                    cand_checks: Mapping[str, Any],
+                ) -> list[dcf_check.Finding]:
+                    cand_inputs = cast(dict[str, Any], cand_preview["inputs"])
+                    cand_prov = resolve_carried_provenance(store, ticker, cand_inputs, source, on)
+                    cand_ff = {**cast(dict[str, Any], source.get("from_facts") or {}), **cand_prov}
+                    cand_src = {
+                        **cand_checks,
+                        **({"from_facts": cand_ff} if cand_ff else {}),
+                        "reasons": sync_reasons
+                        | dcf.reasons_kept(
+                            source, {**synced_changes, **cand_changes}, fresh_pass=True
+                        ),
+                        "assumption_pass": {
+                            "prose": {k: cand_got.get(k) for k in PROSE},
+                            "records": cand_got.get("assumption_records"),
+                            "review_reasons": cand_got.get("review_reasons"),
+                        },
+                    }
+                    return [
+                        f
+                        for f in dcf_check.preview_flags(
+                            ticker,
+                            engine,
+                            {**cand_preview, "source": cand_src},
+                            quote_currency=quote_ccy,
+                        )
+                        if f.severity in ("block", "escalate")
+                        and f.id in _EDITABLE_GATE_IDS
+                        and (f.id != "N2" or "spread" in f.words or "stub" in f.words)
+                    ]
+
+                post_flags = _post_preview_flags(got2, preview, changes, checks)
+                if post_flags:
+                    before_score = (
+                        sum(1 for f in post_flags if f.severity == "block"),
+                        sum(1 for f in post_flags if f.severity == "escalate"),
+                    )
+                    repair_prompt = (
+                        f"Your Pass 2 DCF proposal for {ticker} still triggers the corporate-finance "
+                        "checks below. Fix ONLY the levers needed to clear every BLOCK (mandatory) "
+                        "and ESCALATE finding without altering unrelated levers or solving backward "
+                        "to market price. Update revision_reason to explain your fix.\n\n"
+                        + "".join(
+                            f"- [{f.severity.upper()}] {f.id}: {f.words}.\n" for f in post_flags
+                        )
+                        + f"\n<pass2_proposal>\n{json.dumps(got2, indent=1)}\n</pass2_proposal>\n\n"
+                        "Return ONLY one JSON object with the exact same keys as Pass 2."
+                    )
+                    fix_out = _ask(
+                        store,
+                        ticker,
+                        f"{PURPOSE}_gate_repair",
+                        repair_prompt,
+                        complete,
+                        record_calls=record_calls,
+                    )
+                    fix_status = "error"
+                    after_score = before_score
+                    if not isinstance(fix_out, llm.LLMError):
+                        got3: dict[str, Any] = {}
+                        p3: dict[str, Any] = {}
+                        v3: dict[str, Any] = {"error": "parse_error"}
+                        r3 = read
+                        c3 = changes
+                        cf3 = conflicts
+                        is3 = issues
+                        ck3 = checks
+                        try:
+                            got3 = _parse(fix_out.text)
+                            r3, c3, cf3, is3, p3, v3, ck3 = _evaluate(got3)
+                        except dcf.DcfError:
+                            p3, v3 = {}, {"error": "parse_error"}
+                        if p3 and "error" not in v3:
+                            cand_flags = _post_preview_flags(got3, p3, c3, ck3)
+                            after_score = (
+                                sum(1 for f in cand_flags if f.severity == "block"),
+                                sum(1 for f in cand_flags if f.severity == "escalate"),
+                            )
+                            # Require strictly fewer (blocks, escalates) and zero quality regressions
+                            _, _, base_wh, _, _, base_pi, base_ti = _gate_text(
+                                store,
+                                ticker,
+                                got2,
+                                inputs,
+                                changes,
+                                preview,
+                                spec,
+                                review_flags,
+                                on,
+                                is_review=True,
+                                revised_levers=revised_keys,
+                                issuer_id=issuer_id,
+                                guidance=evidence.guidance,
+                            )
+                            cand_rev = sorted(
+                                k
+                                for k in set(before_changes) | set(c3)
+                                if before_changes.get(k) != c3.get(k)
+                            )
+                            _, _, cand_wh, _, _, cand_pi, cand_ti = _gate_text(
+                                store,
+                                ticker,
+                                got3,
+                                inputs,
+                                c3,
+                                p3,
+                                spec,
+                                review_flags,
+                                on,
+                                is_review=True,
+                                revised_levers=cand_rev,
+                                issuer_id=issuer_id,
+                                guidance=evidence.guidance,
+                            )
+                            no_regress = (
+                                len(is3) <= len(issues)
+                                and len(r3.refused) <= len(read.refused)
+                                and len(cf3) <= len(conflicts)
+                                and not _introduces(
+                                    (base_wh, base_pi + base_ti), (cand_wh, cand_pi + cand_ti)
+                                )
+                            )
+                            if after_score < before_score and no_regress:
+                                got2 = got3
+                                read, changes, conflicts, issues, preview, valued, checks = (
+                                    r3,
+                                    c3,
+                                    cf3,
+                                    list(is3),
+                                    p3,
+                                    v3,
+                                    ck3,
+                                )
+                                revised_keys = cand_rev
+                                if revised_keys and not before_flags:
+                                    issues.append(
+                                        f"Pass 2 revised levers {revised_keys} without any open consistency flag"
+                                    )
+                                audit["after_preview"] = valued
+                                audit["revised_levers"] = revised_keys
+                                fix_status = "applied"
+                            else:
+                                fix_status = "rejected"
+                        else:
+                            fix_status = "rejected"
+                        pass_provenance["pass2_gate_repair"] = {
+                            "model": fix_out.model,
+                            "status": fix_status,
+                            "before_blocks": str(before_score[0]),
+                            "before_escalates": str(before_score[1]),
+                            "after_blocks": str(after_score[0]),
+                            "after_escalates": str(after_score[1]),
+                            "prompt_sha256": hashlib.sha256(repair_prompt.encode()).hexdigest(),
+                        }
+                    else:
+                        pass_provenance["pass2_gate_repair"] = {
+                            "model": fix_out.model,
+                            "status": fix_status,
+                            "prompt_sha256": hashlib.sha256(repair_prompt.encode()).hexdigest(),
+                        }
                 if revised_keys:
                     diagnostics, review_flags, _ = _diagnose()
                     if _needs_prose_reconcile(got2, before_valued, valued, review_flags):
@@ -3197,9 +3723,18 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
         note |= {"owner_conflicts": conflicts} if conflicts else {}
         edit_note: dict[str, Any] = {"assumption_pass": note}
         carried_prov = resolve_carried_provenance(store, ticker, base_inputs, base_source, on)
-        if carried_prov:
-            existing_ff = cast(dict[str, str], dict(base_source.get("from_facts") or {}))
-            edit_note["from_facts"] = existing_ff | carried_prov
+        existing_ff = cast(dict[str, str], dict(base_source.get("from_facts") or {}))
+        # Drop dead or cross-issuer cites for carried balance keys before merging verified provenance.
+        issuer_id_save = store.issuer_id(ticker)
+        clean_ff = {
+            k: v
+            for k, v in existing_ff.items()
+            if k not in _CARRIED_BALANCE_KEYS
+            or _verify_primary_cites(store, issuer_id_save, str(v)) is not None
+        }
+        merged_ff = clean_ff | carried_prov
+        if merged_ff:
+            edit_note["from_facts"] = merged_ff
         # Drop stale run-specific prose missing_facts carried from superseded runs (keep structural keys)
         old_missing = base_source.get("missing_facts")
         if isinstance(old_missing, dict):
