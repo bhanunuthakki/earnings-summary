@@ -207,9 +207,9 @@ def test_gate_requires_the_code_verdict_and_one_table_row(store: KernelStore) ->
     # A sentence may cite the threshold alone, once the verdict is stated somewhere.
     assert reasons("Watch Q4 growth against the threshold [t:r].") == ["verdict_not_stated: met"]
     assert reasons("The rule [t:r] is met. Watch Q4 growth against the threshold [t:r].") == []
-    assert reasons(f"It was 5 [p:{passage}].") == ["table_cell_ambiguous"]
-    assert reasons(f"Revenue was 5 [p:{passage}].") == []
-    assert reasons(f"Revenue was 6 [p:{passage}].") == ["figure_not_in_cited_source"]
+    assert reasons(f"It was $5 [p:{passage}].") == ["table_cell_ambiguous"]
+    assert reasons(f"Revenue was $5 [p:{passage}].") == []
+    assert reasons(f"Revenue was $6 [p:{passage}].") == ["figure_not_in_cited_source"]
 
 
 @pytest.mark.parametrize(

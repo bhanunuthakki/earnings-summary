@@ -124,9 +124,7 @@ def _estimates(store: KernelStore, body: str) -> list[dict[str, object]]:
 
 
 def test_every_figure_without_a_token_needs_its_source(store: KernelStore) -> None:
-    assert (
-        artifacts.GATE_VERSION == "gate-v22"
-    )  # v15-v20 rules plus v21 facility/generation/tier ordinals
+    assert artifacts.GATE_VERSION == "gate-v23"
     assert _refused(store, "The 90-day NPL ratio was 7.3% [f:1].") == []
     for body, failure in (
         ("The NPL ratio was 7.3%.", ("7.3%", UNCITED)),
@@ -145,8 +143,10 @@ def test_every_figure_without_a_token_needs_its_source(store: KernelStore) -> No
 
 def test_a_forecast_year_is_a_name_and_a_figure_beside_it_is_not() -> None:
     assert [f.text for f in artifacts.figures("Growth fades to 4.0% by Year-10.")] == ["4.0%"]
-    for kept in ("last year 5 customers left", "Year 5% growth", "Year 5.2 million", "Year-11"):
+    for kept in ("Year 5% growth", "Year 5.2 million", "last year $5 million left"):
         assert len(list(artifacts.figures(kept))) == 1, kept
+    for ignored in ("last year 5 customers left", "Year-11"):
+        assert list(artifacts.figures(ignored)) == [], ignored
 
 
 # --- lane 3: the owner's model ------------------------------------------------------------------

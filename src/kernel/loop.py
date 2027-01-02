@@ -598,7 +598,7 @@ def candidates(
     """For each uncited or wrongly cited figure, up to two evidence passages that state it."""
     lines: list[str] = []
     for failure in failures:
-        wanted = next(artifacts.figures(failure.figure), None)
+        wanted = next(artifacts.figures(failure.figure, financial_only=False), None)
         if failure.reason not in MISCITED or wanted is None:
             continue
         found = (
@@ -621,7 +621,7 @@ def _unscaled(store: KernelStore, failures: Sequence[artifacts.GateFailure]) -> 
     of ``$2.0 billion``."""
     found: list[str] = []
     for failure in failures:
-        wanted = next(artifacts.figures(failure.figure), None)
+        wanted = next(artifacts.figures(failure.figure, financial_only=False), None)
         pids = {int(m) for m in re.findall(r"\[p:(\d+)\]", failure.sentence)}
         if failure.reason not in MISCITED or wanted is None or wanted.scale == 1.0 or not pids:
             continue
@@ -639,7 +639,9 @@ def _unscaled(store: KernelStore, failures: Sequence[artifacts.GateFailure]) -> 
             elif row["kind"] == "document_text":
                 printed += [
                     fig.value
-                    for fig in artifacts.figures(html.unescape(str(row["text"])))
+                    for fig in artifacts.figures(
+                        html.unescape(str(row["text"])), financial_only=False
+                    )
                     if fig.scale == 1.0 and not fig.percent_like
                 ]
         if any(
