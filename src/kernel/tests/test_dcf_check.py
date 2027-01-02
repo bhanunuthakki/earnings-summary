@@ -180,3 +180,25 @@ def test_strategic_disclosure_matches_reporting_not_quote_currency(
         assert dcf.detail_of(row)["history"]["currency"] == "TWD"
         report = dcf_check.check_run(store, row)
     assert any(f.id == "W8" for f in report.flags) is warns
+
+
+@pytest.mark.parametrize(("multiple", "warns"), [(15.0, False), (18.0, True)])
+def test_a_preview_of_an_fcff_run_gets_the_year5_pv_flag(multiple: float, warns: bool) -> None:
+    run = dcf.run("fcff", synthetic.FCFF | {"exit_multiple_y5": multiple})
+    flags = dcf_check.preview_flags("ACME", "fcff", {**run, "source": {}})
+    assert any(f.id == "W7" for f in flags) is warns
+
+
+def test_a_discrete_year5_multiple_is_checked_for_inversion_at_its_own_horizon() -> None:
+    run = dcf.run("fcff", synthetic.FCFF | {"exit_multiple_y5": 18.0})
+    exits = run["outputs"]["exit"]
+
+    def inverted() -> list[tuple[str, ...]]:
+        found = dcf_check.preview_flags("ACME", "fcff", {**run, "source": {}})
+        return [f.cells for f in found if f.id == "W5"]
+
+    for horizon in ("5", "10"):
+        exits["bear"][horizon]["implied_g"] = exits["base"][horizon]["implied_g"]
+    assert inverted() == []
+    exits["bear"]["5"]["implied_g"] += 0.01
+    assert inverted() == [("run:exit:bear:5", "run:exit:base:5")]
