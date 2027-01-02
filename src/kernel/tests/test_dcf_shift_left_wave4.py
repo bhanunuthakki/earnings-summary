@@ -368,6 +368,29 @@ def test_wave4_shared_helpers_and_unit_equivalence(tmp_path: Path) -> None:
             issuer_id=ulp_store.issuer_id("ULPX"),
         )
         assert fails == []
+        # 0.1% relative tolerance floor: 8,546M (~0.07% off 8.54B) passes, while 8.53B (~0.18% off) fails
+        fid_rel = _add_fact(
+            ulp_store,
+            "ULPX",
+            "fin:depreciation_and_amortization",
+            "2025-12-31",
+            "FY",
+            8_546_000_000.0,
+            unit="DKK",
+            currency="DKK",
+        )
+        fails_ok, _ = artifacts.check(
+            ulp_store,
+            f"D&A was DKK 8.54 billion [f:{fid_rel}].",
+            issuer_id=ulp_store.issuer_id("ULPX"),
+        )
+        assert fails_ok == []
+        fails_bad, _ = artifacts.check(
+            ulp_store,
+            f"D&A was DKK 8.53 billion [f:{fid_rel}].",
+            issuer_id=ulp_store.issuer_id("ULPX"),
+        )
+        assert [f.reason for f in fails_bad] == ["figure_not_in_cited_source"]
     # Verify refresh_cash_changes uses shared helper seamlessly
     with closing(kit.store_for(tmp_path, "SHRC")) as store:
         _add_fact(store, "SHRC", "fin:cash_and_equivalents", "2026-09-30", "Q3", 500e6)

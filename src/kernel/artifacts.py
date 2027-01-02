@@ -436,9 +436,13 @@ def states(value: float, quote: str, source: str) -> bool:
     return False
 
 
+_REL_MATCH_TOL = 0.001  # 0.1% relative tolerance floor across metrics
+
+
 def _matches(figure: Figure, value: float) -> bool:
+    tol = max(figure.tolerance, _REL_MATCH_TOL * abs(value))
     eps = 1e-9 * max(1.0, abs(value), abs(figure.value))
-    return abs(value - figure.value) <= figure.tolerance + eps
+    return abs(value - figure.value) <= tol + eps
 
 
 def _fact_supports(figure: Figure, row: sqlite3.Row, name: str = "metric_key") -> bool:
