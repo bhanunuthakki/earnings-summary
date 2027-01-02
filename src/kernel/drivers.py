@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
 HEADING = "## Drivers"
 MODEL_HEADING = "### Owner DCF model drivers"
+WORKING_MODEL_HEADING = "### Owner DCF model drivers (working model — fair value withheld)"
 ACTUALS, GUIDANCE, OWNER = "Historical Actuals", "Company Guidance", "Owner Model Assumptions"
 _HEADING_RE = re.compile(rf"^{re.escape(HEADING)}[ \t]*$", re.MULTILINE)
 QUARTERS, FISCAL_YEARS = 5, 3
@@ -253,6 +254,7 @@ class OwnerModel:
     cost_of_equity: str = ""  # the discount rate of a model with no WACC
     exit_multiple: str = ""
     implied_growth: str = ""  # the growth for ever that the exit multiple needs
+    working: bool = False  # True when run is not yet cleared (operating paths only, no FV)
 
     @property
     def cite(self) -> str:
@@ -390,16 +392,23 @@ def quarter_ends(store: KernelStore, ticker: str, period_end: str) -> list[str]:
     return [facts.fact_end(store, issuer_id, end) for end in reversed(wanted)]
 
 
-def owner_model(store: KernelStore, ticker: str, on: str | None = None) -> OwnerModel | None:
-    """The newest DCF run on or before ``on`` as plain-English assumptions, or None."""
+def owner_model(
+    store: KernelStore, ticker: str, on: str | None = None, *, include_working: bool = False
+) -> OwnerModel | None:
+    """The newest DCF run on or before ``on`` as plain-English assumptions, or None.
+
+    By default only cleared runs are returned. Pass ``include_working=True`` to also return a
+    not-yet-cleared working run's operating paths with ``working=True`` and ``values={}`` (fair
+    value per share withheld)."""
     from kernel import valuation
 
     run = dcf.latest(store, ticker, on)
     if run is None:
         return None
     withheld = valuation.dcf_withheld_reason(store, ticker, run)
-    if withheld is not None:
+    if withheld is not None and not include_working:
         return None
+    is_working = withheld is not None
     detail = cast(dict[str, Any], json.loads(run["detail_json"] or "{}"))
     engine, currency = str(detail.get("engine") or ""), str(run["currency"] or "USD")
     inputs = cast(dict[str, Any], detail.get("inputs") or {})
@@ -415,7 +424,9 @@ def owner_model(store: KernelStore, ticker: str, on: str | None = None) -> Owner
 
     years = _FORECAST_YEARS.get(engine, inputs.get("years"))
     last = f"Year-{years:.0f}" if isinstance(years, (int, float)) and 1 < years <= 10 else ""
-    model = OwnerModel(int(run["id"]), dcf.inputs_as_of(run), last or "last forecast year")
+    model = OwnerModel(
+        int(run["id"]), dcf.inputs_as_of(run), last or "last forecast year", working=is_working
+    )
 
     def add(label: str, near: str, term: str, actual: tuple[str, ...] = ()) -> None:
         if near or term:
@@ -496,11 +507,14 @@ def owner_model(store: KernelStore, ticker: str, on: str | None = None) -> Owner
     key, note = _TERMINAL_G.get(engine, ("", ""))
     note = " (for reference: the value rests on the multiple)" if by_multiple else note
     add(f"Terminal growth after the forecast{note}", "", text(key))
-    cases = cast(dict[str, dict[str, Any] | None], detail.get("scenarios") or {})
-    for case in ("bear", "base", "bull"):  # the base case is the run's own value
-        value = run["value"] if case == "base" else (cases.get(case) or {}).get("value_per_share")
-        if value is not None:
-            model.values[case] = shown(float(value), currency)
+    if not is_working:
+        cases = cast(dict[str, dict[str, Any] | None], detail.get("scenarios") or {})
+        for case in ("bear", "base", "bull"):  # the base case is the run's own value
+            value = (
+                run["value"] if case == "base" else (cases.get(case) or {}).get("value_per_share")
+            )
+            if value is not None:
+                model.values[case] = shown(float(value), currency)
     return model
 
 
@@ -563,9 +577,10 @@ def dcf_drivers_section(
     store: KernelStore, ticker: str, ends: Sequence[str], rows: Sequence[Row], on: str | None = None
 ) -> str:
     """The owner's DCF assumptions beside the last fiscal years, the latest quarter and the
-    guidance in ``rows``, and the bear, base and bull values beside the market price, all as of
-    ``on``; ``""`` with no run. A fiscal year has a column when it holds a figure."""
-    model = owner_model(store, ticker, on)
+    guidance in ``rows``, and (for cleared runs) the bear, base and bull values beside the market
+    price, all as of ``on``; ``""`` with no run. Working (not-yet-cleared) runs show operating
+    paths only under ``WORKING_MODEL_HEADING`` with fair value withheld."""
+    model = owner_model(store, ticker, on) or owner_model(store, ticker, on, include_working=True)
     if model is None:
         return ""
     owner, core = thesis.get(ticker), {row.source: row for row in rows if row.source}
@@ -609,10 +624,18 @@ def dcf_drivers_section(
         )
     sales = core["fin:revenue"].cells if "fin:revenue" in core else {}
     currency = sales[max(sales)][2] if sales else None
+    heading = WORKING_MODEL_HEADING if model.working else MODEL_HEADING
+    lead = (
+        f"Working model (not yet cleared by independent review; fair value per share is withheld), "
+        f"set on {model.set_on}: operating paths are shown for directional audit against "
+        f"{ACTUALS} and {GUIDANCE} only."
+        if model.working
+        else f"{OWNER} are forecasts in the owner's DCF, set on {model.set_on}: not results and "
+        "not company guidance."
+    )
     out = [
-        MODEL_HEADING,
-        f"{OWNER} are forecasts in the owner's DCF, set on {model.set_on}: not results and not "
-        f"company guidance. {ACTUALS} show {'fiscal years, then ' if years else ''}the latest "
+        heading,
+        f"{lead} {ACTUALS} show {'fiscal years, then ' if years else ''}the latest "
         "quarter on file"
         f"{f', in {currency}, the reporting currency' if currency not in {None, 'USD'} else ''}. "
         "n/a means not available or not applicable, never zero.",

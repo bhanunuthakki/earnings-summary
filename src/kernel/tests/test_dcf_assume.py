@@ -1650,3 +1650,54 @@ def test_upside_compares_the_quote_with_the_currency_of_the_value_per_share(
     else:
         assert headline["price"] is None
         assert headline["base_upside_pct"] is None and headline["expected_upside_pct"] is None
+
+
+def test_context_includes_margin_guidance_and_blind_safe_readout_context(tmp_path: Path) -> None:
+    store = kit.store_for(tmp_path, "NOW")
+    kit.evidence(store, "NOW")
+    issuer_id = store.ensure_issuer("NOW")
+    _add_fact(
+        store,
+        "NOW",
+        "claim:calc:operating_margin",
+        31.5,
+        unit="percent",
+        basis="non_gaap",
+        kind="management_claim",
+        period_end="2026-12-31",
+        period_type=None,
+        dims_json=json.dumps({"made": "2026-09-30", "span": "quarter", "basis": "non_gaap"}),
+        text_value=json.dumps(
+            {
+                "low": 31.5,
+                "high": None,
+                "comparator": "eq",
+                "span": "quarter",
+            }
+        ),
+        excerpt="Q4 non-GAAP operating margin of 31.5%",
+    )
+    store.insert_one(
+        "artifacts",
+        {
+            "issuer_id": issuer_id,
+            "kind": "post_earnings_readout",
+            "period_end": "2026-09-30",
+            "body_md": (
+                "## What changed\n\nEnterprise AI seat expansion accelerated in Q3.\n\n"
+                "Unapproved FV $999 [s:123].\n\n## Valuation\n\nSpot price $800 [s:124]."
+            ),
+            "citations_json": "[]",
+            "input_sha256": "sha-test-ro",
+            "policy_version": "p1",
+            "model": "gemini-4-neon-high",
+            "prompt_version": "v1",
+            "verification": "gate-v22",
+            "created_at": "2026-10-29T00:00:00+00:00",
+        },
+    )
+    store.commit()
+    ctx = dcf_assume.context(store, "NOW", dict(FCFF), on=kit.ON, hide_price=True)
+    assert "calc:operating_margin" in ctx and "31.5" in ctx
+    assert "Enterprise AI seat expansion accelerated" in ctx
+    assert "$999" not in ctx and "$800" not in ctx and "[s:123]" not in ctx

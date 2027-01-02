@@ -176,16 +176,14 @@ def _stated(
     on: str,
     ranges: Sequence[_GuideRange],
 ) -> list[str]:
-    """Management's stored statements on ``CLAIMED`` about a period after the last reported
-    fiscal year, newest first."""
+    """Management's stored forward guidance statements (all metrics, quarterly and annual) about
+    periods after the last reported fiscal year, newest first."""
     remaining = {g.cite: g for g in ranges}
+    latest_closed = max(closed.values(), default=_years_before(on, 2))
     found = [
         c
         for c in commitments.claims(store, ticker)
-        if c.metric_key in CLAIMED
-        and not c.legacy
-        and c.made <= on
-        and c.target > closed[c.metric_key]
+        if not c.legacy and c.made <= on and c.target > closed.get(c.metric_key, latest_closed)
     ]
     found.sort(key=lambda c: (c.made, c.target, c.metric_key), reverse=True)
     lines: list[str] = []
@@ -195,13 +193,72 @@ def _stated(
             statement = f"range {guided.bounds()}"
         else:
             high = "" if c.high is None else f" to {c.high:,.15g}"
-            statement = f'{c.comparator} {c.low:,.15g}{high} {c.unit or ""} {cite} "{c.quote}"'
+            basis_tag = f" ({c.basis})" if c.basis else ""
+            statement = (
+                f'{c.comparator} {c.low:,.15g}{high} {c.unit or ""}{basis_tag} {cite} "{c.quote}"'
+            )
         lines.append(
             f"management statement on {c.metric_key} for the {c.span} ending {c.target}, made in "
             f"the quarter ended {c.made} by {c.speaker or 'the company (no speaker recorded)'}: "
             f"{statement}"
         )
     return [*lines, *(g.line() for g in remaining.values())]
+
+
+def _thesis_and_readout_lines(store: KernelStore, ticker: str, on: str) -> list[str]:
+    """Active thesis rules and a blind-safe excerpt of the latest readout (stripping Valuation,
+    Drivers, and any [s:] series cites so spot price / prior fair value never leaks)."""
+    from kernel import thesis
+
+    lines: list[str] = []
+    owner = thesis.get(ticker)
+    if owner is not None and owner.rules:
+        lines.append("ACTIVE THESIS RULES (align scenario debates and kill thresholds):")
+        for rule in list(owner.rules.values())[:10]:
+            kind = "watch" if rule.soft else "break"
+            lines.append(
+                f"  - {rule.rule_id} ({kind}): {rule.kpi_name} {rule.comparator} "
+                f"{rule.threshold:g} {rule.unit}".rstrip()
+            )
+    issuer_id = store.issuer_id(ticker)
+    if issuer_id is None:
+        return lines
+    eligible = [
+        art
+        for row in store.artifacts_for(issuer_id, "post_earnings_readout")
+        if str(row["created_at"] or "")[:10] <= on
+        and (art := store.artifact_by_id(int(row["id"]))) is not None
+        and art["body_md"]
+    ]
+    if not eligible:
+        return lines
+    latest = max(eligible, key=lambda r: (str(r["period_end"] or "")[:10], int(r["id"])))
+    body = str(latest["body_md"])
+    cut = re.search(r"(?m)^#{1,3}\s+(?:Valuation|Drivers)\b", body)
+    head = body[: cut.start()] if cut else body
+    series_cite = re.compile(r"\[[^\]]*\bs:[^\]]*\]")
+    strip_cites = re.compile(r"\s*\[[^\]]+\]")
+    kept: list[str] = []
+    total = 0
+    for raw_para in re.split(r"\n\s*\n", head):
+        para = raw_para.strip()
+        if not para or series_cite.search(para):
+            continue
+        plain = strip_cites.sub("", para).strip()
+        if not plain or total + len(plain) + 2 > 1_800:
+            if total > 0:
+                break
+            continue
+        kept.append(plain)
+        total += len(plain) + 2
+    if kept:
+        period = str(latest["period_end"] or "")[:10]
+        lines.append(
+            f"LATEST READOUT CONTEXT ({period}; directional debates only — cite stored facts, "
+            "not this summary):"
+        )
+        lines.extend(f"  {p}" for p in kept)
+    return lines
 
 
 _MARGINS = {"near_op_margin": "near_sbc_pct", "terminal_op_margin": "terminal_sbc_pct"}
@@ -724,6 +781,7 @@ def context(
         lines += _driver_evidence(store, ticker, end, spec, on, evidence.guidance)
     if source:
         lines += _carried_source_lines(source, hide_price=hide_price)
+    lines += _thesis_and_readout_lines(store, ticker, on)
     if spec is None and inputs.get("margin_basis") == "gaap":
         lines.append(
             "Stored FCFF margin basis: GAAP. The margins in the current inputs below are shown "
