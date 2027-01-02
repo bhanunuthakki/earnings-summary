@@ -267,7 +267,7 @@ def test_c2_catches_conflicting_dcf_price_and_peer_snapshots_and_passes_clean(
         store,
         "NOW",
         ENGINE,
-        {**DOLLARS, "price": 950.0},
+        {**DOLLARS, "price": 950.0, "bear:exit_multiple": 7.0},
         on="2026-11-18",
         source={
             "assumption_pass": {"model": "claude-sonnet-5-6"},
@@ -353,9 +353,8 @@ def test_c3_banners_superseded_dcf_with_exact_drift_and_passes_latest(tmp_path: 
         ENGINE,
         {
             **DOLLARS,
-            "bear:exit_multiple": float(DOLLARS["bear:exit_multiple"]) + 2.0,
-            "base:exit_multiple": float(DOLLARS["base:exit_multiple"]) + 2.0,
-            "bull:exit_multiple": float(DOLLARS["bull:exit_multiple"]) + 2.0,
+            "base:exit_multiple": float(DOLLARS["base:exit_multiple"]) + 1.5,
+            "bull:exit_multiple": float(DOLLARS["bull:exit_multiple"]) + 1.5,
         },
         on="2026-11-18",
         source={

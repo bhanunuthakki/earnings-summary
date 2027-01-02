@@ -211,8 +211,8 @@ def test_t2_reinvestment_law_and_negative_wc_asset_light_guard(tmp_path: Path) -
         t2_high = _by_id(dcf_check.check_run(store, r_high), "T2")
         assert any(f.severity == "block" for f in t2_high)
 
-        # 2. Severely negative reinvestment rate (-67%) -> HARD BLOCK (MBGL-like failure)
-        r_neg = kit.saved(store, "ACME", "fcff", synthetic.FCFF)
+        # 2. Severely negative reinvestment rate (-67%) on Gordon Perpetuity -> HARD BLOCK (MBGL-like)
+        r_neg = kit.saved(store, "ACME", "fcff", synthetic.FCFF | {"terminal_method": "Perpetuity"})
         r_neg = _tamper(
             r_neg,
             lambda d: d["outputs"]["rows"][-1].update(
@@ -222,9 +222,17 @@ def test_t2_reinvestment_law_and_negative_wc_asset_light_guard(tmp_path: Path) -
         t2_neg = _by_id(dcf_check.check_run(store, r_neg), "T2")
         assert any(f.severity == "block" for f in t2_neg)
 
-        # 3. Negative opening WC guard (BKNG-like): deferred_revenue + payables > receivables + inv
-        #    AND rr_10 in (-0.10, 0] -> downgraded from BLOCK to ESCALATE!
-        r_trvl = kit.saved(store, "TRVL", "driver:acv", synthetic.ACV)
+        # 3. Asset-light / negative-WC guard on Gordon Perpetuity (BKNG-like):
+        #    da_10 / rev_10 < 2% AND rr_10 in (-0.10, 0] -> downgraded from BLOCK to ESCALATE!
+        r_trvl = kit.saved(
+            store, "TRVL", "fcff", synthetic.FCFF | {"terminal_method": "Perpetuity"}
+        )
+        r_trvl = _tamper(
+            r_trvl,
+            lambda d: d["outputs"]["rows"][-1].update(
+                {"ebit": 1000.0, "fcf": 810.0, "da": 40.0, "revenue": 4000.0}
+            ),
+        )
         t2_trvl = _by_id(dcf_check.check_run(store, r_trvl), "T2")
         assert t2_trvl and all(f.severity == "escalate" for f in t2_trvl)
 

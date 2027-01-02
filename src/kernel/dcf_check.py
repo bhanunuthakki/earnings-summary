@@ -1273,15 +1273,15 @@ def _check_terminal_pillar(
                         )
                     )
 
-    # T2: Fundamental Reinvestment Law (g = RR * RONIC)
+    # T2: Fundamental Reinvestment Law (g = RR * RONIC) — applies to Gordon Perpetuity TV.
     # Note: driver:* mature Gordon TV analytically enforces RR = g / ronic via gordon_value(),
     # whereas fcff Perpetuity directly capitalizes Year-10 FCF forever.
+    gordon = _is_gordon_primary(engine, inputs)
     y10 = _y10_nopat_fcf_da_rev(engine, inputs, rows)
-    if y10 is not None:
+    if gordon and y10 is not None:
         nopat_10, fcf_10, da_10, rev_10 = y10
-        gordon = _is_gordon_primary(engine, inputs)
-        driver_mature = engine in dcf_drivers.ENGINES and gordon
-        g_t2 = _gordon_g(engine, inputs) if gordon else _base_implied_g(outputs)
+        driver_mature = engine in dcf_drivers.ENGINES
+        g_t2 = _gordon_g(engine, inputs)
         if g_t2 is None and is_number(inputs.get("long_run_g")):
             g_t2 = float(inputs["long_run_g"])
         if nopat_10 > 0 and g_t2 is not None and g_t2 > 0.005:
