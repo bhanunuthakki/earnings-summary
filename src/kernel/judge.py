@@ -20,9 +20,13 @@ from kernel import llm
 from kernel.store import KernelStore
 
 QUEUED = "queued"
-PASS_MARK = 4.0
+PASS_MARK = 4.0  # of 5: the mark each dimension of a grade needs on the earlier 1-5 rubrics
+FACET_FLOOR = 0.5  # of 1: no weight can offset a facet below it
+FACET_STEP = 0.25
+WEIGHTED_RUBRIC = 2  # ``rubric_version`` of a grade on weighted 0-1 facets; 1-5 grades have none
 SEVERITIES = ("P0", "P1", "P2")
-DIMENSION_RE = re.compile(r"^## Dimension: (\w+)", re.MULTILINE)
+FACET_RE = re.compile(r"^## Facet: (\w+) \[weight: ([0-9.]+)\]", re.MULTILINE)
+THRESHOLD_RE = re.compile(r"^Pass threshold:\s*([0-9.]+)", re.MULTILINE)
 CITE_RE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 # A model ID that states its version; an alias ("opus") can mean any model.
 FULL_MODEL_ID_RE = re.compile(
@@ -72,9 +76,16 @@ def utc_now() -> str:
     return dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
 
 
-def rubric_dimensions(path: Path) -> tuple[str, tuple[str, ...]]:
+def weighted_rubric(path: Path) -> tuple[str, float, dict[str, float]]:
+    """A weighted rubric's text, its pass threshold, and its ``{facet: weight}`` map."""
     text = path.read_text("utf-8")
-    return text, tuple(DIMENSION_RE.findall(text))
+    found = THRESHOLD_RE.search(text)
+    if found is None:
+        raise ValueError(f"{path.name}: missing Pass threshold")
+    weights = {k: float(w) for k, w in FACET_RE.findall(text)}
+    if not weights or abs(sum(weights.values()) - 1.0) > 1e-6:
+        raise ValueError(f"{path.name}: facet weights must sum to 1.0")
+    return text, float(found.group(1)), weights
 
 
 def is_number(value: object) -> TypeGuard[int | float]:
@@ -247,9 +258,9 @@ def validate_scores(
     *,
     lo: float = 1.0,
     hi: float = 5.0,
-    half_points: bool = True,
+    step: float = 0.5,
 ) -> tuple[dict[str, float], list[str]]:
-    """Validate dimension scores in ``[lo, hi]`` (with optional 0.5-increment enforcement)."""
+    """Validate dimension scores in ``[lo, hi]``, each a multiple of ``step``."""
     scores = cast(dict[str, Any], raw) if isinstance(raw, dict) else {}
     faults: list[str] = []
     parsed: dict[str, float] = {}
@@ -257,14 +268,50 @@ def validate_scores(
         val = scores.get(name)
         if not is_number(val) or not lo <= float(val) <= hi:
             faults.append(f"scores.{name} is not a number from {lo:g} to {hi:g}")
-        elif half_points and abs(float(val) * 2.0 - round(float(val) * 2.0)) > 1e-9:
-            faults.append(f"scores.{name} must be in 0.5 increments")
+        elif abs(float(val) / step - round(float(val) / step)) > 1e-9:
+            faults.append(f"scores.{name} must be in {step:g} increments")
         else:
             parsed[name] = float(val)
     for k in scores:
         if k not in dimensions:
             faults.append(f"scores.{k} is not a dimension of the rubric")
     return ({} if faults else parsed), faults
+
+
+def validate_facets(raw: object, facets: Sequence[str]) -> tuple[dict[str, float], list[str]]:
+    """Validate the 0-1 facet scores of a weighted rubric."""
+    return validate_scores(raw, facets, lo=0.0, hi=1.0, step=FACET_STEP)
+
+
+def weighted_score(scores: Mapping[str, float], weights: Mapping[str, float]) -> float:
+    """Rounded, so that a sum of binary fractions cannot miss the pass threshold."""
+    return round(sum(scores[k] * weights[k] for k in weights), 4)
+
+
+def is_weighted(detail: Mapping[str, Any]) -> bool:
+    """Whether a stored grade is on weighted 0-1 facets, not the earlier 1-5 dimensions."""
+    if "weighted_score" not in detail and "rubric_version" not in detail:
+        return False
+    scores = cast(Mapping[str, float], detail.get("scores") or {})
+    return max(scores.values(), default=0.0) <= 1.0
+
+
+def score_faults(detail: Mapping[str, Any]) -> list[str]:
+    """Why the scores of a grade do not pass, on the scale the grade was made with."""
+    scores = cast(Mapping[str, float], detail.get("scores") or {})
+    if not is_weighted(detail):
+        return [
+            f"{k} scored {v:g}, below {PASS_MARK:g}" for k, v in scores.items() if v < PASS_MARK
+        ]
+    total, threshold = detail.get("weighted_score"), detail.get("pass_threshold")
+    if not scores or not is_number(total) or not is_number(threshold):
+        return ["it has no weighted score"]
+    faults = [f"the weighted score is {total:g}, below {threshold:g}"] if total < threshold else []
+    return faults + [
+        f"{k} scored {v:g}, below the floor of {FACET_FLOOR:g}"
+        for k, v in scores.items()
+        if v < FACET_FLOOR
+    ]
 
 
 def record(store: KernelStore, row: Mapping[str, Any], detail: Mapping[str, Any]) -> int:

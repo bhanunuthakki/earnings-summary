@@ -337,10 +337,10 @@ def test_grade_run_cli_unknown_author_and_peers_context(
     db = tmp_path / "k.db"
     store.close()
 
-    _, dims = dcf_judge.rubric()
+    _, _, weights = dcf_judge.rubric()
     good_reply = json.dumps(
         {
-            "scores": dict.fromkeys(dims, 4.5),
+            "scores": dict.fromkeys(weights, 1.0),
             "questions": dict.fromkeys(dcf_judge.QUESTIONS, "Answered."),
             "findings": [],
         }
@@ -401,10 +401,10 @@ def test_grade_run_enforces_family_independence_and_supports_same_family_review_
     assert "run:assumption:narrative" in pkt.run_fields
     assert "run:assumption:why:exit_multiple" in pkt.run_fields
 
-    _, dims = dcf_judge.rubric()
+    _, _, weights = dcf_judge.rubric()
     good_reply = json.dumps(
         {
-            "scores": dict.fromkeys(dims, 4.5),
+            "scores": dict.fromkeys(weights, 1.0),
             "questions": dict.fromkeys(dcf_judge.QUESTIONS, "Answered."),
             "findings": [],
         }
@@ -439,7 +439,7 @@ def test_grade_run_enforces_family_independence_and_supports_same_family_review_
     # accept_p1 can NEVER clear a same-family review_note workbook grade either
     p1_reply = json.dumps(
         {
-            "scores": dict.fromkeys(dims, 4.5),
+            "scores": dict.fromkeys(weights, 1.0),
             "questions": dict.fromkeys(dcf_judge.QUESTIONS, "Answered."),
             "findings": [
                 {
@@ -447,7 +447,7 @@ def test_grade_run_enforces_family_independence_and_supports_same_family_review_
                     "quote": "paid_out",
                     "evidence": ["run:outputs:wacc"],
                     "severity": "P1",
-                    "dimension": "returns",
+                    "dimension": "terminal_value_and_lifecycle_returns",
                     "defect": "Needs note.",
                     "effect": "Owner may misread.",
                 }
@@ -479,7 +479,7 @@ def test_grade_run_enforces_family_independence_and_supports_same_family_review_
     # Verify run: address verification works in findings
     finding_reply = json.dumps(
         {
-            "scores": dict.fromkeys(dims, 4.5),
+            "scores": dict.fromkeys(weights, 1.0),
             "questions": dict.fromkeys(dcf_judge.QUESTIONS, "Answered."),
             "findings": [
                 {
@@ -487,7 +487,7 @@ def test_grade_run_enforces_family_independence_and_supports_same_family_review_
                     "quote": "paid_out",
                     "evidence": ["run:outputs:wacc"],
                     "severity": "P2",
-                    "dimension": "returns",
+                    "dimension": "terminal_value_and_lifecycle_returns",
                     "defect": "Minor presentation note.",
                     "effect": "None.",
                 }

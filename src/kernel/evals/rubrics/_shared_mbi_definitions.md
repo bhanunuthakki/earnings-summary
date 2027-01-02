@@ -11,6 +11,7 @@
 - Missing secondary disclosures must not block memo production. When an input is absent from the record, state the gap once concisely and reason around it using verified operational baselines and clearly labeled `analyst sensitivity` or `inference`.
 - Flagging a gap alone protects truthfulness, not analytical depth; stopping at the gap without operational or bounded sensitivity reasoning caps the affected analytical facet at `0.5`.
 
-## Gate: grounding_and_attribution [cap: 0.0] — Traceable facts and honest provenance
-- **1.0 (Pass):** Every financial figure and operational claim traces to the supplied filings, transcripts, presentations, or carries a clear label (`management claim`, `owner assumption`, `analyst sensitivity / inference`). Separates reported actuals from management narratives, smoothed charts, and non-recurring boosts. Never fabricates data or equates absent disclosures with zero or negative findings.
-- **0.0 (Fail — Hard Ceiling 0.0):** Contains any fabricated figure, unattributed operational/financial assertion presented as reported fact, misstated unit/basis, or treats missing data as zero/negative evidence.
+## Gate: grounding_and_attribution [cap: 0.0] — Semantic fabrication and epistemic misrepresentation only
+All numerical accuracy, citation resolution, unit/currency matching, warped tokens, and fact supersession are verified deterministically by the code gate (`artifacts.py`) — do NOT re-audit those mechanics here.
+- **1.0 (Pass):** No uncited fabricated operational or financial claims; clean epistemic separation between reported actuals and management claims, consensus estimates, or analyst inferences; and absent disclosures are stated candidly rather than treated as zero or negative evidence.
+- **0.0 (Fail — Hard Ceiling 0.0):** Fails ONLY on: (a) uncited fabricated operational/financial claims not grounded in any supplied filing, transcript, or deck; (b) epistemic misrepresentation (presenting a management claim, consensus estimate, or analyst inference as verified reported fact); or (c) equating absent disclosures with zero or negative evidence.

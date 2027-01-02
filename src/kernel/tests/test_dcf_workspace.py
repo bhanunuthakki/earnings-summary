@@ -260,12 +260,11 @@ def test_workspace_engine_parity_across_platform_fcfe_and_fcff(tmp_path: Path) -
             source={"assumption_pass": {"model": "gemini-4-neon-high"}},
         )
         # Record a real run-native not_cleared grade with 1 verified P1 finding
-        _, all_dims = dcf_judge.rubric()
-        dims = tuple(d for d in all_dims if d != "historicals")
+        _, _, weights = dcf_judge.rubric()
         pkt = dcf_judge.packet_run(store, nu_row, on="2026-12-30", gate=False)
         reply = json.dumps(
             {
-                "scores": {**dict.fromkeys(dims, 4.5), "honesty": 3.0},
+                "scores": {**dict.fromkeys(weights, 1.0), "peer_and_market_triangulation": 0.5},
                 "questions": dict.fromkeys(dcf_judge.QUESTIONS, "Answered."),
                 "findings": [
                     {
@@ -273,7 +272,7 @@ def test_workspace_engine_parity_across_platform_fcfe_and_fcff(tmp_path: Path) -
                         "quote": pkt.run_fields["run:inputs:exit_pe"],
                         "evidence": ["run:outputs:value_per_share"],
                         "severity": "P1",
-                        "dimension": "honesty",
+                        "dimension": "peer_and_market_triangulation",
                         "defect": "Exit P/E lacks peer basis note.",
                         "effect": "Owner cannot verify peer multiple basis.",
                     }
