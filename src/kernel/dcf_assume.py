@@ -1241,8 +1241,8 @@ def context(
     lines += _own_historical_multiples(store, ticker, inputs, on)
     rep_ccy = issuers.currency(ticker).upper()
     rf_val, rf_cite = dcf.risk_free_rate_for(store, ticker, rep_ccy, on=on)
-    rf_src = rf_cite if rf_cite else f"structural {rep_ccy} midpoint"
-    lines.append(f"currency-matched 10Y risk-free rate ({rep_ccy}): {rf_val:.2%} ({rf_src})")
+    rf_src = rf_cite if rf_cite else "default US 10Y"
+    lines.append(f"base 10Y risk-free rate (+ country risk premium): {rf_val:.2%} ({rf_src})")
     if (stub_frac := _stub_fraction(inputs)) is not None:
         q_ytd = round(float(inputs["ytd:quarters"]))
         rem_q = 4 - q_ytd

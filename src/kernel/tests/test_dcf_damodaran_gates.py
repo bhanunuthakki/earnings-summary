@@ -377,22 +377,32 @@ def test_r3_r4_r5_r6_capital_and_solvency_checks(tmp_path: Path) -> None:
 # =============================================================================================
 
 
-def test_d1_chf_copying_us_10y_normalized_percent_blocks(tmp_path: Path) -> None:
-    """Reproduces the historic Swiss-currency mismatch (ONON-like): CHF cash flows copying
-    US 10Y (stored in percent, e.g. 4.30 -> 4.30%) must hard-BLOCK D1."""
+def test_d1_us_10y_plus_crp_convention_and_stale_rf_block(tmp_path: Path) -> None:
+    """Owner convention: non-USD reporters using US 10Y + country_risk_premium pass D1 cleanly;
+    stale/wildly-off risk_free_rate (>200bp off US 10Y) or impossible rf hard-BLOCKs D1."""
     with closing(kit.store_for(tmp_path, "CHFC")) as store:
         _add_series(store, "macro:us_10y", "US10Y", "price", 4.30, unit="percent")
+        # Non-USD reporter using US 10Y (4.30%) passes D1 cleanly under US 10Y + CRP convention
         chf_inputs = synthetic.FCFF | {"risk_free_rate": 0.043, "fx_to_usd": 1.12}
         row = kit.saved(store, "CHFC", "fcff", chf_inputs)
         row = _tamper(row, lambda d: d.update({"history": {"currency": "CHF", "rows": []}}))
-        d1 = _by_id(dcf_check.check_run(store, row), "D1")
-        assert any(f.severity == "block" for f in d1)
+        assert not _by_id(dcf_check.check_run(store, row), "D1")
 
-        # With local CHF 10Y (0.80%), D1 passes cleanly
-        chf_ok = synthetic.FCFF | {"risk_free_rate": 0.008, "fx_to_usd": 1.12}
-        row_ok = kit.saved(store, "CHFC", "fcff", chf_ok)
-        row_ok = _tamper(row_ok, lambda d: d.update({"history": {"currency": "CHF", "rows": []}}))
-        assert not _by_id(dcf_check.check_run(store, row_ok), "D1")
+        # Stale/corrupted risk_free_rate >200bp away from US 10Y hard-BLOCKs D1
+        stale_inputs = synthetic.FCFF | {"risk_free_rate": 0.015, "fx_to_usd": 1.12}
+        row_stale = kit.saved(store, "CHFC", "fcff", stale_inputs)
+        d1_stale = _by_id(dcf_check.check_run(store, row_stale), "D1")
+        assert any(f.severity == "block" for f in d1_stale)
+
+        # Sub-risk-free cost_of_debt (>50bp below rf) escalates D1
+        low_cod = synthetic.FCFF | {
+            "risk_free_rate": 0.043,
+            "total_debt_m": 5_000.0,
+            "cost_of_debt": 0.025,
+        }
+        row_cod = kit.saved(store, "CHFC", "fcff", low_cod)
+        d1_cod = _by_id(dcf_check.check_run(store, row_cod), "D1")
+        assert any(f.severity == "escalate" for f in d1_cod)
 
 
 def test_d2_levered_exit_irr_hurdle_and_unlevered_guard(tmp_path: Path) -> None:
@@ -769,15 +779,15 @@ def test_shift_left_2_dcf_edit_refreshes_diagnostics_and_facts_summary(tmp_path:
         assert p_src["facts_summary"]["headline"]["base"] == pytest.approx(float(plain["value"]))
 
 
-def test_shift_left_3_currency_matched_risk_free_rate_lookup(tmp_path: Path) -> None:
+def test_shift_left_3_us_10y_base_risk_free_rate_lookup(tmp_path: Path) -> None:
     with closing(kit.store_for(tmp_path, "CHFC", "ACME")) as store:
-        _add_series(store, "macro:us_10y", "US10Y", "price", 4.40, unit="percent")
-        # Non-USD without macro:10y_chf falls back to CHF structural midpoint (0.8%), NOT US 4.4%
+        rid_us = _add_series(store, "macro:us_10y", "US10Y", "price", 4.40, unit="percent")
+        # Owner convention: non-USD without explicit macro:10y_chf uses US 10Y (+ CRP)
         rf_chf, cite_chf = dcf.risk_free_rate_for(store, "CHFC", "CHF", on=ON)
-        assert rf_chf == pytest.approx(dcf.CURRENCY_RF_DEFAULTS["CHF"])
-        assert cite_chf is None
+        assert rf_chf == pytest.approx(0.044)
+        assert cite_chf == f"[s:{rid_us}]"
 
-        # Once macro:10y_chf is stored (in percent), it is returned normalized with its cite
+        # If macro:10y_chf is explicitly stored, it is honored and normalized with its cite
         rid = _add_series(store, "macro:10y_chf", "CHF10Y", "price", 0.65, unit="percent")
         rf_chf2, cite_chf2 = dcf.risk_free_rate_for(store, "CHFC", "CHF", on=ON)
         assert rf_chf2 == pytest.approx(0.0065)
@@ -786,7 +796,7 @@ def test_shift_left_3_currency_matched_risk_free_rate_lookup(tmp_path: Path) -> 
         # USD resolves macro:us_10y normalized to decimal
         rf_usd, cite_usd = dcf.risk_free_rate_for(store, "ACME", "USD", on=ON)
         assert rf_usd == pytest.approx(0.044)
-        assert cite_usd is not None
+        assert cite_usd == f"[s:{rid_us}]"
 
 
 def test_shift_left_4_primary_filing_provenance_for_carried_balance_sheet_inputs(

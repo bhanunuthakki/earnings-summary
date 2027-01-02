@@ -1596,28 +1596,26 @@ def risk_free_rate_for(
     *,
     on: str | None = None,
 ) -> tuple[float, str | None]:
-    """Currency-matched 10-year risk-free rate (decimal) and optional ``[s:id]`` series cite.
+    """Base 10-year risk-free rate (decimal) and optional ``[s:id]`` series cite.
 
-    Checks ``macro:10y_<ccy>`` (and ``macro:us_10y`` for USD) in ``series`` first, normalizing
-    percent-stored yields (``4.84 -> 0.0484``). For non-USD currencies without a stored series row,
-    falls back to ``CURRENCY_RF_DEFAULTS`` rather than copying the US 10-year Treasury rate.
+    Owner convention: DCFs use the US 10-year Treasury yield (``macro:us_10y``) plus
+    ``country_risk_premium`` across issuers. Checks an explicit ``macro:10y_<ccy>`` row first if
+    one is stored, otherwise resolves ``macro:us_10y`` (normalizing percent-stored yields such as
+    ``4.84 -> 0.0484``), then ``dcf:shared`` ``risk_free_rate``, then ``CURRENCY_RF_DEFAULTS["USD"]``.
     """
     ccy = (reporting_currency or issuers.currency(ticker) or "USD").upper()
     if store is not None:
-        keys = (
-            (f"macro:10y_{ccy.lower()}", US_10Y) if ccy == "USD" else (f"macro:10y_{ccy.lower()}",)
-        )
+        keys = (f"macro:10y_{ccy.lower()}", US_10Y) if ccy != "USD" else ("macro:10y_usd", US_10Y)
         for key in keys:
             quote = store.series(key, end=on, latest_only=True)
             if quote and quote[0]["value"] is not None:
                 raw = float(quote[0]["value"])
                 is_pct = str(quote[0]["unit"] or "").lower() in ("percent", "%", "pct")
                 return (raw / 100.0 if (is_pct or raw > 1.0) else raw), f"[s:{quote[0]['id']}]"
-        if ccy == "USD":
-            common = shared(store, on)
-            if common is not None and "risk_free_rate" in common.get("values", {}):
-                return float(common["values"]["risk_free_rate"]), None
-    return CURRENCY_RF_DEFAULTS.get(ccy, CURRENCY_RF_DEFAULTS["USD"]), None
+        common = shared(store, on)
+        if common is not None and "risk_free_rate" in common.get("values", {}):
+            return float(common["values"]["risk_free_rate"]), None
+    return CURRENCY_RF_DEFAULTS["USD"], None
 
 
 # The input that carries the shared tax rate, per engine that reads the set (legacy builders):

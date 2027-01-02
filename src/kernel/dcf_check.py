@@ -1929,17 +1929,24 @@ def _check_discount_pillar(
     quote_ccy: str,
     on: str | None,
 ) -> list[Finding]:
-    """Pillar 3 (D1-D6): currency-matched r_f, firm-vs-equity discount matching, WACC FX, CAPM, tax, ADR/FX."""
+    """Pillar 3 (D1-D6): US 10Y + CRP risk-free sanity, firm-vs-equity discount matching, WACC FX, CAPM, tax, ADR/FX."""
     findings: list[Finding] = []
-    # D1: Cash-flow <-> r_f currency match
+    # D1: Risk-free rate sanity (owner convention: US 10Y Treasury + country_risk_premium;
+    # honors explicit macro:10y_<ccy> only when stored) & cost-of-debt floor
     if is_number(inputs.get("risk_free_rate")):
         rf = float(inputs["risk_free_rate"])
-        local_10y = _macro_10y(store, rep_ccy, on)
+        local_10y = _macro_10y(store, rep_ccy, on) if rep_ccy != "USD" else None
         us_10y = _macro_10y(store, "USD", on)
-        band = _CURRENCY_RF_BANDS.get(rep_ccy)
-        d1_blocked = False
-        if local_10y is not None and abs(rf - local_10y) > 0.01 + 1e-9:
-            d1_blocked = True
+        if rf <= -0.02 or rf > 0.15:
+            findings.append(
+                Finding(
+                    "D1",
+                    "block",
+                    ("run:inputs:risk_free_rate",),
+                    f"risk_free_rate {rf:.2%} is outside plausible bounds (-2%, 15%]",
+                )
+            )
+        elif local_10y is not None and abs(rf - local_10y) > 0.01 + 1e-9:
             findings.append(
                 Finding(
                     "D1",
@@ -1948,29 +1955,13 @@ def _check_discount_pillar(
                     f"risk_free_rate {rf:.2%} differs from stored {rep_ccy} 10Y yield {local_10y:.2%} by > 100bp",
                 )
             )
-        elif (
-            rep_ccy != "USD"
-            and rep_ccy not in _USD_PEGGED
-            and us_10y is not None
-            and abs(rf - us_10y) <= 0.0015
-            and (band is None or abs(us_10y - band[1]) > 0.01)
-        ):
-            d1_blocked = True
+        elif local_10y is None and us_10y is not None and abs(rf - us_10y) > 0.02 + 1e-9:
             findings.append(
                 Finding(
                     "D1",
                     "block",
                     ("run:inputs:risk_free_rate",),
-                    f"Non-USD ({rep_ccy}) cash flows copy US 10Y yield ({rf:.2%}) instead of local {rep_ccy} risk-free rate",
-                )
-            )
-        if not d1_blocked and band is not None and (rf < band[0] - 1e-9 or rf > band[2] + 1e-9):
-            findings.append(
-                Finding(
-                    "D1",
-                    "escalate",
-                    ("run:inputs:risk_free_rate",),
-                    f"risk_free_rate {rf:.2%} is outside structural {rep_ccy} band [{band[0]:.1%}, {band[2]:.1%}]",
+                    f"risk_free_rate {rf:.2%} differs from stored US 10Y yield {us_10y:.2%} by > 200bp",
                 )
             )
         cod = inputs.get("cost_of_debt")
