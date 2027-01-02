@@ -855,6 +855,33 @@ def test_the_market_sync_reads_the_median_and_the_shown_peers(
     }  # fmt: skip
 
 
+def test_the_market_sync_fetches_peers_once_per_day(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _peer_group(store, monkeypatch, {})
+    day, next_day = dt.date(2026, 11, 20), dt.date(2026, 11, 21)
+    # BB already has market_cap today; CC has only a price row (as risk.sync writes).
+    store.add_series(
+        [
+            series_row("market_cap:BB", 1_000.0, day.isoformat(), "price"),
+            series_row("price:CC", 20.0, day.isoformat(), "price"),
+        ]
+    )
+    asked: list[tuple[str, bool]] = []
+
+    def sync(_: KernelStore, ticker: str, *__: Any, peer: bool = False, **___: Any) -> Any:
+        asked.append((ticker, peer))
+        return market.Synced(ticker, "ok")
+
+    monkeypatch.setattr(market, "Yahoo", lambda: None)
+    monkeypatch.setattr(market, "sync", sync)
+    valuation.sync_market(store, ["ACME", "AA"], day)
+    assert asked == [("ACME", False), ("AA", False), *((p, True) for p in ("CC", "DD", "EE"))]
+    asked.clear()
+    valuation.sync_market(store, ["ACME", "AA"], next_day)
+    assert asked == [("ACME", False), ("AA", False), *((p, True) for p in ("BB", "CC", "DD", "EE"))]
+
+
 # --- free cash flow of a lender --------------------------------------------------------------
 
 

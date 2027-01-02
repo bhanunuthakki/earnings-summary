@@ -100,7 +100,7 @@ def test_each_list_gets_what_the_rules_say(store: KernelStore) -> None:
         return set(roster.PRESCRIBED[roster.group(store, ticker)])
 
     assert given("HELD") == given("EVAL") == everything
-    assert given("PEER") == {roster.FIGURES}
+    assert given("PEER") == {roster.FIGURES, roster.PRICES}
     assert given("SEEN") == given("GONE") == given("NEVER") == set()
     roster.change(store, "evaluation", "GONE", add=True)
     assert given("GONE") == everything  # back on the list, back in scope

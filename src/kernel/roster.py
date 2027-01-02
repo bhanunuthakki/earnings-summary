@@ -30,12 +30,12 @@ TIMEOUT_S = 20
 # What each list gets (owner, 2027-01-01). Every fetch and every AI call about a company asks
 # ``require`` first, so a name on no list costs nothing, whoever passes it in.
 DOCUMENTS, FIGURES, PRICES, MODEL = "documents", "SEC figures", "prices", "AI calls"
-PEER = "Peer"  # named by a packaged value-chain map: compared, never read
+PEER = "Peer"  # named by a packaged peer or value-chain map: compared, never read
 PRESCRIBED: dict[str | None, frozenset[str]] = {
     "Portfolio": frozenset({DOCUMENTS, FIGURES, PRICES, MODEL}),
     "Evaluation": frozenset({DOCUMENTS, FIGURES, PRICES, MODEL}),
     "Watchlist": frozenset(),
-    PEER: frozenset({FIGURES}),
+    PEER: frozenset({FIGURES, PRICES}),
     None: frozenset(),
 }
 
