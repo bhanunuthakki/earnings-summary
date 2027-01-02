@@ -1508,3 +1508,115 @@ def test_a_measure_from_another_sentence_sets_no_basis() -> None:
     }  # fmt: skip
     claim, _ = commitments.admit(raw, {1: passage}, {"fin:eps_diluted"}, "2026-12-31")
     assert claim is not None and claim["basis"] is None
+
+
+def test_segment_guidance_admitted_and_dual_written_to_guidance_table(store: KernelStore) -> None:
+    text = (
+        "For Q1 2027, we expect Cloud revenue of $31 billion to $32 billion in constant currency, "
+        "and total revenue of $160 billion to $165 billion."
+    )
+    store.begin()
+    doc_id = store.insert_one(
+        "documents",
+        {
+            "issuer_id": 1,
+            "kind": "earnings_release",
+            "source": "ir",
+            "period_end": "2026-12-31",
+            "url": "https://example.test/q4",
+            "sha256": "abc123",
+        },
+    )
+    pid = store.insert_one(
+        "passages",
+        {
+            "document_id": doc_id,
+            "kind": "release_page",
+            "text": text,
+            "speaker": "CFO",
+            "locator_json": "{}",
+        },
+    )
+    store.commit()
+    p = passages.Passage(pid, doc_id, "release_page", "CFO", None, None, None, text)
+
+    # Without explicit segment, part-of-company claim is still rejected.
+    raw_no_seg = {
+        "passage_id": pid,
+        "quote": "Cloud revenue of $31 billion to $32 billion in constant currency",
+        "measure": "Cloud revenue",
+        "metric": "fin:revenue",
+        "comparator": "range",
+        "low": 31e9,
+        "high": 32e9,
+        "unit": "USD",
+        "span": "quarter",
+        "target_period_end": "2027-03-31",
+    }
+    c_none, why = commitments.admit(
+        raw_no_seg, {pid: p}, {"fin:revenue"}, "2026-12-31", members={"cloud"}
+    )
+    assert c_none is None and why == "part_of_company"
+
+    # Ungrounded segment is rejected.
+    c_bad, why_bad = commitments.admit(
+        raw_no_seg | {"segment": "Mars"},
+        {pid: p},
+        {"fin:revenue"},
+        "2026-12-31",
+        members={"cloud"},
+    )
+    assert c_bad is None and why_bad == "segment_not_in_passage"
+
+    # Explicit grounded segment is admitted with fx_basis='constant_currency'.
+    c_seg, why_seg = commitments.admit(
+        raw_no_seg | {"segment": "Cloud"},
+        {pid: p},
+        {"fin:revenue"},
+        "2026-12-31",
+        members={"cloud"},
+    )
+    assert why_seg is None and c_seg is not None
+    assert c_seg["segment"] == "Cloud" and c_seg["fx_basis"] == "constant_currency"
+
+    # Company-wide guidance alongside segment guidance: both survive _distinct and dual-write.
+    raw_total = {
+        "passage_id": pid,
+        "quote": "total revenue of $160 billion to $165 billion",
+        "measure": "total revenue",
+        "metric": "fin:revenue",
+        "comparator": "range",
+        "low": 160e9,
+        "high": 165e9,
+        "unit": "USD",
+        "span": "quarter",
+        "target_period_end": "2027-03-31",
+    }
+    admitted, detail = commitments.read(
+        "ACME",
+        "2026-12-31",
+        [p],
+        {"fin:revenue": None},
+        lambda _prompt: json.dumps([raw_no_seg | {"segment": "Cloud"}, raw_total]),
+        members={"cloud"},
+    )
+    assert len(admitted) == 2
+
+    commitments.store(
+        store,
+        1,
+        "2026-12-31",
+        admitted,
+        detail,
+        texts=[p],
+        keys={"fin:revenue": None},
+        members={"cloud"},
+    )
+    standing = commitments.standing_guidance(store, "ACME", as_of="2027-01-15")
+    assert len(standing) == 2
+    by_seg = {g["segment_dim"]: g for g in standing}
+    assert set(by_seg) == {"", "Cloud"}
+    assert by_seg["Cloud"]["fx_basis"] == "constant_currency"
+    assert by_seg["Cloud"]["low"] == 31e9 and by_seg["Cloud"]["high"] == 32e9
+    assert by_seg[""]["low"] == 160e9 and by_seg[""]["fx_basis"] == "reported"
+    assert len(commitments.standing_guidance(store, "ACME", include_segments=False)) == 1

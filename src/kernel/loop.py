@@ -1657,6 +1657,20 @@ def _pass(
             if writer is None:
                 continue
             if protected(now()):
+                detail["commitments"].append(
+                    {"ticker": ticker, "period_end": period_end, "status": "skipped_protected"}
+                )
+                detail["readouts"].append(
+                    asdict(ReadoutResult(ticker, period_end, "skipped_protected"))
+                )
+                continue
+            # Extract forward guidance BEFORE writing the readout so the new quarter's readout
+            # and snapshot see this quarter's newly admitted guidance immediately.
+            with _timed(seconds, "commitments"):
+                detail["commitments"].append(
+                    _commitments(store, ticker, period_end, claims_writer or writer, model)
+                )
+            if protected(now()):
                 detail["readouts"].append(
                     asdict(ReadoutResult(ticker, period_end, "skipped_protected"))
                 )
@@ -1693,15 +1707,6 @@ def _pass(
                     reason=f"{type(error).__name__}: {str(error)[:200]}",
                 )
             detail["readouts"].append(asdict(result))
-            if protected(now()):
-                detail["commitments"].append(
-                    {"ticker": ticker, "period_end": period_end, "status": "skipped_protected"}
-                )
-            else:
-                with _timed(seconds, "commitments"):
-                    detail["commitments"].append(
-                        _commitments(store, ticker, period_end, claims_writer or writer, model)
-                    )
         if writer is not None and not protected(now()):
             with _timed(seconds, "prebriefs"):
                 detail["prebriefs"].append(

@@ -159,6 +159,7 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
     store = KernelStore.create(db)
     _portfolio(store)  # the tracker sets it in production (roster.sync_portfolio)
     prompts: list[str] = []
+    readout_prompts: list[str] = []
 
     def writer(prompt: str, ticker: str) -> str:
         prompts.append(prompt)
@@ -171,7 +172,8 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
         said = passages.document(store, int(call["id"]))[0].cite
         if "forward-looking numeric guidance" in prompt:  # the commitments extraction
             return "[]"
-        if len(prompts) == 1:  # the first body has an uncited figure
+        readout_prompts.append(prompt)
+        if len(readout_prompts) == 1:  # the first readout body has an uncited figure
             return f"Revenue grew 12% {said}. Margin was 30%."
         return f"## Quarter in one line\n\nRevenue grew 12% {said} to $50 million {cite}."
 
@@ -199,10 +201,10 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
         "book_similarity": {},
     }
     assert [(r["status"], r["revisions"]) for r in result["readouts"]] == [("saved", 1)]
-    assert "uncited_figure" in prompts[1] and "<evidence>" in prompts[0]
-    assert "Jane Roe" in prompts[0]  # the call is evidence for the readout
-    assert loop.LATER_RULE in prompts[0] and "talks with Beta ended" in prompts[0]
-    assert '"event_date":"2026-10-20"' in prompts[0]
+    assert "uncited_figure" in readout_prompts[1] and "<evidence>" in readout_prompts[0]
+    assert "Jane Roe" in readout_prompts[0]  # the call is evidence for the readout
+    assert loop.LATER_RULE in readout_prompts[0] and "talks with Beta ended" in readout_prompts[0]
+    assert '"event_date":"2026-10-20"' in readout_prompts[0]
     assert result["status"] == "ok"
 
     again = loop.run_once(
@@ -1212,11 +1214,11 @@ def test_commitments_step_is_skipped_when_protected_window_opens_mid_pass(
     assert release.document_id is not None
     extract.document(store, release.document_id)
     store.commit()
-    # Clock starts at 03:54 PT (open for readout) and advances into 04:00 PT before commitments.
+    # Clock starts at 03:54 PT (open for commitments) and advances into 04:00 PT before readout.
     ticks = iter(
         [
-            dt.datetime(2026, 11, 2, 3, 54, tzinfo=loop.PT),  # readout check
-            dt.datetime(2026, 11, 2, 4, 0, tzinfo=loop.PT),  # commitments check
+            dt.datetime(2026, 11, 2, 3, 54, tzinfo=loop.PT),  # commitments check
+            dt.datetime(2026, 11, 2, 4, 0, tzinfo=loop.PT),  # readout check
             dt.datetime(2026, 11, 2, 4, 1, tzinfo=loop.PT),  # prebrief check
             dt.datetime(2026, 11, 2, 4, 2, tzinfo=loop.PT),  # daily
         ]
@@ -1225,7 +1227,7 @@ def test_commitments_step_is_skipped_when_protected_window_opens_mid_pass(
 
     def writer(asked: str, ticker: str) -> str:
         calls.append(ticker)
-        return "Steady quarter."
+        return "[]" if "<passages>" in asked else "Steady quarter."
 
     res = loop.run_once(
         store,
@@ -1238,10 +1240,8 @@ def test_commitments_step_is_skipped_when_protected_window_opens_mid_pass(
         root=tmp_path,
     )
     assert len(calls) == 1
-    assert res["readouts"][0]["status"] == "saved"
-    assert res["commitments"] == [
-        {"ticker": "ACME", "period_end": "2026-09-30", "status": "skipped_protected"}
-    ]
+    assert res["commitments"][0]["status"] == "extracted"
+    assert res["readouts"][0]["status"] == "skipped_protected"
     store.close()
 
 
@@ -1267,13 +1267,15 @@ def test_mid_flight_protected_window_between_draft_and_revision_skips_and_retrie
     extract.document(store, release.document_id)
     store.commit()
 
-    # Pass 1: starts at 03:54 PT (open for draft #1, which fails gate), then clock enters 03:56 PT
-    # before revision #1 -> llm.call() raises protected_window -> recorded as skipped_protected.
+    # Pass 1: starts at 03:54 PT (open for commitments + draft #1, which fails gate), then clock
+    # enters 03:56 PT before revision #1 -> llm.call() raises protected_window -> skipped_protected.
     clock = [dt.datetime(2026, 11, 2, 3, 54, tzinfo=loop.PT)]
     monkeypatch.setattr(loop, "_clock", lambda: clock[0])
     replies = iter(["Margin was 30%.", "Steady quarter."])
 
     def fake_complete(prompt: str, *, model: str) -> llm.Completion:
+        if "<passages>" in prompt:
+            return llm.Completion("[]", model)
         text = next(replies)
         clock[0] = dt.datetime(2026, 11, 2, 3, 56, tzinfo=loop.PT)  # window opens mid-flight
         return llm.Completion(text, model)
@@ -1291,10 +1293,8 @@ def test_mid_flight_protected_window_between_draft_and_revision_skips_and_retrie
         root=tmp_path,
     )
     assert first["status"] == "ok"
+    assert first["commitments"][0]["status"] == "extracted"
     assert first["readouts"][0]["status"] == "skipped_protected"
-    assert first["commitments"] == [
-        {"ticker": "ACME", "period_end": "2026-09-30", "status": "skipped_protected"}
-    ]
 
     # Pass 2: after the window closes (06:00 PT), the readout retries and saves cleanly.
     clock[0] = dt.datetime(2026, 11, 2, 6, 0, tzinfo=loop.PT)
@@ -1385,5 +1385,76 @@ def test_loop_backfills_ungraded_decisions_and_tolerates_llm_errors(tmp_path: Pa
         )
         assert second["status"] == "ok" and second["decisions_graded"]["graded"] == 1
         assert store.decisions(ids=[dec_id])[0]["clarity_score"] == 1.0
+    finally:
+        store.close()
+
+
+def test_commitments_runs_before_write_readout_in_loop_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "dag.db"
+    store = KernelStore.create(db)
+    try:
+        store.begin()
+        issuer_id = store.ensure_issuer("ACME", list_type="portfolio")
+        store.insert_one(
+            "documents",
+            {
+                "issuer_id": issuer_id,
+                "kind": "earnings_release",
+                "source": "ir",
+                "period_end": "2026-09-30",
+                "url": "https://example.test/q3",
+                "sha256": "dag1",
+                "bytes_status": "copied",
+            },
+        )
+        store.commit()
+        order: list[str] = []
+
+        def fake_commitments(
+            _store: KernelStore, ticker: str, period_end: str, _writer: Any, _model: Any
+        ) -> dict[str, Any]:
+            order.append(f"commitments:{ticker}:{period_end}")
+            return {"ticker": ticker, "period_end": period_end, "status": "reused"}
+
+        def fake_readout(
+            _store: KernelStore,
+            ticker: str,
+            period_end: str,
+            _writer: Any,
+            *,
+            model: Any = None,
+            read_deck: Any = None,
+        ) -> loop.ReadoutResult:
+            order.append(f"readout:{ticker}:{period_end}")
+            return loop.ReadoutResult(ticker, period_end, "reused")
+
+        def fake_prebrief(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {"status": "skipped"}
+
+        def fake_due(_s: KernelStore, _t: str, _since: str) -> list[str]:
+            return ["2026-09-30"]
+
+        monkeypatch.setattr(loop, "_commitments", fake_commitments)
+        monkeypatch.setattr(loop, "write_readout", fake_readout)
+        monkeypatch.setattr(loop, "prebrief_step", fake_prebrief)
+        monkeypatch.setattr(loop, "due_periods", fake_due)
+
+        def noon() -> dt.datetime:
+            return dt.datetime(2026, 11, 2, 12, 0, tzinfo=loop.PT)
+
+        out = loop.run_once(
+            store,
+            db,
+            since="2026-06-30",
+            writer=lambda _p, _t: "ok",
+            model="test",
+            now=noon,
+            sec=False,
+            root=tmp_path,
+        )
+        assert out["status"] == "ok"
+        assert order == ["commitments:ACME:2026-09-30", "readout:ACME:2026-09-30"]
     finally:
         store.close()

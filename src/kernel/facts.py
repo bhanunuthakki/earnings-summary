@@ -106,6 +106,7 @@ class ResolvedFact:
     policy_version: str = POLICY_VERSION
     override: str | None = None  # "owner pick fd:<id>: <reason>" when the owner chose it
     rejected: tuple[int, ...] = ()  # facts of this group the owner rejected
+    fx_basis: str = "reported"
 
     @property
     def cite(self) -> str:
@@ -284,6 +285,37 @@ def _ordered(group: Sequence[sqlite3.Row]) -> list[sqlite3.Row]:
     return ordered
 
 
+_NON_GAAP_BASES = frozenset(
+    {
+        "non_gaap",
+        "adjusted",
+        "pro_forma",
+        "ex_sbc",
+        "ex_sbc_da",
+        "non_gaap_adjusted",
+        "other_disclosed",
+    }
+)
+
+
+def basis_lane(basis: object) -> str:
+    """Epistemic accounting lane: ``non_gaap`` vs ``gaap``. Unspecified/unknown facts stay in the
+    ``gaap`` lane so legacy/XBRL rows without an explicit tag still deduplicate against GAAP."""
+    low = str(basis or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return "non_gaap" if low in _NON_GAAP_BASES or low.startswith("non_gaap") else "gaap"
+
+
+def fx_lane(basis: object, dims: str) -> str:
+    """FX basis lane: ``constant_currency`` vs ``reported``."""
+    low_b = str(basis or "").strip().lower().replace("-", "_")
+    low_d = dims.lower()
+    if any(tok in low_b for tok in ("constant_currency", "fx_neutral", "cer")):
+        return "constant_currency"
+    if '"fx_basis": "constant_currency"' in low_d or '"fx_basis":"constant_currency"' in low_d:
+        return "constant_currency"
+    return "reported"
+
+
 def _row_currency(row: sqlite3.Row) -> str | None:
     ccy, unit = str(row["currency"] or ""), str(row["unit"] or "")
     return ccy or (unit if len(unit) == 3 and unit.isupper() else None)
@@ -360,17 +392,20 @@ def resolve(
     rejected = rejected or {}
     replaced = _superseded(rows, picked, rejected)
     rows = [row for row in rows if int(row["id"]) not in replaced]
-    groups: dict[tuple[str, str | None, str | None, str], list[sqlite3.Row]] = {}
+    groups: dict[tuple[str, str | None, str | None, str, str, str], list[sqlite3.Row]] = {}
     for row, day in zip(rows, _period_ends(rows, ends), strict=True):
+        dims = _dims(row["dims_json"])
         key = (
             str(row["metric_key"]),
             day,
             row["period_type"],
-            _dims(row["dims_json"]),
+            dims,
+            basis_lane(row["basis"]),
+            fx_lane(row["basis"], dims),
         )
         groups.setdefault(key, []).append(row)
     resolved: list[ResolvedFact] = []
-    for (metric_key, period_end, period_type, dims), group in groups.items():
+    for (metric_key, period_end, period_type, dims, _b_lane, f_lane), group in groups.items():
         out = tuple(int(row["id"]) for row in group if int(row["id"]) in rejected)
         ordered = _ordered([row for row in group if int(row["id"]) not in rejected])
         if not ordered:
@@ -414,10 +449,18 @@ def resolve(
                 ),
                 override=picked.get(int(winner["id"])),
                 rejected=out,
+                fx_basis=f_lane,
             )
         )
     resolved.sort(
-        key=lambda fact: (fact.metric_key, fact.period_end, fact.period_type or "", fact.dims)
+        key=lambda fact: (
+            fact.metric_key,
+            fact.period_end,
+            fact.period_type or "",
+            fact.dims,
+            0 if basis_lane(fact.basis) == "gaap" else 1,
+            0 if fact.fx_basis == "reported" else 1,
+        )
     )
     return resolved
 
@@ -431,11 +474,19 @@ def get(
     period_type: str | None = None,
     as_of: str | None = None,
     currency: str | None = None,
+    basis: str | None = None,
+    fx_basis: str | None = None,
 ) -> FactsResult:
     """Resolve admitted facts for metric keys or labels. Gaps come back as typed ``Missing``.
 
     ``currency`` resolves among the facts stated in that currency only: an issuer that reports in
     TWD and also states USD figures keeps both, and without it one of them wins the period.
+
+    ``basis`` filters accounting lanes (``"gaap"``, ``"non_gaap"``, or ``"all"``). When omitted,
+    facts still resolve per lane (so GAAP and Non-GAAP never conflict) and each slot keeps its
+    primary lane (owner pick, else ``gaap`` over ``non_gaap``, ``reported`` over
+    ``constant_currency``). ``fx_basis`` mirrors this for ``"reported"``, ``"constant_currency"``,
+    or ``"all"``.
 
     ``as_of`` drops facts captured after that instant. Facts with no capture clock stay
     in and keep ``captured_at=None``, so a caller can see the knowledge clock is unknown.
@@ -497,12 +548,34 @@ def get(
         near = set(wanted.values())
         rows = [r for r in rows if canonical_end(ends, iso_date(r["period_end"]) or "") in near]
     resolved = resolve(rows, ticker.upper(), picked=picked, rejected=rejected, ends=ends)
+    if basis in {"gaap", "non_gaap"}:
+        resolved = [f for f in resolved if basis_lane(f.basis) == basis]
+    if fx_basis in {"reported", "constant_currency"}:
+        resolved = [f for f in resolved if f.fx_basis == fx_basis]
+    if basis is None and fx_basis is None:
+        primary: dict[tuple[str, str, str | None, str], ResolvedFact] = {}
+        for fact in resolved:
+            slot = (fact.metric_key, fact.period_end, fact.period_type, fact.dims)
+            prev = primary.get(slot)
+            if prev is None or (fact.override and not prev.override):
+                primary[slot] = fact
+        resolved = sorted(
+            primary.values(),
+            key=lambda f: (f.metric_key, f.period_end, f.period_type or "", f.dims),
+        )
     if alias_target:
         # Prefer canonical / directly requested facts over alias duplicates for the same slot.
-        by_slot: dict[tuple[str, str, str | None, str], ResolvedFact] = {}
+        by_slot: dict[tuple[str, str, str | None, str, str, str], ResolvedFact] = {}
         for fact in resolved:
             target = alias_target.get(fact.metric_key, fact.metric_key)
-            slot = (target, fact.period_end, fact.period_type, fact.dims)
+            slot = (
+                target,
+                fact.period_end,
+                fact.period_type,
+                fact.dims,
+                basis_lane(fact.basis),
+                fact.fx_basis,
+            )
             prev = by_slot.get(slot)
             if prev is None or (prev.metric_key != target and fact.metric_key == target):
                 by_slot[slot] = (
@@ -510,7 +583,14 @@ def get(
                 )
         resolved = sorted(
             by_slot.values(),
-            key=lambda f: (f.metric_key, f.period_end, f.period_type or "", f.dims),
+            key=lambda f: (
+                f.metric_key,
+                f.period_end,
+                f.period_type or "",
+                f.dims,
+                0 if basis_lane(f.basis) == "gaap" else 1,
+                0 if f.fx_basis == "reported" else 1,
+            ),
         )
     result.facts = resolved
     if wanted is not None:

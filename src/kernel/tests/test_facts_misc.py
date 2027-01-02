@@ -502,3 +502,64 @@ def test_the_company_page_uploads_an_issuer_document(db: Path, tmp_path: Path) -
         assert _upload(base, "deck.html", DECK, "not_a_kind", "2026-09-30")[0] == 400
         assert _upload(base, "deck.html", DECK, "ir_presentation", "Q3")[0] == 400
         assert _upload(base, "deck.html", b"", "ir_presentation", "2026-09-30")[0] == 400
+
+
+def test_basis_and_fx_lanes_do_not_collide_or_contaminate_gaap(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "lanes.db")
+    store.begin()
+    store.insert_rows("issuers", [{"id": 1, "ticker": "ACME", "list_type": "portfolio"}])
+    store.ensure_metrics(
+        [{"key": "fin:operating_income", "family": "financial", "label": "operating_income"}]
+    )
+    store.insert_rows(
+        "facts",
+        [
+            _fact(
+                1,
+                metric_key="fin:operating_income",
+                value=100.0,
+                basis="gaap",
+                captured_at="2026-10-20T00:00:00Z",
+                document_id=None,
+            ),
+            # Non-GAAP captured LATER must never overwrite GAAP or trigger a conflict.
+            _fact(
+                2,
+                metric_key="fin:operating_income",
+                value=145.0,
+                basis="non_gaap",
+                captured_at="2026-10-25T00:00:00Z",
+                document_id=None,
+            ),
+            _fact(
+                3,
+                metric_key="fin:operating_income",
+                value=108.0,
+                basis="gaap_constant_currency",
+                captured_at="2026-10-26T00:00:00Z",
+                document_id=None,
+            ),
+        ],
+    )
+    store.commit()
+    try:
+        # Default get() returns canonical GAAP + reported with no conflict.
+        default = facts.get(store, "ACME", ["fin:operating_income"]).facts
+        assert len(default) == 1
+        assert default[0].value == 100.0
+        assert default[0].agreement == "single"
+        assert default[0].fx_basis == "reported"
+
+        # Explicit basis="non_gaap" retrieves the Non-GAAP lane cleanly.
+        ng = facts.get(store, "ACME", ["fin:operating_income"], basis="non_gaap").facts
+        assert len(ng) == 1 and ng[0].value == 145.0 and ng[0].agreement == "single"
+
+        # Explicit basis="all" + fx_basis="all" exposes all three lanes cleanly, GAAP first.
+        both = facts.get(store, "ACME", ["fin:operating_income"], basis="all", fx_basis="all").facts
+        assert [(f.value, f.basis, f.fx_basis, f.agreement) for f in both] == [
+            (100.0, "gaap", "reported", "single"),
+            (108.0, "gaap_constant_currency", "constant_currency", "single"),
+            (145.0, "non_gaap", "reported", "single"),
+        ]
+    finally:
+        store.close()

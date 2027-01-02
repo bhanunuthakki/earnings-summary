@@ -1932,6 +1932,84 @@ def _lease_basis(
     return {"lease_basis": "in_debt"} if held else {}
 
 
+def balance_sheet_bridge(store: KernelStore, ticker: str, as_of: str) -> dict[str, Any]:
+    """Canonical cash, total debt, net debt, diluted shares, lease basis and cites as of ``as_of``."""
+    from kernel import facts
+
+    keys = (
+        *_BALANCE,
+        _SEED_FACTS["revenue"],
+        _SEED_FACTS["shares"],
+        "fin:common_shares_outstanding",
+    )
+    plain = [
+        f
+        for f in facts.get(store, ticker, list(keys), as_of=as_of).facts
+        if f.dims == "{}" and f.value is not None and f.period_end <= as_of
+    ]
+    bal_facts = [f for f in plain if f.metric_key in _BALANCE]
+    bal_ends = sorted({f.period_end for f in bal_facts})
+    period_end = bal_ends[-1] if bal_ends else None
+
+    cash_m: float | None = None
+    total_debt_m: float | None = None
+    net_debt_m: float | None = None
+    lease_basis: str | None = None
+    currency: str | None = None
+    cites: dict[str, tuple[str, ...]] = {}
+
+    if period_end is not None:
+        sheet = _at(bal_facts, period_end)
+        bridge = _bridge(store, sheet)
+        if bridge["cash_m"]:
+            cash_m = round(_millions(bridge["cash_m"]), 3)
+            cites["cash_m"] = tuple(f.cite for _, f in bridge["cash_m"])
+            currency = currency or bridge["cash_m"][0][1].currency or bridge["cash_m"][0][1].unit
+        if bridge["total_debt_m"]:
+            total_debt_m = round(_millions(bridge["total_debt_m"]), 3)
+            cites["total_debt_m"] = tuple(f.cite for _, f in bridge["total_debt_m"])
+            currency = (
+                currency
+                or bridge["total_debt_m"][0][1].currency
+                or bridge["total_debt_m"][0][1].unit
+            )
+        if cash_m is not None and total_debt_m is not None:
+            net_debt_m = round(total_debt_m - cash_m, 3)
+        rev_rows = sorted(
+            (f for f in plain if f.metric_key == _SEED_FACTS["revenue"]),
+            key=lambda f: f.period_end,
+        )
+        if rev_rows:
+            lease_basis = _lease_basis(store, bridge["total_debt_m"], rev_rows[-1]).get(
+                "lease_basis"
+            )
+
+    shares_rows = sorted(
+        (
+            f
+            for f in plain
+            if f.metric_key in {_SEED_FACTS["shares"], "fin:common_shares_outstanding"}
+        ),
+        key=lambda f: (f.period_end, f.metric_key == _SEED_FACTS["shares"]),
+    )
+    diluted_shares_m: float | None = None
+    if shares_rows:
+        sh = shares_rows[-1]
+        diluted_shares_m = round(float(sh.value or 0.0) / 1e6, 4)
+        cites["diluted_shares_m"] = (sh.cite,)
+
+    return {
+        "period_end": period_end,
+        "currency": currency or issuers.currency(ticker),
+        "cash_m": cash_m,
+        "total_debt_m": total_debt_m,
+        "net_debt_m": net_debt_m,
+        "diluted_shares_m": diluted_shares_m,
+        "lease_basis": lease_basis,
+        "cites": cites,
+    }
+
+
 def _kept_basis(source: Mapping[str, Any]) -> dict[str, str]:
     """The ``lease_basis`` of a run's source, carried to a run made from it."""
     return {"lease_basis": source["lease_basis"]} if source.get("lease_basis") else {}
