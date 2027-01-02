@@ -489,10 +489,12 @@ def test_the_doctor_checks_agy_sign_in_when_installed(
         (True, True, "ok", True, None, 0, 1),
         # Windows SSH + agy models False + no antigravity_cli runs yet -> ok, warning only
         (True, True, "none", True, None, 0, 1),
-        # (2a) Windows SSH + agy models False + unrecovered direct auth failure -> hard fail
+        # (2a) Windows SSH + agy models False + unrecovered non-SSH direct auth failure -> hard fail
         (True, True, "auth_direct", False, False, 1, 0),
-        # (2b) Windows SSH + agy models False + unrecovered fallback auth failure -> hard fail
+        # (2b) Windows SSH + agy models False + unrecovered non-SSH fallback auth failure -> hard fail
         (True, True, "auth_fallback", False, False, 1, 0),
+        # (2c) Windows SSH + agy models False + SSH-origin fallback auth after ok -> warning only
+        (True, True, "auth_from_ssh", True, None, 0, 1),
         # (3) Non-SSH + agy models False + no recent ok run -> hard fail
         (False, True, "none", False, False, 1, 0),
         # Non-SSH + agy models False + recent ok run -> warning only
@@ -518,17 +520,32 @@ def test_the_doctor_handles_agy_windows_ssh_and_run_history(
     monkeypatch.setattr(protect.shutil, "which", which)
     monkeypatch.setattr(llm, "signed_in", lambda: True)
     monkeypatch.setattr(llm, "agy_signed_in", lambda: False)
-    monkeypatch.setattr(llm, "windows_ssh_session", lambda: win_ssh)
     monkeypatch.setattr(llm, "MODEL", llm.MODEL)
     store = KernelStore.create(tmp_path / "k.db")
     try:
-        if run_kind == "ok":
+        # Prior scheduled-task runs are non-SSH; only auth_from_ssh appends an SSH-origin failure.
+        monkeypatch.setattr(llm, "windows_ssh_session", lambda: False)
+        if run_kind in {"ok", "auth_from_ssh"}:
             llm.record(
                 store,
                 llm.Completion("ok", llm.MODEL, transport=llm.AGY_TRANSPORT),
                 ticker="TSM",
                 purpose="post_earnings_readout",
                 prompt="p",
+            )
+        if run_kind == "auth_from_ssh":
+            monkeypatch.setattr(llm, "windows_ssh_session", lambda: True)
+            llm.record(
+                store,
+                llm.Completion(
+                    "ok",
+                    llm.FACTORY_TRANSPORT,
+                    transport=llm.FACTORY_TRANSPORT,
+                    primary_error=f"{llm.AGY_TRANSPORT}:auth",
+                ),
+                ticker="TSM",
+                purpose="commitments",
+                prompt="p_ssh",
             )
         elif run_kind == "auth_direct":
             llm.record(
@@ -552,6 +569,7 @@ def test_the_doctor_handles_agy_windows_ssh_and_run_history(
                 purpose="post_earnings_readout",
                 prompt="p",
             )
+        monkeypatch.setattr(llm, "windows_ssh_session", lambda: win_ssh)
         report = protect.doctor(store, since="2026-06-30")
     finally:
         store.close()

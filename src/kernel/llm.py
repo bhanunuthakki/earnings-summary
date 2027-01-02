@@ -303,10 +303,13 @@ def windows_ssh_session(
 
 
 def agy_recent_status(store: KernelStore, *, since: str | None = None) -> str | None:
-    """Latest sign-in health of ``antigravity_cli`` in ``runs`` (``'ok'``, ``'auth_failed'``,
-    or ``None`` when no conclusive run is recorded since ``since``). A later ``ok`` run on
-    ``antigravity_cli`` clears an earlier ``auth`` failure; a fallback row carrying
-    ``antigravity_cli:auth`` in ``primary_error`` counts as an ``auth`` failure."""
+    """Latest non-SSH sign-in health of ``antigravity_cli`` in ``runs`` (``'ok'``,
+    ``'auth_failed'``, or ``None`` when no conclusive non-SSH run is recorded since ``since``).
+    Rows recorded under a Windows SSH session (``ssh_session: true``) are skipped because
+    OpenSSH key logons cannot read Windows Credential Manager (DPAPI) and must neither poison
+    nor mask scheduled-task sign-in health. A later ``ok`` run on ``antigravity_cli`` clears an
+    earlier ``auth`` failure; a fallback row carrying ``antigravity_cli:auth`` in
+    ``primary_error`` counts as an ``auth`` failure."""
     state: str | None = None
     auth_tag = f"{AGY_TRANSPORT}:auth"
     for row in store.runs("llm_call", since=since):
@@ -315,6 +318,8 @@ def agy_recent_status(store: KernelStore, *, since: str | None = None) -> str | 
         except ValueError:
             loaded = {}
         detail = cast("dict[str, Any]", loaded) if isinstance(loaded, dict) else {}
+        if detail.get("ssh_session") is True:
+            continue
         transport = str(detail.get("transport") or "")
         primary = [part.strip() for part in str(detail.get("primary_error") or "").split("->")]
         if transport == AGY_TRANSPORT:
@@ -1355,6 +1360,8 @@ def record(
         detail["instruction_sha256"] = sha
     if lane is not None:
         detail["lane"] = lane
+    if windows_ssh_session():
+        detail["ssh_session"] = True
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     own = not store.in_transaction
     if own:
