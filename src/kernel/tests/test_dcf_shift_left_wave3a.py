@@ -90,14 +90,22 @@ def _add_fact(
     return fid
 
 
-def _add_passage(store: KernelStore, ticker: str, text: str) -> int:
+def _add_passage(
+    store: KernelStore, ticker: str, text: str, *, period_end: str | None = None
+) -> int:
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
     if not store.in_transaction:
         store.begin()
-    doc_id = store.insert_one(
-        "documents", {"issuer_id": issuer_id, "kind": "sec_earnings_filing", "source": "sec"}
-    )
+    doc_row: dict[str, Any] = {
+        "issuer_id": issuer_id,
+        "kind": "sec_earnings_filing",
+        "source": "sec",
+    }
+    if period_end is not None:
+        doc_row["period_end"] = period_end
+        doc_row["filed_at"] = period_end
+    doc_id = store.insert_one("documents", doc_row)
     pid = store.insert_one(
         "passages",
         {
@@ -527,15 +535,27 @@ def test_diagnostics_effective_ronic_and_bear_late_roic_inversion(tmp_path: Path
 
 
 def test_k4_stale_filing_cash_guard(tmp_path: Path) -> None:
-    with closing(kit.store_for(tmp_path, "STLE", "CURR")) as store:
+    with closing(kit.store_for(tmp_path, "STLE", "CURR", "OTHR")) as store:
         # Stale FY24 cash (2024-12-31) vs Q3 2026 balance_date (2026-09-30): 638 days > 180
         stale_fid = _add_fact(
             store, "STLE", "fin:cash_and_equivalents", "2024-12-31", "FY", 1_000e6
         )
-        pid = _add_passage(store, "STLE", "Q3 2026 cash and marketable securities: $2,000 million.")
+        fresh_fid = _add_fact(store, "STLE", "fin:total_assets", "2026-09-30", "Q3", 9_000e6)
+        pid = _add_passage(
+            store,
+            "STLE",
+            "Q3 2026 cash and marketable securities: $2,000 million.",
+            period_end="2026-09-30",
+        )
+        other_pid = _add_passage(
+            store,
+            "OTHR",
+            "Other issuer Q3 2026 cash: $2,000 million.",
+            period_end="2026-09-30",
+        )
         bal_q3_2026 = dt.date(2026, 9, 30).toordinal()
 
-        # 1. Stale facts cash + primary [p:id] in assumption_pass.why["cash_m"] -> FLAG
+        # 1. Stale facts cash + verified newer [p:id] in assumption_pass.why["cash_m"] -> FLAG
         r_cited_p = kit.saved(
             store,
             "STLE",
@@ -551,16 +571,31 @@ def test_k4_stale_filing_cash_guard(tmp_path: Path) -> None:
         assert k4_p and [f.severity for f in k4_p] == ["flag"]
         assert "stale" in k4_p[0].words.lower() and f"[p:{pid}]" in k4_p[0].words
 
-        # 2. Stale facts cash + primary [f:id] in top-level why["cash_m"] -> FLAG
+        # 2. Stale facts cash + verified newer [f:id] in top-level why["cash_m"] -> FLAG
         r_cited_f = kit.saved(
             store,
             "STLE",
             "driver:acv",
             synthetic.ACV | {"cash_m": 2_000.0, "balance_date": bal_q3_2026},
-            source={"why": {"cash_m": {"reason": f"Updated Q3 balance [f:{stale_fid}]"}}},
+            source={"why": {"cash_m": {"reason": f"Updated Q3 balance [f:{fresh_fid}]"}}},
         )
         k4_f = _by_id(dcf_check.check_run(store, r_cited_f, on="2026-10-20"), "K4")
         assert k4_f and [f.severity for f in k4_f] == ["flag"]
+
+        # 2b. Negative bypass checks: fabricated [p:999999], cross-issuer [p:other_pid], or
+        # citing the stale filing's own [f:stale_fid] must NOT downgrade -> ESCALATE
+        for bad_cite in ("[p:999999]", f"[p:{other_pid}]", f"[f:{stale_fid}]"):
+            r_bad = kit.saved(
+                store,
+                "STLE",
+                "driver:acv",
+                synthetic.ACV | {"cash_m": 2_000.0, "balance_date": bal_q3_2026},
+                source={"why": {"cash_m": {"reason": f"Claimed cash {bad_cite}"}}},
+            )
+            k4_bad = _by_id(dcf_check.check_run(store, r_bad, on="2026-10-20"), "K4")
+            assert any(f.severity == "escalate" for f in k4_bad), (
+                f"Expected escalate for {bad_cite}, got {k4_bad}"
+            )
 
         # 3. Stale facts cash WITHOUT primary cite in why["cash_m"] (even with seed from_facts
         # [f:id] or non-primary [s:1] in why) -> ESCALATE
@@ -579,7 +614,9 @@ def test_k4_stale_filing_cash_guard(tmp_path: Path) -> None:
 
         # 4. Current filing cash (<= 180 days: 2026-06-30 vs 2026-09-30 = 92 days) WITH [p:id] -> ESCALATE
         _add_fact(store, "CURR", "fin:cash_and_equivalents", "2026-06-30", "Q2", 1_000e6)
-        curr_pid = _add_passage(store, "CURR", "Balance sheet cash: $2,000 million.")
+        curr_pid = _add_passage(
+            store, "CURR", "Balance sheet cash: $2,000 million.", period_end="2026-09-30"
+        )
         r_curr = kit.saved(
             store,
             "CURR",

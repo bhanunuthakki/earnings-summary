@@ -364,7 +364,8 @@ def test_fix2_save_gate_error_details_and_excluded_peers_repair_or_drop(tmp_path
 
 def test_fix3_auto_refresh_stale_carried_cash_m(tmp_path: Path) -> None:
     with closing(kit.store_for(tmp_path, "ONON", "SAME", "IPO1")) as store:
-        # 3a: Strictly fresher filing (2026-03-31 > prior balance_date 2025-12-31) in ONON's CHF
+        # 3a: Real fcff run (uses source["balance_as_of"], NO balance_date) with strictly fresher
+        # filing (2026-03-31 > balance_as_of 2025-12-31) refreshes cash_m cleanly
         f_cash = _add_fact(
             store,
             "ONON",
@@ -386,26 +387,33 @@ def test_fix3_auto_refresh_stale_carried_cash_m(tmp_path: Path) -> None:
             currency="CHF",
         )
         stale_inputs = synthetic.FCFF | {
-            "balance_date": dt.date(2025, 12, 31).toordinal(),
             "fiscal_year_end": dt.date(2026, 12, 31).toordinal(),
             "valuation_date": dt.date(2026, 5, 15).toordinal(),
             "cash_m": 400.0,
         }
+        stale_src = {"balance_as_of": "2025-12-31"}
         chgs, reasons, ffacts = dcf_assume.refresh_cash_changes(
-            store, "ONON", stale_inputs, {}, set(), "2026-05-15"
+            store, "ONON", stale_inputs, stale_src, set(), "2026-05-15", engine="fcff"
         )
         assert float(chgs["cash_m"]) == pytest.approx(650.0)
         assert f"[f:{f_cash}]" in reasons["cash_m"] and f"[f:{f_sti}]" in reasons["cash_m"]
         assert f"[f:{f_cash}]" in ffacts["cash_m"] and f"[f:{f_sti}]" in ffacts["cash_m"]
 
+        # Coupled driver:* run MUST NOT advance cash_m alone ahead of balance_date/debt/ytd:quarters
+        driver_stale = stale_inputs | {"balance_date": dt.date(2025, 12, 31).toordinal()}
+        chgs_drv, _, _ = dcf_assume.refresh_cash_changes(
+            store, "ONON", driver_stale, {}, set(), "2026-05-15", engine="driver:units_dtc"
+        )
+        assert chgs_drv == {}
+
         # Owner override is honored even when filing is strictly fresher
         chgs_own, _, _ = dcf_assume.refresh_cash_changes(
-            store, "ONON", stale_inputs, {}, {"cash_m"}, "2026-05-15"
+            store, "ONON", stale_inputs, stale_src, {"cash_m"}, "2026-05-15", engine="fcff"
         )
         assert chgs_own == {}
 
         # End-to-end propose() puts refreshed cash_m into Pass-1 context and save() persists it
-        kit.saved(store, "ONON", "fcff", stale_inputs)
+        kit.saved(store, "ONON", "fcff", stale_inputs, source=stale_src)
         captured: list[str] = []
         ans_on = _fcff_answer(terminal_method="Exit multiple", terminal_capex_da=1.10)
 
@@ -428,6 +436,7 @@ def test_fix3_auto_refresh_stale_carried_cash_m(tmp_path: Path) -> None:
         assert f"[f:{f_sti}]" in saved_detail["source"]["from_facts"]["cash_m"]
 
         # 3b: Same-period carried cash > 1.05 * filing_liquid_cash without [p:id] -> refreshes
+        # (including on coupled driver:* runs since period matches balance_date)
         _add_fact(store, "SAME", "fin:cash_and_equivalents", "2025-12-31", "FY", 600e6)
         f_mkt = _add_fact(
             store, "SAME", "fin:marketable_securities_non_current", "2025-12-31", "FY", 200e6
@@ -440,7 +449,7 @@ def test_fix3_auto_refresh_stale_carried_cash_m(tmp_path: Path) -> None:
             "cash_m": 950.0,  # > 1.05 * 800m
         }
         chgs_same, _, _ = dcf_assume.refresh_cash_changes(
-            store, "SAME", same_in, {}, set(), "2026-03-01"
+            store, "SAME", same_in, {}, set(), "2026-03-01", engine="driver:units_dtc"
         )
         assert float(chgs_same["cash_m"]) == pytest.approx(800.0)
 
@@ -453,6 +462,7 @@ def test_fix3_auto_refresh_stale_carried_cash_m(tmp_path: Path) -> None:
             strat_src,
             set(),
             "2026-03-01",
+            engine="driver:units_dtc",
         )
         assert float(chgs_nodbl["cash_m"]) == pytest.approx(600.0)
         assert f"[f:{f_mkt}]" not in ffacts_nodbl["cash_m"]
@@ -468,18 +478,21 @@ def test_fix3_auto_refresh_stale_carried_cash_m(tmp_path: Path) -> None:
             }
         }
         chgs_keep, _, _ = dcf_assume.refresh_cash_changes(
-            store, "SAME", same_in, src_with_p, set(), "2026-03-01"
+            store, "SAME", same_in, src_with_p, set(), "2026-03-01", engine="driver:units_dtc"
         )
         assert chgs_keep == {}
 
-        # 3c: Rolled-forward post-IPO balance_date (newer than latest 10-Q) is NOT clobbered
+        # 3c: Rolled-forward post-IPO balance_as_of (real fcff, newer than 10-Q) is NOT clobbered
         _add_fact(store, "IPO1", "fin:cash_and_equivalents", "2026-03-31", "Q1", 300e6)
-        ipo_in = synthetic.FCFF | {
-            "balance_date": dt.date(2026, 6, 30).toordinal(),
-            "cash_m": 2_500.0,
-        }
+        ipo_in = synthetic.FCFF | {"cash_m": 2_500.0}
         chgs_ipo, _, _ = dcf_assume.refresh_cash_changes(
-            store, "IPO1", ipo_in, {}, set(), "2026-07-15"
+            store,
+            "IPO1",
+            ipo_in,
+            {"balance_as_of": "2026-06-30"},
+            set(),
+            "2026-07-15",
+            engine="fcff",
         )
         assert chgs_ipo == {}
 
@@ -578,3 +591,15 @@ def test_fix5_pass2_driver_guardrails_and_prompt_instructions() -> None:
         assert "curated peers lacking multiples on file" in text
         assert "own multiple history is too short to test" in text
         assert "balance_date" in text and "cash_m" in text and "open:ppe_m" in text
+
+    # 5e: _reconcile_prose_prompt receives post-Pass-2 review_warnings as WARNING bullets
+    rec_p = dcf_assume._reconcile_prose_prompt(  # pyright: ignore[reportPrivateUsage]
+        "SPCX",
+        ["bear:capex:y1"],
+        {"narrative": "old"},
+        diag_both,
+        {},
+        ["negative_cash_floor"],
+        warns_neg,
+    )
+    assert "- WARNING:" in rec_p and "eliminated negative cash years" in rec_p

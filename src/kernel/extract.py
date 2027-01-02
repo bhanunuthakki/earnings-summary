@@ -1058,8 +1058,14 @@ def reread_release(
         for idx, (pid, text) in kept_tables.items()
         if idx in found_by_idx and found_by_idx[idx].text() == text
     }
+    kept_texts = {text for _, text in kept_tables.values()}
     usable = (
-        [table for table in found if table.index in by_table or table.index not in kept_tables]
+        [
+            table
+            for table in found
+            if table.index in by_table
+            or (table.index not in kept_tables and table.text() not in kept_texts)
+        ]
         if have
         else found
     )

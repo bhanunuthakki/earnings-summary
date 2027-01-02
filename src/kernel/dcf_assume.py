@@ -1442,14 +1442,14 @@ def _has_verified_cash_passage_cite(
         if str(entry.get("key") or "") == "cash_m" and isinstance(entry.get("reason"), str):
             blobs.append(str(entry["reason"]))
     ap = cast(Mapping[str, Any], src.get("assumption_pass") or {})
-    why_map = cast(Mapping[str, Any], ap.get("why") or {})
-    why_cash = why_map.get("cash_m")
-    if isinstance(why_cash, str):
-        blobs.append(why_cash)
-    elif isinstance(why_cash, Mapping):
-        blobs.extend(
-            str(v) for v in cast(Mapping[str, Any], why_cash).values() if isinstance(v, str)
-        )
+    for why_holder in (src.get("why"), ap.get("why")):
+        why_cash = cast(Mapping[str, Any], why_holder or {}).get("cash_m")
+        if isinstance(why_cash, str):
+            blobs.append(why_cash)
+        elif isinstance(why_cash, Mapping):
+            blobs.extend(
+                str(v) for v in cast(Mapping[str, Any], why_cash).values() if isinstance(v, str)
+            )
     prov_cash = resolve_carried_provenance(store, ticker, inputs, src, on).get("cash_m")
     if isinstance(prov_cash, str):
         blobs.append(prov_cash)
@@ -1471,18 +1471,19 @@ def refresh_cash_changes(
     source: Mapping[str, Any] | None,
     held_owner: Collection[str],
     on: str,
+    *,
+    engine: str = "",
 ) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     """Auto-refresh stale carried ``cash_m`` from admitted filing liquid cash facts.
 
-    Refreshes when either:
-    - The admitted filing balance-sheet ``period_end`` is strictly newer than the prior run's
-      ``balance_date`` (beyond fiscal-calendar alignment tolerance) and ``cash_m`` differs by >1%;
-    - Or the filing is same-period/newer and carried ``cash_m > 1.05 * filing_liquid_cash`` with
-      no verified primary ``[p:id]`` citation for ``cash_m``.
-
-    Never overwrites an explicit owner override (``"cash_m" in held_owner``), a verified
-    same-period ``[p:id]`` footnote citation, or a run whose ``balance_date`` was rolled past the
-    latest filing (e.g. post-IPO cash).
+    - On ``driver:*`` runs (which carry a coupled ``balance_date`` / ``total_debt_m`` /
+      ``open:*`` / ``ytd:*`` balance sheet), restricts auto-refresh to same-period reconciliation
+      (when carried ``cash_m > 1.05 * filing_liquid_cash`` with no verified ``[p:id]`` citation)
+      so cash is never advanced ahead of debt or ``ytd:quarters`` without a full ``dcf.refresh``.
+    - On ``fcff`` runs (no coupled ``balance_date``, resolved via ``source["balance_as_of"]``),
+      refreshes when the filing is strictly newer than ``balance_as_of`` (>1% diff) or
+      same-period and carried ``cash_m > 1.05 * filing_liquid_cash`` with no verified ``[p:id]``
+      citation; never clobbers a post-IPO rolled-forward ``balance_as_of``.
     """
     if "cash_m" in held_owner or "cash_m" not in inputs:
         return {}, {}, {}
@@ -1502,6 +1503,7 @@ def refresh_cash_changes(
         return {}, {}, {}
 
     src = source or {}
+    ap = cast(Mapping[str, Any], src.get("assumption_pass") or {})
     cites_map = cast(Mapping[str, tuple[str, ...]], bridge.get("cites") or {})
     filed_cash = _number(bridge.get("cash_m"))
     liq_cash = _number(bridge.get("liquid_cash_m"))
@@ -1516,22 +1518,33 @@ def refresh_cash_changes(
     )
     if strategic > 0 and mkt_nc > 0 and target_cash is not None:
         mkt_cites = cites_map.get("marketable_securities_nc_m") or ()
-        strat_refs = " ".join(
-            [
-                *(
-                    str(
-                        cast(Mapping[str, Any], src.get(b) or {}).get("strategic_investments_m")
-                        or ""
-                    )
-                    for b in ("from_facts", "refreshed", "reasons")
-                ),
-                *(
-                    str(entry.get("reason") or "")
-                    for entry in cast(list[dict[str, Any]], src.get("overrides") or [])
-                    if str(entry.get("key") or "") == "strategic_investments_m"
-                ),
-            ]
+        strat_parts: list[str] = [
+            *(
+                str(cast(Mapping[str, Any], src.get(b) or {}).get("strategic_investments_m") or "")
+                for b in ("from_facts", "refreshed", "reasons")
+            ),
+            *(
+                str(entry.get("reason") or "")
+                for entry in cast(list[dict[str, Any]], src.get("overrides") or [])
+                if str(entry.get("key") or "") == "strategic_investments_m"
+            ),
+        ]
+        for why_holder in (src.get("why"), ap.get("why")):
+            why_strat = cast(Mapping[str, Any], why_holder or {}).get("strategic_investments_m")
+            if isinstance(why_strat, str):
+                strat_parts.append(why_strat)
+            elif isinstance(why_strat, Mapping):
+                strat_parts.extend(
+                    str(v)
+                    for v in cast(Mapping[str, Any], why_strat).values()
+                    if isinstance(v, str)
+                )
+        prov_strat = resolve_carried_provenance(store, ticker, inputs, src, on).get(
+            "strategic_investments_m"
         )
+        if isinstance(prov_strat, str):
+            strat_parts.append(prov_strat)
+        strat_refs = " ".join(strat_parts)
         if any(str(c) in strat_refs for c in mkt_cites):
             mkt_set = set(mkt_cites)
             if filed_cash is not None and filed_cash >= target_cash - mkt_nc - 1e-6:
@@ -1546,24 +1559,42 @@ def refresh_cash_changes(
     if target_cash is None or target_cash <= 0 or not target_cites:
         return {}, {}, {}
 
+    is_driver = engine.startswith("driver:") or ("balance_date" in inputs)
+    prior_date: dt.date | None = None
     bal_ord = _number(inputs.get("balance_date"))
     if bal_ord is not None:
-        prior_date = dt.date.fromordinal(int(bal_ord))
+        with suppress(ValueError, OverflowError):
+            prior_date = dt.date.fromordinal(int(bal_ord))
+    elif isinstance(src.get("balance_as_of"), str) and src["balance_as_of"]:
+        with suppress(ValueError):
+            prior_date = dt.date.fromisoformat(str(src["balance_as_of"])[:10])
+
+    if prior_date is not None:
         prior_bal_iso = prior_date.isoformat()
         near_prior = _near_end(period_end, prior_date)
         strictly_fresher = period_end > prior_bal_iso and not near_prior
         same_or_newer = period_end >= prior_bal_iso or near_prior
     else:
+        near_prior = True
         strictly_fresher = False
         same_or_newer = True
 
-    needs_refresh = (
-        strictly_fresher and abs(cur_cash - target_cash) > 0.01 * max(abs(target_cash), 1.0)
-    ) or (
-        same_or_newer
-        and cur_cash > 1.05 * target_cash
-        and not _has_verified_cash_passage_cite(store, ticker, inputs, src, on)
-    )
+    if is_driver:
+        # Coupled balance-sheet driver runs must not advance cash_m alone ahead of balance_date,
+        # total_debt_m, open:*, or ytd:quarters (would distort net debt / double-count stub FCF).
+        needs_refresh = (
+            near_prior
+            and cur_cash > 1.05 * target_cash
+            and not _has_verified_cash_passage_cite(store, ticker, inputs, src, on)
+        )
+    else:
+        needs_refresh = (
+            strictly_fresher and abs(cur_cash - target_cash) > 0.01 * max(abs(target_cash), 1.0)
+        ) or (
+            same_or_newer
+            and cur_cash > 1.05 * target_cash
+            and not _has_verified_cash_passage_cite(store, ticker, inputs, src, on)
+        )
     if not needs_refresh:
         return {}, {}, {}
     cites_str = " ".join(target_cites)
@@ -1585,35 +1616,28 @@ def _enforce_fcff_perpetuity_floor(
     Returns the applied floor when ``changes["terminal_capex_da"]`` is updated, else ``None``."""
     if "terminal_capex_da" in held_owner:
         return None
-    method = (
-        str(changes.get("terminal_method", inputs.get("terminal_method") or "")).strip().lower()
-    )
-    if method != "perpetuity":
+
+    def _eff_str(key: str) -> str:
+        val = changes[key] if (key in changes and key not in held_owner) else inputs.get(key)
+        return str(val or "").strip().lower()
+
+    def _eff_num(key: str) -> float | None:
+        if key in changes and key not in held_owner:
+            return float(changes[key])
+        return _number(inputs.get(key))
+
+    if _eff_str("terminal_method") != "perpetuity":
         return None
-    g_raw = (
-        float(changes["terminal_growth_g"])
-        if "terminal_growth_g" in changes
-        else _number(inputs.get("terminal_growth_g"))
-    )
+    g_raw = _eff_num("terminal_growth_g")
     if g_raw is None or g_raw <= 0.005:
         return None
-    cur_tcd = (
-        float(changes["terminal_capex_da"])
-        if "terminal_capex_da" in changes
-        else _number(inputs.get("terminal_capex_da"))
-    )
+    cur_tcd = _eff_num("terminal_capex_da")
     floor = 1.05
     # When ronic is explicitly set on fcff Perpetuity, KVD TV enforces RR = g / ronic analytically.
     if _number(inputs.get("ronic")) is None:
         da_ratio = _number(inputs.get("da_ratio"))
-        term_margin = (
-            float(changes["terminal_op_margin"])
-            if "terminal_op_margin" in changes
-            else _number(inputs.get("terminal_op_margin"))
-        )
-        tax = (
-            float(changes["tax_rate"]) if "tax_rate" in changes else _number(inputs.get("tax_rate"))
-        )
+        term_margin = _eff_num("terminal_op_margin")
+        tax = _eff_num("tax_rate")
         if (
             da_ratio is not None
             and da_ratio > 0
@@ -1633,8 +1657,7 @@ def _enforce_fcff_perpetuity_floor(
                 nwc_pct = dcf.NWC_PCT if nwc_raw is None else float(nwc_raw)
                 seg_terms: list[float] = []
                 for s in dcf.segments(inputs):
-                    tk = f"seg:{s}:term"
-                    sv = float(changes[tk]) if tk in changes else _number(inputs.get(tk))
+                    sv = _eff_num(f"seg:{s}:term")
                     if sv is not None:
                         seg_terms.append(sv)
                 g_nwc = min(seg_terms) if seg_terms else g_raw
@@ -2924,6 +2947,7 @@ def _reconcile_prose_prompt(
     final_diagnostics: Mapping[str, Any],
     facts_summary: Mapping[str, Any],
     final_flags: Sequence[str],
+    warnings: Sequence[str] = (),
 ) -> str:
     """Compact prose-only reconciliation after Pass 2 edits levers so narrative/reasoning/
     review_reasons cite the FINAL post-Pass-2 diagnostics rather than superseded Pass-1 outputs."""
@@ -2939,6 +2963,7 @@ def _reconcile_prose_prompt(
         if pass2_got.get(k) is not None
     }
     flags_line = ", ".join(f'"{k}"' for k in final_flags) if final_flags else "none"
+    warn_block = "".join(f"- WARNING: {w}\n" for w in warnings)
     return (
         f"You are reconciling ONLY the prose summaries for {ticker} after Pass 2 revised levers "
         f"{list(revised_keys)}. Do NOT change any numeric levers or assumption_records.\n"
@@ -2946,6 +2971,7 @@ def _reconcile_prose_prompt(
         "review_reasons so every fair value, upside, sensitivity rank, cross-check, implied exit "
         "P/E and open REVIEW flag matches <final_diagnostics> and <facts_summary> exactly.\n"
         f"- Required review_reasons keys for open flags: {flags_line}.\n"
+        f"{warn_block}"
         "- Preserve all valid [f:ID]/[s:ID]/[p:ID] cite tokens; state model outputs/derived "
         "directions in separate sentences without cite tokens.\n"
         "- Respect length caps: narrative/reasoning <= 3500, consensus_comparison <= 2500, "
@@ -3022,7 +3048,11 @@ def _exclusions(
     kept: dict[str, str] = {}
     notes: list[str] = []
     for ticker, text in _mapping(got.get("excluded_peers")).items():
-        if not isinstance(text, str) or not text.strip() or len(text) > RECORD_TEXT["anchor"]:
+        if (
+            not isinstance(text, str)
+            or not text.strip()
+            or len(text.strip()) > RECORD_TEXT["anchor"]
+        ):
             notes.append(f"excluded_peers.{ticker} was left out: it needs a short rationale")
             continue
         rendered, failed = _settle(store, text.strip(), issuer_id=issuer_id, guidance=guidance)
@@ -3232,7 +3262,7 @@ def propose(
     sync_from_facts: dict[str, str] = {}
     sync_price_cite: str | None = None
     cash_changes, cash_reasons, cash_ff = refresh_cash_changes(
-        store, ticker, inputs, source, held_owner, on
+        store, ticker, inputs, source, held_owner, on, engine=engine
     )
     synced_changes |= cash_changes
     sync_reasons |= cash_reasons
@@ -3656,6 +3686,7 @@ def propose(
                             diagnostics,
                             _summarize(store, ticker, on, preview, diagnostics, base),
                             review_flags,
+                            review_warnings,
                         )
                         rec_out = _ask(store, ticker, f"{PURPOSE}_reconcile", rec_prompt, complete)
                         rec_status = "error"

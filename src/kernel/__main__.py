@@ -396,7 +396,8 @@ def _command(argv: list[str] | None) -> int:
         "the stored sha256 (--ticker, --limit); deck-notes: read the slide decks on file from "
         "--since not read yet (LLM; --limit, default 3 decks); deck-links: the reported quarters "
         "without a deck and the Google Finance pages to open in the owner's Chrome, or with --links "
-        "the links read there, to download; releases: read kept earnings releases again for release lines added since; "
+        "the links read there, to download; releases: read kept earnings releases from --since "
+        "again for release lines added since (optional --metric filter); "
         "sections: split kept reports from --since again with the current section parser",
     )
     feed.add_argument("--db", type=Path, required=True)
@@ -1102,7 +1103,8 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
                 kept = [
                     doc
                     for doc in kept
-                    if str(doc["period_end"] or doc["filed_at"] or "")[:10] >= args.since
+                    if max(str(doc["period_end"] or "")[:10], str(doc["filed_at"] or "")[:10])
+                    >= args.since
                 ]
             metrics = args.metric or None
             out[ticker] = sum(

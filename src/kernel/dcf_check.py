@@ -2723,22 +2723,66 @@ def _run_balance_date(
     return None
 
 
-def _cash_why_primary_cites(source: Mapping[str, Any]) -> list[str]:
-    """Primary ``[p:id]`` / ``[f:id]`` citations attached to ``cash_m`` in ``why`` (plus
-    carried ``[p:id]`` passage provenance, never counting stale ``from_facts`` ``[f:id]`` seeds)."""
+def _cash_why_primary_cites(
+    store: KernelStore, ticker: str, source: Mapping[str, Any], cash_end: str
+) -> list[str]:
+    """Verified primary ``[p:id]`` / ``[f:id]`` citations attached to ``cash_m`` that belong
+    to ``ticker`` and come from a filing strictly newer than ``cash_end``."""
+    issuer_id = store.issuer_id(ticker)
+    if issuer_id is None:
+        return []
     ap = cast(Mapping[str, Any], source.get("assumption_pass") or {})
-    cites: list[str] = []
+    raw_cites: list[str] = []
     for text, named in _note_text([source.get("why"), ap.get("why")], target_key="cash_m"):
         if named:
-            cites.extend(m.group(0) for m in _PRIMARY_CITE.finditer(text))
+            raw_cites.extend(m.group(0) for m in _PRIMARY_CITE.finditer(text))
     for bucket in (
         cast(Mapping[str, Any], source.get("from_facts") or {}),
+        cast(Mapping[str, Any], source.get("refreshed") or {}),
         cast(Mapping[str, Any], source.get("reasons") or {}),
     ):
         raw = bucket.get("cash_m")
         if isinstance(raw, str):
-            cites.extend(m.group(0) for m in _PASSAGE_CITE_INLINE.finditer(raw))
-    return list(dict.fromkeys(cites))
+            raw_cites.extend(m.group(0) for m in _PASSAGE_CITE_INLINE.finditer(raw))
+    if not raw_cites:
+        return []
+
+    verified: list[str] = []
+    pids = list(dict.fromkeys(int(c[3:-1]) for c in raw_cites if c.startswith("[p:")))
+    if pids:
+        valid_pids = store.issuer_passage_ids(issuer_id, pids)
+        if valid_pids:
+            passages = store.passages(ids=sorted(valid_pids))
+            doc_ids = sorted(
+                {int(p["document_id"]) for p in passages if p["document_id"] is not None}
+            )
+            docs = {int(d["id"]): d for d in store.documents_by_id(doc_ids)} if doc_ids else {}
+            for p in passages:
+                doc = docs.get(int(p["document_id"])) if p["document_id"] is not None else None
+                doc_date = (
+                    max(str(doc["period_end"] or "")[:10], str(doc["filed_at"] or "")[:10])
+                    if doc is not None
+                    else ""
+                )
+                if cash_end and (not doc_date or doc_date <= cash_end):
+                    continue
+                verified.append(f"[p:{int(p['id'])}]")
+
+    fids = list(dict.fromkeys(int(c[3:-1]) for c in raw_cites if c.startswith("[f:")))
+    if fids:
+        for row in store.resolution_rows(fids):
+            if (
+                row["issuer_id"] is None
+                or int(row["issuer_id"]) != issuer_id
+                or str(row["status"] or "") != "admitted"
+            ):
+                continue
+            r_end = str(row["period_end"] or "")[:10]
+            if cash_end and (not r_end or r_end <= cash_end):
+                continue
+            verified.append(f"[f:{int(row['id'])}]")
+
+    return list(dict.fromkeys(verified))
 
 
 def _has_documented_override(source: Mapping[str, Any], key: str) -> bool:
@@ -2946,7 +2990,7 @@ def _check_capital_pillar(
         if ref_date is not None and cash_end:
             with contextlib.suppress(ValueError):
                 cash_lag_days = (ref_date - dt.date.fromisoformat(cash_end)).days
-        why_cites = _cash_why_primary_cites(source)
+        why_cites = _cash_why_primary_cites(store, ticker, source, cash_end)
         if cash_lag_days is not None and cash_lag_days > _STALE_CASH_DAYS and why_cites:
             assert ref_date is not None
             findings.append(
