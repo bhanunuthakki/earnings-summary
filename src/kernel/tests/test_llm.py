@@ -954,6 +954,72 @@ def test_agy_recent_status_tracks_ok_auth_recovery_and_fallback(tmp_path: Path) 
         store.close()
 
 
+def test_agy_recent_status_ignores_windows_ssh_session_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    try:
+        # Non-SSH scheduled-task run succeeds; detail_json omits ssh_session.
+        monkeypatch.setattr(llm, "windows_ssh_session", lambda: False)
+        llm.record(
+            store,
+            llm.Completion("ok", llm.MODEL, transport=llm.AGY_TRANSPORT),
+            ticker="TSM",
+            purpose="post_earnings_readout",
+            prompt="p1",
+        )
+        assert "ssh_session" not in json.loads(store.runs("llm_call")[-1]["detail_json"])
+        assert llm.agy_recent_status(store) == "ok"
+
+        # Ad-hoc Windows SSH run hitting DPAPI-locked auth (direct & fallback) must not poison ok.
+        monkeypatch.setattr(llm, "windows_ssh_session", lambda: True)
+        llm.record(
+            store,
+            llm.LLMError("auth", model=llm.MODEL, transport=llm.AGY_TRANSPORT),
+            ticker="TSM",
+            purpose="owner_bar_grade",
+            prompt="p2",
+        )
+        assert json.loads(store.runs("llm_call")[-1]["detail_json"]).get("ssh_session") is True
+        llm.record(
+            store,
+            llm.Completion(
+                "fallback-ok",
+                llm.FALLBACK_MODEL,
+                transport=llm.FACTORY_TRANSPORT,
+                primary_error=f"{llm.AGY_TRANSPORT}:auth",
+            ),
+            ticker="TSM",
+            purpose="commitments",
+            prompt="p3",
+        )
+        assert json.loads(store.runs("llm_call")[-1]["detail_json"]).get("ssh_session") is True
+        assert llm.agy_recent_status(store) == "ok"
+
+        # A real non-SSH auth failure still marks auth_failed, and an SSH ok cannot mask it.
+        monkeypatch.setattr(llm, "windows_ssh_session", lambda: False)
+        llm.record(
+            store,
+            llm.LLMError("auth", model=llm.MODEL, transport=llm.AGY_TRANSPORT),
+            ticker="TSM",
+            purpose="post_earnings_readout",
+            prompt="p4",
+        )
+        assert llm.agy_recent_status(store) == "auth_failed"
+
+        monkeypatch.setattr(llm, "windows_ssh_session", lambda: True)
+        llm.record(
+            store,
+            llm.Completion("ssh-file-ok", llm.MODEL, transport=llm.AGY_TRANSPORT),
+            ticker="TSM",
+            purpose="post_earnings_readout",
+            prompt="p5",
+        )
+        assert llm.agy_recent_status(store) == "auth_failed"
+    finally:
+        store.close()
+
+
 # --- Factory droid CLI transport -------------------------------------------------------------
 
 
