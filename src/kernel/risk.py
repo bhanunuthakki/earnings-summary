@@ -372,7 +372,7 @@ def sync(
     P/E, each followed name's multiples and the revenue-geography facts. A failed name or
     series is reported and skipped; stored days are never stored again."""
     weights = portfolio.book(store, today.isoformat())["weights"]
-    listed = {str(r["ticker"]) for name in roster.LISTS for r in store.owner_list(name)}
+    listed = {str(r["ticker"]) for r in store.owner_list("evaluation")}
     proxies = {*style.PROXIES, *REGIME_PROXIES, *(t for t, _ in BENCHMARKS)}
     names = sorted({*weights, *listed, *proxies} - UNPRICED)
     failed: list[str] = []

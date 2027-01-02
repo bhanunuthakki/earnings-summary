@@ -55,8 +55,8 @@ repository.
     stop at half of today's share count. The cash they leave stays in the company.
 12. Exit returns use the `paid_out` basis (`src/kernel/dcf_exit.py`): constant diluted shares,
     post-balance-date unlevered FCF plus after-tax opening net interest paid out each year,
-    opening net cash at exit, and exact valuation-date `XIRR`. Year-5 (`exit_multiple_y5`, when
-    listed in the spec) and Year-10 (`exit_multiple`) multiples are picked deliberately from market
+    opening net cash at exit, and exact valuation-date `XIRR`. Year-5 (`exit_multiple_y5`, on
+    an FCFF run or when listed in the spec) and Year-10 (`exit_multiple`) multiples are picked deliberately from market
     comps, current/historical multiples, and business prospects at each exit horizon.
     For `platform_fcfe`, the exit P/E (`exit_pe`, or `exit_pe_y5` for Year 5) is held constant
     across bear, base and bull. The scenario multiple lever moves terminal ROE instead.

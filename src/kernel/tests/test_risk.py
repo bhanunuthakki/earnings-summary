@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from kernel import market, portfolio, reader, risk
+from kernel import market, portfolio, reader, risk, roster
 from kernel.store import KernelStore
 
 ON = "2026-11-27"
@@ -542,6 +542,45 @@ def test_sync_backfills_and_risk_page_renders(store: KernelStore, tmp_path: Path
     page = reader.risk_page(store, tmp_path, {"t": "AAA", "w": "5"})
     assert "Margin of safety" in page and "Tax funding ladder unavailable" in page
     assert "Resulting weight" in page
+
+
+def test_sync_skips_watchlist_names(store: KernelStore) -> None:
+    """Watchlist is name tracking only (``roster.PRESCRIBED['Watchlist']`` is empty): ``risk.sync``
+    fetches closes, multiples and geography for evaluation names, never watchlist names."""
+    roster.change(store, "evaluation", "EVAL", add=True)
+    roster.change(store, "watchlist", "SEEN", add=True)
+    seen_bars: list[str] = []
+    seen_info: list[str] = []
+
+    class Source:
+        def quote(self, ticker: str) -> dict[str, Any]:
+            return {}
+
+        def history(self, ticker: str, start: str) -> list[tuple[str, float]]:
+            return []
+
+        def bars(self, ticker: str, start: str) -> list[market.Bar]:
+            seen_bars.append(ticker)
+            return [market.Bar(d, 50.0) for d in _days(start, 2)]
+
+        def estimates(self, ticker: str) -> dict[str, list[dict[str, Any]]]:
+            return {}
+
+    def info(ticker: str) -> dict[str, Any]:
+        seen_info.append(ticker)
+        return {"trailingPE": 18.0}
+
+    got = risk.sync(
+        store,
+        Source(),
+        today=dt.date(2026, 11, 29),
+        fred=lambda code, start: [],
+        info=info,
+    )
+    assert got["status"] == "ok"
+    assert "EVAL" in seen_bars and "EVAL" in seen_info
+    assert "SEEN" not in seen_bars and "SEEN" not in seen_info
+    assert store.series("price:SEEN") == [] and store.series("multiples:SEEN") == []
 
 
 def test_look_through_uses_only_the_etfs_latest_snapshot(store: KernelStore) -> None:
