@@ -23,7 +23,18 @@ from typing import Any, cast
 
 import pytest
 
-from kernel import dcf, dcf_assume, dcf_check, dcf_drivers, dcf_exit, dcf_terminal, llm
+from kernel import (
+    dcf,
+    dcf_assume,
+    dcf_check,
+    dcf_diagnostics,
+    dcf_drivers,
+    dcf_exit,
+    dcf_terminal,
+    extract,
+    llm,
+    release,
+)
 from kernel.store import KernelStore
 from kernel.tests import dcf_sheet_kit as kit
 from kernel.tests import dcf_synthetic as synthetic
@@ -413,17 +424,18 @@ def test_fix5_per_case_ronic_and_bear_autocap(tmp_path: Path) -> None:
     assert out_ex["10"]["implied_g"] is None
 
 
-# --- Fix 6: Non-USD borrower cost of debt in D1 ----------------------------------------------
+# --- Fix 6: Cost of debt below risk-free rate -> informational FLAG; invalid coupons -> BLOCK ---
 
 
-def test_fix6_d1_non_usd_cost_of_debt_scoping(tmp_path: Path) -> None:
+def test_fix6_d1_all_currency_cost_of_debt_policy(tmp_path: Path) -> None:
     with closing(kit.store_for(tmp_path, "DKCO", "USCO")) as store:
         base_in = synthetic.FCFF | {
             "risk_free_rate": 0.0484,
             "total_debt_m": 5_000.0,
             "cost_of_debt": 0.042,
         }
-        # Non-USD borrower at 4.20% under US 10Y (4.84%) clears D1 cleanly
+        # Both foreign-jurisdiction borrowers (DKK/EUR) and legacy low-rate USD fixed tranches
+        # downgrade cod < rf - 50bp (0 <= cod <= 25%) to informational FLAG (zero blocks/escalations).
         r_dk = kit.saved(store, "DKCO", "fcff", base_in)
         r_dk = cast(
             Any,
@@ -434,27 +446,34 @@ def test_fix6_d1_non_usd_cost_of_debt_scoping(tmp_path: Path) -> None:
                 ),
             },
         )
-        assert not _by_id(dcf_check.check_run(store, r_dk), "D1")
+        d1_dk = _by_id(dcf_check.check_run(store, r_dk), "D1")
+        assert d1_dk and all(f.severity == "flag" for f in d1_dk)
 
-        # Bogus coupon <= 0.5% on non-USD borrower with debt still escalates D1
-        r_dk_bogus = kit.saved(store, "DKCO", "fcff", base_in | {"cost_of_debt": 0.004})
-        r_dk_bogus = cast(
-            Any,
-            {
-                **dict(r_dk_bogus),
-                "detail_json": json.dumps(
-                    json.loads(r_dk_bogus["detail_json"])
-                    | {"history": {"currency": "DKK", "rows": []}}
-                ),
-            },
-        )
-        assert any(
-            f.severity == "escalate" for f in _by_id(dcf_check.check_run(store, r_dk_bogus), "D1")
-        )
-
-        # USD borrower at 4.20% vs US 10Y (4.84%) still escalates D1
         r_us = kit.saved(store, "USCO", "fcff", base_in)
-        assert any(f.severity == "escalate" for f in _by_id(dcf_check.check_run(store, r_us), "D1"))
+        d1_us = _by_id(dcf_check.check_run(store, r_us), "D1")
+        assert d1_us and all(f.severity == "flag" for f in d1_us)
+
+        # cod == 0 with debt == 0 is clean; cod == 0 with debt > 0 emits informational flag
+        r_unlev = kit.saved(
+            store, "USCO", "fcff", base_in | {"total_debt_m": 0.0, "cost_of_debt": 0.0}
+        )
+        assert not _by_id(dcf_check.check_run(store, r_unlev), "D1")
+        r_zero_lev = kit.saved(store, "USCO", "fcff", base_in | {"cost_of_debt": 0.0})
+        d1_z = _by_id(dcf_check.check_run(store, r_zero_lev), "D1")
+        assert d1_z and all(f.severity == "flag" for f in d1_z)
+
+        # Physically invalid coupons (< 0% or > 25%) hard-BLOCK D1 even if risk_free_rate is absent
+        for bad_rate in (-0.01, 0.30):
+            r_bad = kit.saved(store, "USCO", "fcff", base_in | {"cost_of_debt": bad_rate})
+            assert any(
+                f.severity == "block" for f in _by_id(dcf_check.check_run(store, r_bad), "D1")
+            )
+            bad_detail = json.loads(r_bad["detail_json"])
+            bad_detail["inputs"].pop("risk_free_rate", None)
+            r_no_rf = cast(Any, {**dict(r_bad), "detail_json": json.dumps(bad_detail)})
+            assert any(
+                f.severity == "block" for f in _by_id(dcf_check.check_run(store, r_no_rf), "D1")
+            )
 
 
 # --- Fix 7: fcff Perpetuity KVD floor + post-Pass-2 auto-repair ------------------------------
@@ -722,3 +741,189 @@ def test_review_p0_p1_regressions(tmp_path: Path) -> None:
             {"strategic_investments_m"},
         )
         assert "strategic_investments_m" not in stolen
+
+
+def test_wave2b_line_item_index_and_stage_varying_roic(tmp_path: Path) -> None:
+    """Locks in Wave 2b:
+    1. Canonical XBRL ladders cover marketable_securities_non_current and long_term_investments
+       with zero tag collisions across all ladders.
+    2. Generic release_lines.json extracts Cash at bank, Marketable securities, combined cash,
+       and equity-method investments while excluding non-current/non-cash rows cleanly.
+    3. Stage-varying ROIC (Y1-Y5 early CIP buildout vs Y6-Y10 mature incremental ROIC) is emitted
+       by dcf_drivers, surfaced in dcf_diagnostics, and honored by T4 without false BLOCK/ESCALATE.
+    """
+    # 1. XBRL ladder coverage & collision-free check
+    ladders = extract.ladders()
+    by_name = {str(item["line_item"]): item for item in ladders}
+    assert "marketable_securities_non_current" in by_name
+    assert "long_term_investments" in by_name
+    assert [
+        "us-gaap",
+        "AvailableForSaleSecuritiesDebtSecuritiesNoncurrent",
+    ] in by_name["marketable_securities_non_current"]["rungs"]
+    assert [
+        "ifrs-full",
+        "OtherNoncurrentFinancialAssets",
+    ] not in by_name["marketable_securities_non_current"]["rungs"]
+    assert ["us-gaap", "OtherLongTermInvestments"] in by_name["long_term_investments"]["rungs"]
+    assert ["us-gaap", "LongTermInvestments"] not in by_name["long_term_investments"]["rungs"]
+    sti_rungs = [tuple(r) for r in by_name["short_term_investments"]["rungs"]]
+    assert sti_rungs.index(
+        ("ifrs-full", "CurrentFinancialAssetsAtFairValueThroughOtherComprehensiveIncome")
+    ) < sti_rungs.index(("ifrs-full", "OtherCurrentFinancialAssets"))
+    new_ladders = {
+        "short_term_investments",
+        "marketable_securities_non_current",
+        "long_term_investments",
+    }
+    other_tags = {
+        (str(t), str(tag)): str(item["line_item"])
+        for item in ladders
+        if str(item["line_item"]) not in new_ladders
+        for t, tag in item["rungs"]
+    }
+    seen_new: dict[tuple[str, str], str] = {}
+    for name in sorted(new_ladders):
+        for t, tag in by_name[name]["rungs"]:
+            key = (str(t), str(tag))
+            assert key not in other_tags, f"XBRL tag collision {key} with {other_tags[key]}"
+            assert key not in seen_new, f"XBRL tag collision {key} with {seen_new[key]}"
+            seen_new[key] = name
+
+    # 2. Release-table balance-sheet extraction:
+    #    - Preceding prose mentioning "cash flows", "interest income", and "liabilities" must NOT
+    #      suppress Balance Sheet rows.
+    #    - IAS 1 row order ("Other current financial assets" above "Marketable securities") must
+    #      admit Marketable securities (2,201) and NOT pollute cash with derivatives/deposits (90).
+    #    - "Marketable securities" under "Non-current assets" must NOT match short_term_investments.
+    #    - Oxford comma "Cash, cash equivalents, and short-term investments" must match combined cash.
+    html = """
+    <html><body>
+    <p>Operating cash flows rose 12% and interest income grew while total liabilities fell.</p>
+    <p>Consolidated Statements of Assets, Liabilities and Equity (DKK million)</p>
+    <table>
+      <tr><td>ASSETS</td><td>30 Sep 2026</td><td>31 Dec 2025</td></tr>
+      <tr><td>Non-current assets</td><td></td><td></td></tr>
+      <tr><td>Marketable securities</td><td>999</td><td>888</td></tr>
+      <tr><td>Investments in associated companies</td><td>219</td><td>366</td></tr>
+      <tr><td>Current assets</td><td></td><td></td></tr>
+      <tr><td>Other current financial assets</td><td>90</td><td>59</td></tr>
+      <tr><td>Marketable securities</td><td>2,201</td><td>498</td></tr>
+      <tr><td>Cash at bank</td><td>44,151</td><td>26,464</td></tr>
+      <tr><td>Cash, cash equivalents, and short-term investments</td><td>46,352</td><td>26,962</td></tr>
+      <tr><td>Total assets</td><td>599,160</td><td>542,902</td></tr>
+    </table>
+    </body></html>
+    """
+    from kernel import tables as tables_mod
+
+    parsed = tables_mod.parse(html, fye_month=12)
+    got_facts = release.facts_from_tables(
+        parsed,
+        list(range(1, len(parsed) + 1)),
+        ticker="NVOX",
+        issuer_id=1,
+        document_id=1,
+        captured_at="2026-11-04T00:00:00Z",
+        fye_month=12,
+        filed_at="2026-11-04",
+    )
+    admitted: dict[tuple[str, str], float] = {
+        (str(f["metric_key"]), str(f["period_end"])): float(f["value"])
+        for f in got_facts
+        if f["status"] == "admitted"
+    }
+    assert admitted[("fin:cash_and_equivalents", "2026-09-30")] == pytest.approx(44_151e6)
+    assert admitted[("fin:short_term_investments", "2026-09-30")] == pytest.approx(2_201e6)
+    assert admitted[("fin:cash_and_short_term_investments", "2026-09-30")] == pytest.approx(
+        46_352e6
+    )
+    assert admitted[("fin:long_term_investments", "2026-09-30")] == pytest.approx(219e6)
+    assert release.implausible("fin:short_term_investments", -5.0, "2026-09-30", "Q3", "DKK") == (
+        "never_negative"
+    )
+    nf_dir = tmp_path / "nf"
+    nf_dir.mkdir()
+    with closing(kit.store_for(nf_dir, "NFCO")) as nf_store:
+        _add_fact(nf_store, "NFCO", "fin:short_term_investments", "2026-06-30", "6M", 1_000e6)
+        _add_fact(nf_store, "NFCO", "fin:short_term_investments", "2026-09-30", "9M", 1_200e6)
+        nf_id = nf_store.issuer_id("NFCO")
+        assert nf_id is not None
+        assert release.derive_quarters(nf_store, nf_id, 12) == 0
+
+    # 3. Stage-varying ROIC emitted by dcf_drivers, surfaced in dcf_diagnostics, and honored by T4
+    cip_buildout: dict[str, Any] = {
+        **SETS["META"],
+        "ronic": 0.22,
+        "base:capex:y1": 0.45,
+        "base:capex:y2": 0.40,
+        "base:capex:y5": 0.22,
+        "base:capex:y10": 0.14,
+    }
+    res = dcf_drivers.ENGINES["driver:capacity_capex"](cip_buildout)
+    rows = res["rows"]
+    kept = 1.0 - cip_buildout["long_run_tax_rate"]
+    expected_late = (rows[-1]["profit"] * kept - rows[4]["profit"] * kept) / (
+        rows[-2]["capital"] - rows[3]["capital"]
+    )
+    assert res["early_capital_return"]["base"] is not None
+    assert res["late_capital_return"]["base"] == pytest.approx(expected_late, rel=1e-6)
+    assert res["capex_intensity_fade"]["base"] > 0.15
+
+    with closing(kit.store_for(tmp_path, "CIPX")) as store:
+        row = kit.saved(store, "CIPX", "driver:capacity_capex", cip_buildout)
+        detail = json.loads(row["detail_json"])
+        diag, _ = dcf_diagnostics.compute(
+            store, "CIPX", "driver:capacity_capex", row, cip_buildout, detail, None, ON
+        )
+        tc = diag["terminal_checks"]
+        assert tc["early_capital_return"]["base"] is not None
+        assert tc["late_capital_return"]["base"] == pytest.approx(round(expected_late, 4))
+        assert tc["capex_intensity_fade"]["base"] > 0.15
+
+        def _check_t4(
+            *,
+            ronic: float,
+            blended: float,
+            late: float,
+            y10_roic: float,
+            fade: float,
+            early_capex_pct: float = 0.40,
+        ) -> list[dcf_check.Finding]:
+            d = json.loads(row["detail_json"])
+            d["inputs"]["ronic"] = ronic
+            if isinstance(d["outputs"].get("ronic_effective"), dict):
+                d["outputs"]["ronic_effective"]["base"] = ronic
+            d["outputs"]["new_capital_return"]["base"] = blended
+            d["outputs"]["late_capital_return"]["base"] = late
+            d["outputs"]["capex_intensity_fade"]["base"] = fade
+            d["outputs"]["rows"][-1]["return_on_capital"] = y10_roic
+            for idx in range(3):
+                d["outputs"]["rows"][idx]["capex"] = (
+                    d["outputs"]["rows"][idx]["revenue"] * early_capex_pct
+                )
+            tampered = cast(Any, {**dict(row), "detail_json": json.dumps(d)})
+            return _by_id(dcf_check.check_run(store, tampered), "T4")
+
+        # Tightly supported CIP buildout (ronic 22% vs late 24% & Y10 22%) -> FLAG
+        t4_flag = _check_t4(ronic=0.22, blended=0.06, late=0.24, y10_roic=0.22, fade=0.25)
+        assert t4_flag and all(f.severity == "flag" for f in t4_flag)
+        assert any("Stage-varying ROIC" in f.words for f in t4_flag)
+
+        # Moderately aggressive RONIC (+10pp above late/Y10) -> ESCALATE (not silently FLAG!)
+        t4_esc = _check_t4(ronic=0.32, blended=0.06, late=0.24, y10_roic=0.22, fade=0.25)
+        assert t4_esc and all(f.severity == "escalate" for f in t4_esc)
+
+        # Unsupported high RONIC (45% vs late 24%) -> BLOCK
+        t4_blk = _check_t4(ronic=0.45, blended=0.06, late=0.24, y10_roic=0.22, fade=0.25)
+        assert any(f.severity == "block" for f in t4_blk)
+
+        # CIP-lag misattribution loophole (late 35% but steady-state Y10 ROIC 7.7% < WACC) -> BLOCK
+        t4_lag = _check_t4(ronic=0.28, blended=0.06, late=0.35, y10_roic=0.077, fade=0.25)
+        assert any(f.severity == "block" for f in t4_lag)
+
+        # Asset-light firm (early CapEx/rev 2.0% -> 1.3%) cannot spoof buildout fade -> BLOCK
+        t4_light = _check_t4(
+            ronic=0.22, blended=0.06, late=0.24, y10_roic=0.22, fade=0.007, early_capex_pct=0.02
+        )
+        assert any(f.severity == "block" for f in t4_light)

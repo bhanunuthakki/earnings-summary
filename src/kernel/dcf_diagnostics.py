@@ -414,6 +414,18 @@ def compute(
     }
     if outputs.get("new_capital_return") is not None:
         terminal_checks["new_capital_return"] = _by_case_round(outputs.get("new_capital_return"), 4)
+    if outputs.get("early_capital_return") is not None:
+        terminal_checks["early_capital_return"] = _by_case_round(
+            outputs.get("early_capital_return"), 4
+        )
+    if outputs.get("late_capital_return") is not None:
+        terminal_checks["late_capital_return"] = _by_case_round(
+            outputs.get("late_capital_return"), 4
+        )
+    if outputs.get("capex_intensity_fade") is not None:
+        terminal_checks["capex_intensity_fade"] = _by_case_round(
+            outputs.get("capex_intensity_fade"), 4
+        )
     if outputs.get("new_capital_check") is not None:
         terminal_checks["new_capital_check"] = outputs.get("new_capital_check")
     if outputs.get("class_suggested") is not None:
