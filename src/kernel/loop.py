@@ -1664,6 +1664,15 @@ def _pass(
                     asdict(ReadoutResult(ticker, period_end, "skipped_protected"))
                 )
                 continue
+            # For a brand-new quarter (no saved readout yet), read its slide deck before
+            # commitments so guidance on slides feeds both commitments and the new readout.
+            if decks is not None:
+                iid = store.issuer_id(ticker)
+                has_readout = iid is not None and any(
+                    str(r["period_end"])[:10] == period_end for r in store.artifacts_for(iid, KIND)
+                )
+                if not has_readout:
+                    decks.read(ticker, period_end)
             # Extract forward guidance BEFORE writing the readout so the new quarter's readout
             # and snapshot see this quarter's newly admitted guidance immediately.
             with _timed(seconds, "commitments"):

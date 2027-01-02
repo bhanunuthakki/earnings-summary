@@ -169,14 +169,21 @@ def migrate(path: Path) -> list[int]:
     try:
         conn.execute("BEGIN")
         for number in pending:
-            for statement in _statements(MIGRATIONS[number]):
-                conn.execute(statement)
-            if number == 7:
-                _migrate_v7(conn)
-            if number == 8:
-                _migrate_v8(conn)
             if number == 10:
+                exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'guidance'"
+                ).fetchone()
+                if exists is None:
+                    for statement in _statements(MIGRATIONS[number]):
+                        conn.execute(statement)
                 _migrate_v10(conn)
+            else:
+                for statement in _statements(MIGRATIONS[number]):
+                    conn.execute(statement)
+                if number == 7:
+                    _migrate_v7(conn)
+                if number == 8:
+                    _migrate_v8(conn)
             conn.execute(f"PRAGMA user_version = {number}")
         conn.commit()
     except BaseException:
