@@ -205,7 +205,11 @@ def _blocked(args: argparse.Namespace) -> bool:
         args.command == "eval"
         and args.verb == "run"
         and args.purpose
-        and all(p in modeleval.PRIVATE_PURPOSES for p in args.purpose)
+        and all(
+            (r := harness.ROUTES.get(modeleval.KINDS.get(p, ""))) is not None
+            and r.lane == harness.PRIVATE
+            for p in args.purpose
+        )
     ):
         return False
     allow_evening = args.command == "eval" and args.verb not in {"dcf", "cohesion"}

@@ -180,14 +180,20 @@ def _answers(text: str, model: str = "ollama:qwen3.8:27b") -> Any:
     return answer
 
 
-PRIVATE = sorted(p for p, route in harness.ROUTES.items() if route.lane == harness.PRIVATE)
+OWNER_PURPOSES = ["decision_clarity", "portfolio", "tenet_distill"]
 
 
-@pytest.mark.parametrize("purpose", PRIVATE)
+@pytest.mark.parametrize("purpose", OWNER_PURPOSES)
 @pytest.mark.parametrize("model", [llm.MODEL, "claude-opus-5-6", "gemini-4-neon-high"])
 def test_private_work_never_reaches_the_cloud(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, purpose: str, model: str
 ) -> None:
+    monkeypatch.setitem(
+        harness.ROUTES,
+        purpose,
+        harness.Route(harness.OWNER, harness.PRIVATE, "ollama:qwen3.8:27b", "2026-12-31", "test"),
+    )
+
     def cloud(*_: Any, **__: Any) -> llm.Completion:
         raise AssertionError("private work was sent to the cloud")
 
@@ -289,8 +295,16 @@ def test_a_switch_names_the_model_of_the_next_call_and_of_the_monthly_comparison
     ],
 )
 def test_a_switch_that_breaks_a_rule_is_refused(
-    tmp_path: Path, purpose: str, model: str, reason: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, purpose: str, model: str, reason: str
 ) -> None:
+    if reason == "private":
+        monkeypatch.setitem(
+            harness.ROUTES,
+            purpose,
+            harness.Route(
+                harness.OWNER, harness.PRIVATE, "ollama:qwen3.8:27b", "2026-12-31", "test"
+            ),
+        )
     store = _store(tmp_path)
     with pytest.raises(ValueError, match=reason):
         harness.switch(store, purpose, model=model, why="test")
@@ -298,11 +312,16 @@ def test_a_switch_that_breaks_a_rule_is_refused(
     store.close()
 
 
-def test_a_log_row_cannot_open_a_private_purpose(tmp_path: Path) -> None:
+def test_a_log_row_cannot_open_a_private_purpose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    private = harness.Route(
+        harness.OWNER, harness.PRIVATE, "ollama:qwen3.8:27b", "2026-12-31", "test"
+    )
+    monkeypatch.setitem(harness.ROUTES, "portfolio", private)
     store = _store(tmp_path)
     harness.sync(store)
     row = json.loads(store.runs(harness.CHANGE)[-1]["detail_json"])
-    private = harness.ROUTES["portfolio"]
     forged = row | {"purpose": "portfolio", "to": "cloud", "model": "claude-opus-5-6"}
     forged["entry"] = [private.lane, private.model, private.since]
     store.begin()
@@ -356,14 +375,12 @@ def test_a_route_change_is_logged_once(tmp_path: Path, monkeypatch: pytest.Monke
     store.close()
 
 
-def test_decision_clarity_routes_to_local_qwen3_8b_private_lane(tmp_path: Path) -> None:
+def test_owner_purposes_route_to_cloud_default_model(tmp_path: Path) -> None:
     store = _store(tmp_path)
     try:
-        dc = harness.route(store, "decision_clarity")
-        assert dc.lane == harness.PRIVATE
-        assert dc.model == "ollama:qwen3:8b"
-        pf = harness.route(store, "portfolio")
-        assert pf.lane == harness.PRIVATE
-        assert pf.model == f"{llm.OLLAMA_PREFIX}{llm.OLLAMA_DEFAULT_MODEL}"
+        for purpose in OWNER_PURPOSES:
+            routed = harness.route(store, purpose)
+            assert routed.lane == harness.CLOUD
+            assert routed.model == llm.MODEL
     finally:
         store.close()

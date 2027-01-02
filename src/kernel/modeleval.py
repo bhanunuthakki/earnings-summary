@@ -76,12 +76,13 @@ READING = {
     "tone": "transcript_qa_judgment",
 }
 DCF_PURPOSES = {"dcf": "dcf_assumptions"}
-PRIVATE_PURPOSES = {
+OWNER_PURPOSES = {
     "portfolio": "portfolio",
     "decision_clarity": "decision_clarity",
     "tenet_distill": "tenet_distill",
 }
-KINDS = {**WRITING, **READING, **DCF_PURPOSES, **PRIVATE_PURPOSES}
+PRIVATE_PURPOSES = OWNER_PURPOSES
+KINDS = {**WRITING, **READING, **DCF_PURPOSES, **OWNER_PURPOSES}
 NO_JUDGE_DETERMINISTIC = "not_used_deterministic"
 NO_JUDGE_PRIVATE = "none_private_local_only"
 SWITCH, KEEP, HOLD = "SWITCH_DOWN", "KEEP_INCUMBENT", "HOLD"
@@ -1063,9 +1064,10 @@ def contest_private(
     store: KernelStore,
     cases: Sequence[Mapping[str, Any]],
     *,
-    model: str,
+    incumbent: str,
+    candidate: str,
     complete: Complete,
-    candidate_prompt: str,
+    candidate_prompt: str | None = None,
 ) -> tuple[Tally, dict[str, Any]]:
     tally = Tally()
     summary: dict[str, Any] = {"passed_a": 0, "passed_b": 0, "no_judge": True}
@@ -1075,18 +1077,25 @@ def contest_private(
         ticker = str(case["ticker"])
         row: dict[str, Any] = {"id": case["id"], "prompt_sha256": case.get("prompt_sha256")}
         try:
-            res_a = _run_private_side(store, case, purpose, ticker, model, complete, None)
+            res_a = _run_private_side(store, case, purpose, ticker, incumbent, complete, None)
+        except llm.LLMError as error:
+            if llm.deferrable(error):
+                raise
+            tally.incumbent_errors += 1
+            tally.cases.append(row | {"result": "error", "errors": [error.reason, None]})
+            continue
+        _add_spend(tally, "incumbent", cast(llm.Completion, res_a["done"]))
+        try:
             res_b = _run_private_side(
-                store, case, purpose, ticker, model, complete, candidate_prompt
+                store, case, purpose, ticker, candidate, complete, candidate_prompt
             )
         except llm.LLMError as error:
             if llm.deferrable(error):
                 raise
             tally.candidate_errors += 1
-            tally.cases.append(row | {"result": "error", "errors": [error.reason]})
+            tally.cases.append(row | {"result": "error", "errors": [None, error.reason]})
             continue
-        for side, done in (("incumbent", res_a["done"]), ("candidate", res_b["done"])):
-            _add_spend(tally, side, cast(llm.Completion, done))
+        _add_spend(tally, "candidate", cast(llm.Completion, res_b["done"]))
         tally.judged += 1
         summary["passed_a"] += int(bool(res_a["passed"]))
         summary["passed_b"] += int(bool(res_b["passed"]))
@@ -1175,24 +1184,25 @@ def _run_private_side(
 
 
 def decide_private(
-    tally: Tally, summary: Mapping[str, Any], *, min_n: int = MIN_N
+    tally: Tally, summary: Mapping[str, Any], *, min_n: int = MIN_N, is_private: bool = True
 ) -> tuple[str, str, str]:
+    suffix = "no judge used (private local-only)" if is_private else "no judge used (deterministic)"
     if tally.attempted == 0:
-        return HOLD, "no_cases", "no cases attempted; no judge used (private local-only)"
+        return HOLD, "no_cases", f"no cases attempted; {suffix}"
     rate = tally.candidate_errors / tally.attempted
     if rate >= ERROR_RATE:
         return (
             HOLD,
             "candidate_errored",
-            f"local model failed on {rate:.0%} of cases; no judge used (private local-only)",
+            f"candidate failed on {rate:.0%} of cases; {suffix}",
         )
     if tally.judged < min_n:
         return (
             HOLD,
             "insufficient_data",
-            f"only {tally.judged} private case(s); need {min_n}; no judge used (private local-only)",
+            f"only {tally.judged} owner case(s); need {min_n}; {suffix}",
         )
-    note = f"golden/code checks passed {summary['passed_b']} vs {summary['passed_a']}; no judge used (private local-only)"
+    note = f"golden/code checks passed {summary['passed_b']} vs {summary['passed_a']}; {suffix}"
     if summary["passed_b"] < summary["passed_a"]:
         return KEEP, "fewer_passed", note
     if summary["passed_b"] >= summary["passed_a"]:
@@ -1264,7 +1274,8 @@ def run(
         group = [c for c in cases if c["purpose"] == purpose]
         current = incumbent or _default_incumbent(store, purpose)
         rival = candidate or current
-        if purpose in PRIVATE_PURPOSES:
+        is_private = harness.route(store, KINDS[purpose]).lane == harness.PRIVATE
+        if is_private:
             if not llm.is_ollama(current) or not llm.is_ollama(rival):
                 raise ValueError(f"{purpose} is private: only local Ollama models may run it")
             if candidate_prompt is None:
@@ -1294,8 +1305,11 @@ def run(
                 "judge": None,
                 "judge_independence": NO_JUDGE_DETERMINISTIC,
             }
-        elif purpose in PRIVATE_PURPOSES:
-            judge_detail = {"judge": None, "judge_independence": NO_JUDGE_PRIVATE}
+        elif purpose in OWNER_PURPOSES:
+            judge_detail = {
+                "judge": None,
+                "judge_independence": (NO_JUDGE_PRIVATE if is_private else NO_JUDGE_DETERMINISTIC),
+            }
         else:
             chosen = judge_model_for([current, rival], pinned=judge)
             judge_detail = chosen.detail()
@@ -1310,12 +1324,12 @@ def run(
                         complete_pdf=complete_pdf,
                         candidate_prompt=candidate_prompt,
                     )
-                elif purpose in PRIVATE_PURPOSES:
-                    assert candidate_prompt is not None
+                elif purpose in OWNER_PURPOSES:
                     tally, det_summary = contest_private(
                         store,
                         group,
-                        model=current,
+                        incumbent=current,
+                        candidate=rival,
                         complete=complete,
                         candidate_prompt=candidate_prompt,
                     )
@@ -1352,9 +1366,11 @@ def run(
             assert det_summary is not None
             rec, label, reason = decide_reading(tally, det_summary, min_n=min_n)
             parity_cases = tally.judged if rec == SWITCH else 0
-        elif purpose in PRIVATE_PURPOSES:
+        elif purpose in OWNER_PURPOSES:
             assert det_summary is not None
-            rec, label, reason = decide_private(tally, det_summary, min_n=min_n)
+            rec, label, reason = decide_private(
+                tally, det_summary, min_n=min_n, is_private=is_private
+            )
             parity_cases = int(det_summary.get("passed_b") or 0)
         else:
             chosen = judge_model_for([current, rival], pinned=judge)

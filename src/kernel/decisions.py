@@ -179,11 +179,11 @@ def grade_text(
         }
     if grader is None:
         raise ValueError("grade_text needs a grader callable for non-empty notes")
+    _ = size_usd  # intentionally omitted from LLM context
     context = {
         "ticker": ticker.upper(),
         "action": action,
         "decided_on": decided_on,
-        "size_usd": size_usd,
         "target_weight_pct": target_weight_pct,
         "thesis_then": thesis_then,
     }

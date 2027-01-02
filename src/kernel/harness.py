@@ -42,31 +42,33 @@ class Route(NamedTuple):
     why: str
 
 
-_LOCAL_MODEL = f"{llm.OLLAMA_PREFIX}{llm.OLLAMA_DEFAULT_MODEL}"
-_LOCAL_FAST_MODEL = f"{llm.OLLAMA_PREFIX}qwen3:8b"
 OWNER, READING, WRITING, DCF, JUDGE = "owner", "reading", "writing", "dcf", "judge"
 COMPANY_WORK = {READING, WRITING, DCF}  # only for a company whose list gets it (``roster``)
 
 
-def _private(why: str, *, model: str = _LOCAL_MODEL, since: str = "2026-12-31") -> Route:
-    return Route(OWNER, PRIVATE, model, since, why)
-
-
-def _cloud(group: str, why: str, model: str = llm.MODEL) -> Route:
-    return Route(group, CLOUD, model, "2026-12-31", why)
+def _cloud(group: str, why: str, model: str = llm.MODEL, *, since: str = "2026-12-31") -> Route:
+    return Route(group, CLOUD, model, since, why)
 
 
 _DEFAULT = "the default model of 2026-12-28"
 _PICKED = "picked for each grade: never the family that wrote the work"
 _UNLISTED = _cloud("retired", "not named in ROUTES: no call can use it")
 ROUTES: dict[str, Route] = {
-    "decision_clarity": _private(
-        "the owner's decision notes; 8 of 8 agreed on qwen3:8b (1.5x faster, ~14 GB less RAM)",
-        model=_LOCAL_FAST_MODEL,
+    "decision_clarity": _cloud(
+        OWNER,
+        "owner decision notes (size_usd stripped); local Ollama retired 2027-01-01",
         since="2027-01-01",
     ),
-    "portfolio": _private("the owner's holdings"),
-    "tenet_distill": _private("the owner's journal"),
+    "portfolio": _cloud(
+        OWNER,
+        "owner portfolio Q&A; local Ollama retired 2027-01-01",
+        since="2027-01-01",
+    ),
+    "tenet_distill": _cloud(
+        OWNER,
+        "owner journal distillation; local Ollama retired 2027-01-01",
+        since="2027-01-01",
+    ),
     "call_kpis": _cloud(READING, _DEFAULT),
     "commitments": _cloud(READING, _DEFAULT),
     "deck_notes": _cloud(READING, _DEFAULT),
