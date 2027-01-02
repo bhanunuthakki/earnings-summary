@@ -369,7 +369,7 @@ def test_the_segments_come_in_order() -> None:
         (
             "TSM",
             "fcff",
-            synthetic.FCFF | {"risk_free_rate": 0.016, "fx_to_usd": 0.031, "adr_ratio": 5.0},
+            synthetic.FCFF | {"fx_to_usd": 0.031, "adr_ratio": 5.0},
             {"exit_multiple": "9"},
         ),
     ],
