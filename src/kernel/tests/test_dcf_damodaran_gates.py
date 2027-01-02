@@ -402,7 +402,8 @@ def test_d1_us_10y_plus_crp_convention_and_stale_rf_block(tmp_path: Path) -> Non
         d1_stale = _by_id(dcf_check.check_run(store, row_stale), "D1")
         assert any(f.severity == "block" for f in d1_stale)
 
-        # Sub-risk-free cost_of_debt (>50bp below rf) escalates D1
+        # Sub-risk-free cost_of_debt (>50bp below rf) is informational FLAG (legacy fixed tranches / FX);
+        # physically invalid coupons (< 0% or > 25%) hard-BLOCK D1
         low_cod = synthetic.FCFF | {
             "risk_free_rate": 0.043,
             "total_debt_m": 5_000.0,
@@ -410,7 +411,10 @@ def test_d1_us_10y_plus_crp_convention_and_stale_rf_block(tmp_path: Path) -> Non
         }
         row_cod = kit.saved(store, "CHFC", "fcff", low_cod)
         d1_cod = _by_id(dcf_check.check_run(store, row_cod), "D1")
-        assert any(f.severity == "escalate" for f in d1_cod)
+        assert d1_cod and all(f.severity == "flag" for f in d1_cod)
+
+        bad_cod = kit.saved(store, "CHFC", "fcff", low_cod | {"cost_of_debt": 0.30})
+        assert any(f.severity == "block" for f in _by_id(dcf_check.check_run(store, bad_cod), "D1"))
 
 
 def test_d2_levered_exit_irr_hurdle_and_unlevered_guard(tmp_path: Path) -> None:

@@ -674,10 +674,12 @@ def _effective_ronic(f: Numbers, case: str, wacc: float, inc_roic: float | None 
 
 
 def _capital_check(f: Numbers, rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """What the forecast's investment earns: the yearly return on operating capital, and the
-    profit added for each unit of capital added, against the return the terminal value assumes
-    (``ronic``). Capital is equipment and working balances, without goodwill. It never feeds the
-    value."""
+    """What the forecast's investment earns: yearly return on operating capital, 10Y blended
+    incremental ROIC (``new_capital_return``), and stage-varying incremental ROIC separating
+    early buildout/CIP (``Y1-Y5``, ``early_capital_return``) from mature steady-state returns
+    (``Y6-Y10``, ``late_capital_return``), plus ``capex_intensity_fade`` (early Y1-Y3 avg
+    CapEx/rev minus late Y8-Y10 avg CapEx/rev). Capital is equipment and working balances,
+    without goodwill. It never feeds the value."""
     kept = 1 - f["long_run_tax_rate"]
     opening = f["open:ppe_m"] + f.get("open:receivables_m", 0.0) + f.get("open:inventory_m", 0.0)
     opening = opening - f.get("open:payables_m", 0.0) - f.get("open:deferred_revenue_m", 0.0)
@@ -688,8 +690,40 @@ def _capital_check(f: Numbers, rows: list[dict[str, Any]]) -> dict[str, Any]:
         r["return_on_capital"] = _over(nopat, before)
     added, more = held[-2] - opening, rows[-1]["nopat"] - rows[0]["nopat"]
     got = _over(more, added)
+    early_got: float | None = None
+    late_got: float | None = None
+    if len(rows) >= 6:
+        added_early = held[4] - opening
+        min_early_cap = max(0.05 * max(opening, 0.0), 0.10 * max(added, 0.0))
+        if added_early > 0 and added_early >= min_early_cap:
+            early_got = _over(rows[4]["nopat"] - rows[0]["nopat"], added_early)
+        added_late = held[-2] - held[4]
+        min_late_cap = max(0.05 * max(held[4], 0.0), 0.10 * max(added, 0.0))
+        if added_late > 0 and added_late >= min_late_cap:
+            late_got = _over(rows[-1]["nopat"] - rows[4]["nopat"], added_late)
+    early_cx = [
+        float(r["capex"]) / float(r["revenue"])
+        for r in rows[:3]
+        if float(r.get("revenue") or 0.0) > 0
+    ]
+    late_cx = [
+        float(r["capex"]) / float(r["revenue"])
+        for r in rows[-3:]
+        if float(r.get("revenue") or 0.0) > 0
+    ]
+    capex_fade: float | None = (
+        (sum(early_cx) / len(early_cx)) - (sum(late_cx) / len(late_cx))
+        if early_cx and late_cx
+        else None
+    )
     check = "UNAVAILABLE" if got is None else ("REVIEW" if got < f.get("ronic", RONIC) else "OK")
-    return {"new_capital_return": got, "new_capital_check": check}
+    return {
+        "new_capital_return": got,
+        "early_capital_return": early_got,
+        "late_capital_return": late_got,
+        "capex_intensity_fade": capex_fade,
+        "new_capital_check": check,
+    }
 
 
 def _elapsed(f: Numbers) -> float:
@@ -998,7 +1032,17 @@ def _run(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
             out["credit_min_implied_writeoffs"] = per_case
     each = ("terminal_ebitda_m", "terminal_nopat_m", "implied_g", "treasury_g_multiple")
     each += ("fade_low", "fade_high", "implied_g_check", "fade_check", "cross_check_value")
-    each += ("new_capital_return", "new_capital_check") if kind.capital else ()
+    each += (
+        (
+            "new_capital_return",
+            "early_capital_return",
+            "late_capital_return",
+            "capex_intensity_fade",
+            "new_capital_check",
+        )
+        if kind.capital
+        else ()
+    )
     out |= {k: {c: done[c].get(k) for c in CASES} for k in each}
     out["guidance"] = base["guidance"]
     last, prior = base["rows"][-1]["revenue"], base["rows"][-2]["revenue"]

@@ -84,6 +84,10 @@ _NEVER_NEGATIVE = frozenset(
         "fin:weighted_avg_shares_diluted",
         "fin:total_assets",
         "fin:cash_and_equivalents",
+        "fin:short_term_investments",
+        "fin:cash_and_short_term_investments",
+        "fin:marketable_securities_non_current",
+        "fin:long_term_investments",
     }
 )
 _MONEY = frozenset({"currency", "per_share"})
@@ -118,8 +122,9 @@ class Line:
     # A stock stated in a trailing column ("Twelve Months Ended July 31": Subscription ARR):
     # the value at that column's end date, read as that quarter.
     at_end: bool = False
-    # A table this line is never read from: by its title or section, or by a header of the row.
+    # A table this line is never read from: by its title/section, section alone, or a header of the row.
     not_context: re.Pattern[str] | None = None
+    not_section: re.Pattern[str] | None = None
     not_header: re.Pattern[str] | None = None
     # Preferred normalized row label when two definitions of one metric appear in the same release.
     prefer: re.Pattern[str] | None = None
@@ -171,6 +176,7 @@ def _line(entry: dict[str, Any]) -> Line:
         instant=bool(entry.get("instant")),
         at_end=bool(entry.get("at_end")),
         not_context=rx("not_context"),
+        not_section=rx("not_section"),
         not_header=rx("not_header"),
         prefer=rx("prefer"),
     )
@@ -330,6 +336,8 @@ def _future(end: str, filed_at: str | None) -> str | None:
 def _excluded(line: Line, table: Table, cell: Cell, row: Sequence[Cell]) -> bool:
     named = line.not_context
     if named and any(named.search(t) for t in (table.context, cell.section, cell.header)):
+        return True
+    if line.not_section and line.not_section.search(normalize(cell.section)):
         return True
     columns = line.not_header
     return columns is not None and any(columns.search(c.header) for c in row)
@@ -720,6 +728,9 @@ _NON_FLOW_METRICS = frozenset(
     {
         "fin:cash_and_equivalents",
         "fin:short_term_investments",
+        "fin:cash_and_short_term_investments",
+        "fin:marketable_securities_non_current",
+        "fin:long_term_investments",
         "fin:total_assets",
         "fin:total_liabilities",
         "fin:total_stockholders_equity",

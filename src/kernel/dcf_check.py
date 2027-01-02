@@ -1519,29 +1519,157 @@ def _check_terminal_pillar(
                     bear_inc = float(ncr_map["bear"])
             elif is_number(ncr):
                 base_inc = float(ncr)
+            late_map: Mapping[str, Any] = (
+                cast(Mapping[str, Any], outputs["late_capital_return"])
+                if isinstance(outputs.get("late_capital_return"), Mapping)
+                else {}
+            )
+            fade_map: Mapping[str, Any] = (
+                cast(Mapping[str, Any], outputs["capex_intensity_fade"])
+                if isinstance(outputs.get("capex_intensity_fade"), Mapping)
+                else {}
+            )
+
+            def _stage_roic_supports(
+                case_name: str,
+                case_ronic_val: float,
+                case_rows_in: list[dict[str, Any]],
+            ) -> tuple[str | None, float | None]:
+                """Whether heavy early buildout/CIP fade + mature Y6-Y10 incremental ROIC
+                and steady-state Y10 operating ROIC support ``case_ronic_val`` despite
+                depressed 10Y blended incremental ROIC. Returns ``('flag' | 'escalate' | None, late_val)``."""
+                if wacc is None:
+                    return None, None
+                tax_rate = (
+                    float(inputs["long_run_tax_rate"])
+                    if is_number(inputs.get("long_run_tax_rate"))
+                    else 0.21
+                )
+
+                def _row_nopat(r: Mapping[str, Any]) -> float | None:
+                    if is_number(r.get("nopat")):
+                        return float(r["nopat"])
+                    if is_number(r.get("profit")):
+                        return float(r["profit"]) * (1.0 - tax_rate)
+                    return None
+
+                raw_late = late_map.get(case_name)
+                late_val: float | None = float(raw_late) if is_number(raw_late) else None
+                if late_val is None and len(case_rows_in) >= 6:
+                    c0 = case_rows_in[0].get("capital")
+                    c4 = case_rows_in[3].get("capital")
+                    c9 = case_rows_in[-2].get("capital")
+                    n5, n10 = _row_nopat(case_rows_in[4]), _row_nopat(case_rows_in[-1])
+                    if is_number(c4) and is_number(c9) and n5 is not None and n10 is not None:
+                        c4_f, c9_f = float(c4), float(c9)
+                        added_late = c9_f - c4_f
+                        total_added = (c9_f - float(c0)) if is_number(c0) else added_late
+                        min_late_cap = max(0.05 * max(c4_f, 0.0), 0.10 * max(total_added, 0.0))
+                        if added_late > 0 and added_late >= min_late_cap:
+                            late_val = (n10 - n5) / added_late
+                if late_val is None or late_val < wacc:
+                    return None, late_val
+
+                # Anchor with steady-state Y10 operating ROIC (closes CIP-lag misattribution):
+                y10_roic: float | None = None
+                if case_rows_in:
+                    raw_y10 = case_rows_in[-1].get("return_on_capital")
+                    if is_number(raw_y10):
+                        y10_roic = float(raw_y10)
+                    elif len(case_rows_in) >= 2:
+                        n10 = _row_nopat(case_rows_in[-1])
+                        c9 = case_rows_in[-2].get("capital")
+                        if n10 is not None and is_number(c9) and float(c9) > 0:
+                            y10_roic = n10 / float(c9)
+                if y10_roic is None or y10_roic < wacc:
+                    return None, late_val
+
+                # Require material early buildout/CIP CapEx intensity (>= 10% early CapEx/rev
+                # and >= 5pp fade to mature Y8-Y10); never override an explicit raw_fade < 0.05.
+                early_cx = [
+                    float(r.get("capex") or 0.0) / float(r["revenue"])
+                    for r in case_rows_in[:3]
+                    if float(r.get("revenue") or 0.0) > 0
+                ]
+                late_cx = [
+                    float(r.get("capex") or 0.0) / float(r["revenue"])
+                    for r in case_rows_in[-3:]
+                    if float(r.get("revenue") or 0.0) > 0
+                ]
+                e_avg = (sum(early_cx) / len(early_cx)) if early_cx else None
+                raw_fade = fade_map.get(case_name)
+                if is_number(raw_fade):
+                    fade_val: float | None = float(raw_fade)
+                elif e_avg is not None and late_cx:
+                    fade_val = e_avg - (sum(late_cx) / len(late_cx))
+                else:
+                    fade_val = None
+                if fade_val is None or fade_val < 0.05:
+                    return None, late_val
+                if e_avg is not None and e_avg < 0.10:
+                    return None, late_val
+
+                # Support tier: tight (+5pp / 1.25x on both late incremental & Y10 steady-state
+                # ROIC) -> informational flag; moderate (+15pp / 1.5x) -> escalate; else unsupported.
+                tight = case_ronic_val <= max(late_val + 0.05, 1.25 * late_val) and (
+                    case_ronic_val <= max(y10_roic + 0.05, 1.25 * y10_roic)
+                )
+                if tight:
+                    return "flag", late_val
+                moderate = case_ronic_val <= max(late_val + 0.15, 1.5 * late_val) and (
+                    case_ronic_val <= max(y10_roic + 0.15, 1.5 * y10_roic)
+                )
+                return ("escalate" if moderate else None), late_val
+
             if base_inc is not None and wacc is not None:
+                base_cip_tier, base_late = _stage_roic_supports("base", base_ronic, rows)
                 if base_inc < wacc and base_ronic > max(wacc + 0.05, 2.0 * max(base_inc, 0.0)):
-                    findings.append(
-                        Finding(
-                            "T4",
-                            "block",
-                            ("run:inputs:ronic", "run:outputs:new_capital_return"),
-                            f"Base incremental ROIC {base_inc:.1%} is below WACC {wacc:.1%} "
-                            f"while RONIC assumes {base_ronic:.1%}",
+                    if base_cip_tier is not None and base_late is not None:
+                        findings.append(
+                            Finding(
+                                "T4",
+                                base_cip_tier,
+                                ("run:inputs:ronic", "run:outputs:new_capital_return"),
+                                f"Stage-varying ROIC (heavy buildout/CIP fade): 10Y blended base "
+                                f"incremental ROIC {base_inc:.1%} is depressed by early buildout "
+                                f"while mature Y6-Y10 incremental ROIC ({base_late:.1%}) supports "
+                                f"RONIC ({base_ronic:.1%})",
+                            )
                         )
-                    )
+                    else:
+                        findings.append(
+                            Finding(
+                                "T4",
+                                "block",
+                                ("run:inputs:ronic", "run:outputs:new_capital_return"),
+                                f"Base incremental ROIC {base_inc:.1%} is below WACC {wacc:.1%} "
+                                f"while RONIC assumes {base_ronic:.1%}",
+                            )
+                        )
                 elif (
                     (base_ronic - base_inc) > 0.15 and base_inc > 0 and base_ronic > 1.5 * base_inc
                 ):
-                    findings.append(
-                        Finding(
-                            "T4",
-                            "escalate",
-                            ("run:inputs:ronic", "run:outputs:new_capital_return"),
-                            f"Assumed RONIC {base_ronic:.1%} exceeds realized base incremental ROIC "
-                            f"{base_inc:.1%} by > 15pp and > 1.5x",
+                    if base_cip_tier == "flag" and base_late is not None:
+                        findings.append(
+                            Finding(
+                                "T4",
+                                "flag",
+                                ("run:inputs:ronic", "run:outputs:new_capital_return"),
+                                f"Stage-varying ROIC (heavy buildout/CIP fade): 10Y blended base "
+                                f"incremental ROIC {base_inc:.1%} trails RONIC {base_ronic:.1%} "
+                                f"while mature Y6-Y10 incremental ROIC is {base_late:.1%}",
+                            )
                         )
-                    )
+                    else:
+                        findings.append(
+                            Finding(
+                                "T4",
+                                "escalate",
+                                ("run:inputs:ronic", "run:outputs:new_capital_return"),
+                                f"Assumed RONIC {base_ronic:.1%} exceeds realized base incremental ROIC "
+                                f"{base_inc:.1%} by > 15pp and > 1.5x",
+                            )
+                        )
             if (
                 bear_inc is not None
                 and bear_ronic is not None
@@ -1551,19 +1679,34 @@ def _check_terminal_pillar(
                 and bear_inc < wacc
                 and bear_ronic > max(wacc + 0.05, 2.0 * max(bear_inc, 0.0))
             ):
-                # Shared scalar RONIC with healthy base inc_ROIC >= WACC -> escalate (not block)
-                shared_scalar_ok = (
-                    "bear:ronic" not in inputs and base_inc is not None and base_inc >= wacc
-                )
-                findings.append(
-                    Finding(
-                        "T4",
-                        "escalate" if shared_scalar_ok else "block",
-                        ("run:inputs:ronic", "run:outputs:new_capital_return"),
-                        f"Bear incremental ROIC {bear_inc:.1%} is below WACC {wacc:.1%} "
-                        f"while {'shared ' if 'bear:ronic' not in inputs else ''}RONIC assumes {bear_ronic:.1%}",
+                bear_rows_t4 = _case_rows(engine, inputs, outputs, scenarios, "bear")
+                bear_cip_tier, bear_late = _stage_roic_supports("bear", bear_ronic, bear_rows_t4)
+                if bear_cip_tier is not None and bear_late is not None:
+                    findings.append(
+                        Finding(
+                            "T4",
+                            bear_cip_tier,
+                            ("run:inputs:ronic", "run:outputs:new_capital_return"),
+                            f"Stage-varying ROIC (heavy buildout/CIP fade): 10Y blended bear "
+                            f"incremental ROIC {bear_inc:.1%} is depressed by early buildout "
+                            f"while mature Y6-Y10 incremental ROIC ({bear_late:.1%}) supports "
+                            f"RONIC ({bear_ronic:.1%})",
+                        )
                     )
-                )
+                else:
+                    # Shared scalar RONIC with healthy base inc_ROIC >= WACC -> escalate (not block)
+                    shared_scalar_ok = (
+                        "bear:ronic" not in inputs and base_inc is not None and base_inc >= wacc
+                    )
+                    findings.append(
+                        Finding(
+                            "T4",
+                            "escalate" if shared_scalar_ok else "block",
+                            ("run:inputs:ronic", "run:outputs:new_capital_return"),
+                            f"Bear incremental ROIC {bear_inc:.1%} is below WACC {wacc:.1%} "
+                            f"while {'shared ' if 'bear:ronic' not in inputs else ''}RONIC assumes {bear_ronic:.1%}",
+                        )
+                    )
 
     # T5: Terminal value share & thin-residual EV
     ev = outputs.get("operating_value_m")
@@ -2039,6 +2182,7 @@ def _check_discount_pillar(
     findings: list[Finding] = []
     # D1: Risk-free rate sanity (owner convention: US 10Y Treasury + country_risk_premium;
     # honors explicit macro:10y_<ccy> only when stored) & cost-of-debt floor
+    rf: float | None = None
     if is_number(inputs.get("risk_free_rate")):
         rf = float(inputs["risk_free_rate"])
         local_10y = _macro_10y(store, rep_ccy, on) if rep_ccy != "USD" else None
@@ -2070,28 +2214,30 @@ def _check_discount_pillar(
                     f"risk_free_rate {rf:.2%} differs from stored US 10Y yield {us_10y:.2%} by > 200bp",
                 )
             )
-        cod = inputs.get("cost_of_debt")
-        debt = float(inputs.get("total_debt_m") or 0.0)
-        if is_number(cod) and debt > 0:
-            cod_f = float(cod)
-            if (rep_ccy == "USD" or local_10y is not None) and cod_f < rf - 0.005 - 1e-9:
-                findings.append(
-                    Finding(
-                        "D1",
-                        "escalate",
-                        ("run:inputs:cost_of_debt",),
-                        f"Pre-tax cost of debt {cod_f:.2%} is > 50bp below risk-free rate {rf:.2%}",
-                    )
+    cod = inputs.get("cost_of_debt")
+    debt = float(inputs.get("total_debt_m") or 0.0)
+    if is_number(cod):
+        cod_f = float(cod)
+        if cod_f < 0.0 or cod_f > 0.25:
+            findings.append(
+                Finding(
+                    "D1",
+                    "block",
+                    ("run:inputs:cost_of_debt",),
+                    f"Pre-tax cost of debt {cod_f:.2%} is outside physically plausible bounds [0%, 25%]",
                 )
-            elif rep_ccy != "USD" and local_10y is None and cod_f <= 0.005:
-                findings.append(
-                    Finding(
-                        "D1",
-                        "escalate",
-                        ("run:inputs:cost_of_debt",),
-                        f"Pre-tax cost of debt {cod_f:.2%} is implausibly low (<= 0.50%) on positive debt",
-                    )
+            )
+        elif debt > 0 and (cod_f == 0.0 or (rf is not None and cod_f < rf - 0.005 - 1e-9)):
+            rf_note = f"risk-free rate {rf:.2%}" if rf is not None else "market yields"
+            findings.append(
+                Finding(
+                    "D1",
+                    "flag",
+                    ("run:inputs:cost_of_debt",),
+                    f"Pre-tax cost of debt {cod_f:.2%} sits > 50bp below {rf_note} "
+                    f"(confirm legacy fixed-rate tranches or lower-rate borrowing jurisdiction)",
                 )
+            )
 
     # D2: Firm vs. Equity discount matching
     wacc = float(outputs["wacc"]) if is_number(outputs.get("wacc")) else None

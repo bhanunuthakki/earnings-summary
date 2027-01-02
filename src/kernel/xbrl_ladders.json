@@ -405,7 +405,19 @@
    ],
    [
     "ifrs-full",
-    "OtherCurrentFinancialAssets"
+    "CurrentFinancialAssetsAtFairValueThroughOtherComprehensiveIncome"
+   ],
+   [
+    "ifrs-full",
+    "CurrentFinancialAssetsAtFairValueThroughProfitOrLoss"
+   ],
+   [
+    "ifrs-full",
+    "CurrentFinancialAssetsAtAmortisedCost"
+   ],
+   [
+    "ifrs-full",
+    "CurrentInvestments"
    ],
    [
     "ifrs-full",
@@ -413,7 +425,7 @@
    ],
    [
     "ifrs-full",
-    "CurrentInvestments"
+    "OtherCurrentFinancialAssets"
    ]
   ]
  },
@@ -425,6 +437,64 @@
    [
     "us-gaap",
     "CashCashEquivalentsAndShortTermInvestments"
+   ]
+  ]
+ },
+ {
+  "line_item": "marketable_securities_non_current",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "AvailableForSaleSecuritiesDebtSecuritiesNoncurrent"
+   ],
+   [
+    "us-gaap",
+    "MarketableSecuritiesNoncurrent"
+   ],
+   [
+    "us-gaap",
+    "AvailableForSaleSecuritiesNoncurrent"
+   ],
+   [
+    "ifrs-full",
+    "NoncurrentFinancialAssetsAtFairValueThroughOtherComprehensiveIncome"
+   ],
+   [
+    "ifrs-full",
+    "NoncurrentFinancialAssetsAtAmortisedCost"
+   ]
+  ]
+ },
+ {
+  "line_item": "long_term_investments",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "OtherLongTermInvestments"
+   ],
+   [
+    "us-gaap",
+    "EquitySecuritiesWithoutReadilyDeterminableFairValueAmount"
+   ],
+   [
+    "us-gaap",
+    "EquityMethodInvestments"
+   ],
+   [
+    "ifrs-full",
+    "InvestmentsAccountedForUsingEquityMethod"
+   ],
+   [
+    "ifrs-full",
+    "InvestmentsInAssociatesAccountedForUsingEquityMethod"
+   ],
+   [
+    "ifrs-full",
+    "InvestmentsInSubsidiariesJointVenturesAndAssociates"
    ]
   ]
  },

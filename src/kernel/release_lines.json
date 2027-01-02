@@ -70,10 +70,44 @@
   },
   {
    "metric": "fin:cash_and_equivalents",
-   "label": "cash and cash equivalents|cash and equivalents",
+   "label": "cash and cash equivalents|cash and equivalents|cash at bank(?: and in hand)?|cash and bank balances",
    "unit": "currency",
    "instant": true,
-   "not_context": "cash flows?|statements? of cash"
+   "not_context": "statements? of cash flows?(?:(?!balance sheets?|financial position).){0,400}$",
+   "not_section": "cash flows?|operating activities|investing activities|financing activities|interest income"
+  },
+  {
+   "metric": "fin:short_term_investments",
+   "label": "marketable securities|short[- ]term investments?|time deposits",
+   "prefer": "marketable securities|short[- ]term investments?",
+   "unit": "currency",
+   "instant": true,
+   "not_context": "statements? of cash flows?(?:(?!balance sheets?|financial position).){0,400}$",
+   "not_section": "non[- ]?current|long[- ]term|other assets|liabilities|cash flows?|interest income"
+  },
+  {
+   "metric": "fin:cash_and_short_term_investments",
+   "label": "cash(?:,| and| &) (?:cash equivalents(?:,? and|,| &) )?(?:marketable securities|short[- ]term investments)",
+   "unit": "currency",
+   "instant": true,
+   "not_context": "statements? of cash flows?(?:(?!balance sheets?|financial position).){0,400}$",
+   "not_section": "cash flows?|operating activities|investing activities|financing activities"
+  },
+  {
+   "metric": "fin:marketable_securities_non_current",
+   "label": "(?:non[- ]?current|long[- ]term) marketable securities",
+   "unit": "currency",
+   "instant": true,
+   "not_context": "statements? of cash flows?(?:(?!balance sheets?|financial position).){0,400}$",
+   "not_section": "cash flows?|operating activities|investing activities|financing activities"
+  },
+  {
+   "metric": "fin:long_term_investments",
+   "label": "(?:other )?long[- ]term investments?|investments in associated companies|equity[- ]method investments?",
+   "unit": "currency",
+   "instant": true,
+   "not_context": "statements? of cash flows?(?:(?!balance sheets?|financial position).){0,400}$",
+   "not_section": "cash flows?|operating activities|investing activities|financing activities"
   },
   {
    "metric": "fin:total_assets",

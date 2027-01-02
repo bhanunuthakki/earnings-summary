@@ -17,15 +17,20 @@ little support, and 0.00 is the stated failure. Do not raise one facet because a
 ## Facet: driver_and_operating_trajectory [weight: 0.40] — Load-bearing drivers and operating path
 1.00: The run isolates the 2-3 variables that move intrinsic value. Unit economics, margins, and
 capital intensity follow from business causality, competitive position, guidance, and consensus, and
-each gap to guidance or consensus has a business reason. The largest judgment leads. Key
-uncertainties, accounting caveats, and the triggers that would break the thesis are plain.
+each gap to guidance or consensus has a business reason. The largest judgment leads. For
+CapEx-heavy or buildout businesses, the trajectory explicitly distinguishes stage-varying ROIC —
+early construction-in-progress (CIP) deployment lag and market-formation phases versus mature
+steady-state capital efficiency. Key uncertainties, accounting caveats, and the triggers that would
+break the thesis are plain.
 0.00: The main driver of value is not disclosed, or the path needs a jump that the run does not
 explain.
 
 ## Facet: terminal_value_and_lifecycle_returns [weight: 0.30] — Terminal value and exit returns
 1.00: The Year-5 and Year-10 exit multiples fit the growth, margins, return on new invested capital
-(RONIC), and lifecycle state expected at each horizon. Gordon-growth cross-checks support them.
-Fair value, exit IRRs, and the cost of equity (`Ke`) tell one consistent story.
+(RONIC), and lifecycle state expected at each horizon, recognizing per-case and stage-varying ROIC
+where early CIP buildout or market-formation phases depress Y1-Y5 returns before mature Y6-Y10
+incremental ROIC supports steady-state RONIC. Gordon-growth cross-checks support them. Fair value,
+exit IRRs, and the cost of equity (`Ke`) tell one consistent story.
 0.00: An exit multiple has no link to the business at that horizon, or an exit return contradicts
 the valuation without an explanation.
 
