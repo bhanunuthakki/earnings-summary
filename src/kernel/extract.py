@@ -1086,7 +1086,11 @@ def reread_release(store: KernelStore, document_id: int) -> int:
         store.ensure_metrics(
             release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in added})
         )
-        store.insert_rows("facts", added)
+        by_cols: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
+        for row in added:
+            by_cols[tuple(row)].append(row)
+        for group in by_cols.values():
+            store.insert_rows("facts", group)
         release.derive_quarters(store, issuer_id, fye_month)
     if split:
         store.ensure_metrics(segments.METRIC_ROWS)
