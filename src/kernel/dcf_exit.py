@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from kernel.dcf_archetypes import DAYS, yearly
-from kernel.dcf_terminal import RONIC, implied_growth
+from kernel.dcf_terminal import RONIC, gordon_value, implied_growth
 
 HORIZONS: tuple[tuple[int, str], ...] = ((5, "exit_multiple_y5"), (10, "exit_multiple"))
 
@@ -109,6 +109,8 @@ def paid_out(
     rows: Sequence[Mapping[str, Any]],
     case: str,
     wacc: float,
+    *,
+    ronic: float | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Compute Option B (``paid_out``) Exit IRR and exit multiples for each configured horizon."""
     from kernel import dcf_drivers  # local import: dcf_drivers imports dcf_exit at top level
@@ -120,7 +122,11 @@ def paid_out(
     debt = float(f["total_debt_m"])
     cost_of_debt = float(f.get("cost_of_debt", 0.0))
     tax_keep = 1.0 - float(f["long_run_tax_rate"])
-    ronic = float(f.get("ronic", RONIC))
+    ronic_val = (
+        float(ronic)
+        if ronic is not None
+        else float(f.get(f"{case}:ronic", f.get("base:ronic", f.get("ronic", RONIC))))
+    )
     ke = float(dcf_drivers.cost_of_equity(f))
     times = [float(t) for t in dcf_drivers._discount_years(f)]  # pyright: ignore[reportPrivateUsage]
     left_days = float(f["fiscal_year_end"]) - float(f["valuation_date"])
@@ -157,7 +163,7 @@ def paid_out(
         )
         ev_sales = ev / revenue if revenue > 0.0 else None
         ev_ufcf = ev / ufcf_n if ufcf_n > 0.0 else None
-        imp_g = implied_growth(ev, nopat_n, wacc, ronic)
+        imp_g = implied_growth(ev, nopat_n, wacc, ronic_val)
         flows: list[tuple[float, float]] = [
             (0.0, purchase),
             *((times[k], payouts[k]) for k in range(horizon)),
@@ -372,7 +378,18 @@ def paid_out_fcff(
         if method == "Perpetuity":
             if wacc <= g:
                 continue
-            ev = fcf * (1.0 + g) / (wacc - g)
+            raw_ronic = f.get("ronic")
+            if (
+                isinstance(raw_ronic, (int, float))
+                and not isinstance(raw_ronic, bool)
+                and float(raw_ronic) > 0.0
+            ):
+                kvd_ev = gordon_value(nopat, g, wacc, float(raw_ronic), mid_year=False)
+                if kvd_ev is None:
+                    continue
+                ev = kvd_ev
+            else:
+                ev = fcf * (1.0 + g) / (wacc - g)
             basis_label = "Perpetuity"
         else:
             raw_mult = f.get(key)

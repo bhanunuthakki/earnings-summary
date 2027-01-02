@@ -170,7 +170,12 @@ def by_definition(i: Mapping[str, Any], case: str, kind: str) -> dict[str, Any]:
     worth = sum(cash / (1 + wacc) ** t for cash, t in zip(flows, times, strict=True))
 
     after_tax = 1 - i["long_run_tax_rate"]
-    nopat, ronic = profits[-1] * after_tax, i.get("ronic", 0.30)
+    more = capitals[9] - capitals[0]
+    inc_roic = (profits[-1] - profits[0]) * after_tax / more if more > 0 else None
+    ronic = i.get(f"{case}:ronic", i.get("base:ronic", i.get("ronic", 0.30)))
+    if f"{case}:ronic" not in i and case == "bear" and inc_roic is not None and inc_roic < wacc:
+        ronic = min(ronic, max(wacc, inc_roic))
+    nopat = profits[-1] * after_tax
     exit_value = ebitda * i[f"{case}:exit_multiple"]
     ended = exit_value
     if i.get("company_class") == "mature":
@@ -179,17 +184,19 @@ def by_definition(i: Mapping[str, Any], case: str, kind: str) -> dict[str, Any]:
     held = i["cash_m"] + i.get("strategic_investments_m", 0.0) - debt
     per_share = (worth + held) / i["diluted_shares_m"]
 
-    low, high = -0.2, wacc - 1e-9  # Gordon rises with growth here: halve to the exit value
-    for _ in range(200):
-        mid = (low + high) / 2
-        low, high = (mid, high) if _gordon(nopat, mid, wacc, ronic) < exit_value else (low, mid)
-    more = capitals[9] - capitals[0]
+    implied_g: float | None = None
+    if ronic > wacc:
+        low, high = -0.2, wacc - 1e-9  # Gordon rises with growth here: halve to the exit value
+        for _ in range(200):
+            mid = (low + high) / 2
+            low, high = (mid, high) if _gordon(nopat, mid, wacc, ronic) < exit_value else (low, mid)
+        implied_g = low
     return {
         "value": per_share * i.get("adr_ratio", 1.0) * i.get("fx_to_usd", 1.0),
         "wacc": wacc,
-        "implied_g": low,
+        "implied_g": implied_g,
         "revenue": revenues,
-        "new_capital": (profits[-1] - profits[0]) * after_tax / more if more > 0 else None,
+        "new_capital": inc_roic,
     }
 
 

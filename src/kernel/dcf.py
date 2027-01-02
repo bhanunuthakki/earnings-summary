@@ -53,6 +53,7 @@ from kernel.dcf_terminal import (
     RONIC,
     fade_check,
     fade_range,
+    gordon_value,
     growth_check,
     implied_growth,
     terminal_policy,
@@ -76,6 +77,8 @@ RULES = {
     1: "the rules before they were numbered",
     2: "debt counts commercial paper, and the current part of long-term debt beside a short-term "
     "tag that leaves it out",
+    3: "FCFF Perpetuity honors optional KVD ronic, and driver models support per-case ronic "
+    "with Bear auto-capped at WACC when Bear incremental ROIC sits below WACC",
 }
 Inputs = dict[str, Any]
 
@@ -188,9 +191,26 @@ def fcff(i: Mapping[str, Any], *, include_exit: bool = True) -> dict[str, Any]:
     ke = capm(f)
     last, method, g = rows[-1], i["terminal_method"], f.get("terminal_growth_g", 0.0)
 
+    kvd_perpetuity = False
+
     def perpetuity() -> tuple[float, float]:
+        nonlocal kvd_perpetuity
         if wacc <= g:
             raise DcfError(f"perpetuity needs WACC {wacc:.4f} above terminal growth {g:.4f}")
+        raw_ronic = f.get("ronic")
+        if raw_ronic is not None and raw_ronic > 0:
+            if raw_ronic <= g:
+                raise DcfError(
+                    f"perpetuity needs RONIC {raw_ronic:.4f} above terminal growth {g:.4f}"
+                )
+            nopat_post_sbc = (last["ebit"] - term_sbc * last["revenue"]) * (1 - tax)
+            tv = gordon_value(nopat_post_sbc, g, wacc, raw_ronic, mid_year=False)
+            if tv is None or (nopat_post_sbc > 0 and tv <= 0):
+                raise DcfError(
+                    f"perpetuity terminal value must be positive for positive NOPAT (WACC {wacc:.4f}, g {g:.4f}, RONIC {raw_ronic:.4f})"
+                )
+            kvd_perpetuity = True
+            return tv, 1.0
         return last["fcf"], (1 + g) / (wacc - g)
 
     def exit_multiple() -> tuple[float, float]:
@@ -246,6 +266,7 @@ def fcff(i: Mapping[str, Any], *, include_exit: bool = True) -> dict[str, Any]:
         "terminal_share": share,
         "guidance": guidance_out,
         "rows": rows,
+        **({"terminal_tv_basis": "kvd_gordon"} if kvd_perpetuity else {}),
     }
     if include_exit and (exit_out := dcf_exit.paid_out_fcff(i, rows, wacc, cost_of_equity=ke)):
         out["exit"] = {"base": exit_out}
@@ -1504,7 +1525,7 @@ def _priced(kept: Mapping[str, Any], price: Any, cite: str, on: str, run: str) -
 # Engine defaults for a new FCFF run. Each is an assumption the owner edits, never a fact.
 SEED_ASSUMED: Inputs = {
     "seg:Total company:term": 0.03,
-    "terminal_capex_da": 1.0,
+    "terminal_capex_da": 1.05,
     "growth_fade_curvature": 2.0,
     "consensus_years": 3,
     "risk_free_rate": 0.045,
@@ -1530,6 +1551,7 @@ _SEED_FACTS = {
 }
 _CASH, _SHORT_INVESTMENTS = "fin:cash_and_equivalents", "fin:short_term_investments"
 _CASH_TOTAL = "fin:cash_and_short_term_investments"
+_MARKETABLE_NC = "fin:marketable_securities_non_current"
 _DEBT_TOTAL, _LONG_DEBT = "fin:total_debt", "fin:long_term_debt"
 _SHORT_DEBT = "fin:short_term_debt"  # with the current part of long-term debt, by its tag
 _CURRENT_LONG_DEBT = "fin:long_term_debt_current_excluding_leases"
@@ -1994,12 +2016,89 @@ def _lease_basis(
     return {"lease_basis": "in_debt"} if held else {}
 
 
+def _fact_ccy(fact: ResolvedFact | None, fallback: str) -> str:
+    if fact is None:
+        return fallback.upper()
+    if fact.currency:
+        return fact.currency.upper()
+    raw_unit = str(fact.unit or "").upper()
+    for suffix in ("_M", "_K", "_B", "_MN", "_BN"):
+        if raw_unit.endswith(suffix):
+            return raw_unit[: -len(suffix)]
+    return raw_unit or fallback.upper()
+
+
+def liquid_cash_ceiling(
+    sheet: Mapping[str, ResolvedFact],
+) -> tuple[float | None, tuple[ResolvedFact, ...], float, tuple[ResolvedFact, ...]]:
+    """Total liquid cash ceiling (in millions) on one balance-sheet date:
+    ``max(cash_and_short_term_investments, cash_and_equivalents + short_term_investments)``
+    (never counting ``short_term_investments`` alone or ``marketable_securities_non_current``
+    alone without cash) plus positive admitted ``fin:marketable_securities_non_current``
+    returned separately so callers can avoid double-counting a security already cited to
+    ``strategic_investments_m``."""
+    from kernel import dcf_history
+
+    c_eq = sheet.get(_CASH)
+    st_inv = sheet.get(_SHORT_INVESTMENTS)
+    c_tot = sheet.get(_CASH_TOTAL)
+    mkt_nc = sheet.get(_MARKETABLE_NC)
+
+    pair_val: float | None = None
+    pair_facts: tuple[ResolvedFact, ...] = ()
+    if c_eq is not None and c_eq.value is not None:
+        eq_m = dcf_history.scale_millions(c_eq)
+        if eq_m >= 0:
+            st_m = (
+                dcf_history.scale_millions(st_inv)
+                if st_inv is not None and st_inv.value is not None
+                else 0.0
+            )
+            if st_inv is not None and st_m > 0:
+                pair_val = eq_m + st_m
+                pair_facts = (c_eq, st_inv)
+            else:
+                pair_val = eq_m
+                pair_facts = (c_eq,)
+
+    tot_m = (
+        dcf_history.scale_millions(c_tot) if c_tot is not None and c_tot.value is not None else None
+    )
+    tot_val = tot_m if (tot_m is not None and tot_m >= 0) else None
+    tot_facts: tuple[ResolvedFact, ...] = (
+        (c_tot,) if tot_val is not None and c_tot is not None else ()
+    )
+
+    if pair_val is not None and (tot_val is None or pair_val >= tot_val):
+        cur_val: float | None = pair_val
+        cur_facts: tuple[ResolvedFact, ...] = pair_facts
+    elif tot_val is not None:
+        cur_val = tot_val
+        cur_facts = tot_facts
+    else:
+        cur_val = None
+        cur_facts = ()
+
+    mkt_val = 0.0
+    mkt_facts: tuple[ResolvedFact, ...] = ()
+    if mkt_nc is not None and mkt_nc.value is not None:
+        nc_m = dcf_history.scale_millions(mkt_nc)
+        if nc_m > 0:
+            mkt_val = nc_m
+            mkt_facts = (mkt_nc,)
+
+    if cur_val is None:
+        return None, (), mkt_val, mkt_facts
+    return cur_val + mkt_val, cur_facts + mkt_facts, mkt_val, mkt_facts
+
+
 def balance_sheet_bridge(store: KernelStore, ticker: str, as_of: str) -> dict[str, Any]:
     """Canonical cash, total debt, net debt, diluted shares, lease basis and cites as of ``as_of``."""
     from kernel import facts
 
     keys = (
         *_BALANCE,
+        _MARKETABLE_NC,
         _SEED_FACTS["revenue"],
         _SEED_FACTS["shares"],
         "fin:common_shares_outstanding",
@@ -2014,6 +2113,8 @@ def balance_sheet_bridge(store: KernelStore, ticker: str, as_of: str) -> dict[st
     period_end = bal_ends[-1] if bal_ends else None
 
     cash_m: float | None = None
+    liquid_cash_m: float | None = None
+    marketable_nc_m = 0.0
     total_debt_m: float | None = None
     net_debt_m: float | None = None
     lease_basis: str | None = None
@@ -2026,7 +2127,24 @@ def balance_sheet_bridge(store: KernelStore, ticker: str, as_of: str) -> dict[st
         if bridge["cash_m"]:
             cash_m = round(_millions(bridge["cash_m"]), 3)
             cites["cash_m"] = tuple(f.cite for _, f in bridge["cash_m"])
-            currency = currency or bridge["cash_m"][0][1].currency or bridge["cash_m"][0][1].unit
+            currency = currency or _fact_ccy(bridge["cash_m"][0][1], issuers.currency(ticker))
+        cash_ccy = (currency or issuers.currency(ticker)).upper()
+        liq_sheet = _at(
+            [
+                f
+                for f in plain
+                if f.metric_key in (_CASH, _SHORT_INVESTMENTS, _CASH_TOTAL, _MARKETABLE_NC)
+                and _fact_ccy(f, cash_ccy) == cash_ccy
+            ],
+            period_end,
+        )
+        liq_val, liq_facts, mkt_val, mkt_facts = liquid_cash_ceiling(liq_sheet)
+        if liq_val is not None:
+            liquid_cash_m = round(liq_val, 3)
+            cites["liquid_cash_m"] = tuple(f.cite for f in liq_facts)
+        if mkt_val > 0:
+            marketable_nc_m = round(mkt_val, 3)
+            cites["marketable_securities_nc_m"] = tuple(f.cite for f in mkt_facts)
         if bridge["total_debt_m"]:
             total_debt_m = round(_millions(bridge["total_debt_m"]), 3)
             cites["total_debt_m"] = tuple(f.cite for _, f in bridge["total_debt_m"])
@@ -2064,6 +2182,8 @@ def balance_sheet_bridge(store: KernelStore, ticker: str, as_of: str) -> dict[st
         "period_end": period_end,
         "currency": currency or issuers.currency(ticker),
         "cash_m": cash_m,
+        "liquid_cash_m": liquid_cash_m,
+        "marketable_securities_nc_m": marketable_nc_m,
         "total_debt_m": total_debt_m,
         "net_debt_m": net_debt_m,
         "diluted_shares_m": diluted_shares_m,
@@ -2603,6 +2723,17 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     sheet = [f for f in plain if f.metric_key in _BALANCE]
     latest_end = max([annual[-1], *(f.period_end for f in sheet)])  # one balance-sheet date
     bridge = _bridge(store, _at(sheet, latest_end))
+    liq_extras = _totals(store, ticker, (_MARKETABLE_NC,), on)
+    liq_sheet = _at(
+        [
+            f
+            for f in (*sheet, *liq_extras)
+            if f.metric_key in (_CASH, _SHORT_INVESTMENTS, _CASH_TOTAL, _MARKETABLE_NC)
+            and _fact_ccy(f, reported) == reported.upper()
+        ],
+        latest_end,
+    )
+    liq_val, liq_facts, mkt_val, _ = liquid_cash_ceiling(liq_sheet)
     missing = {key for key, used in bridge.items() if not used}
     main = [f for f in sheet if f.metric_key in _MAIN_DEBT and f.period_end >= annual[-1]]
     last = max((f.period_end for f in main), default=latest_end)
@@ -2639,6 +2770,13 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     }
     common = shared(store)
     held: dict[str, Any] = {"share_basis": split} if split else {}
+    if liq_val is not None and (
+        mkt_val > 0 or ("cash_m" in balance and liq_val > balance["cash_m"] + 1e-6)
+    ):
+        held["liquid_cash_ceiling"] = {
+            "value_m": round(liq_val, 3),
+            "cites": [f.cite for f in liq_facts],
+        }
     if missing:
         held["balance_missing"] = sorted(missing)
     for near, term in (
@@ -2864,6 +3002,33 @@ def edit(
     }
     if kept_reasons:
         merged_source["reasons"] = kept_reasons
+    # Preserve verified [f:id]/[p:id] provenance on unchanged carried balance keys across edits.
+    from kernel import dcf_assume
+
+    carried_keys = (
+        "strategic_investments_m",
+        "total_debt_m",
+        "cash_m",
+        "diluted_shares_m",
+        "overlay_acv_m",
+        "open:overlay_acv_m",
+    )
+    prev_inputs = cast(dict[str, Any], detail.get("inputs") or {})
+    unchanged_balance = {
+        k: inputs[k]
+        for k in carried_keys
+        if k in inputs
+        and k not in changes
+        and prev_inputs.get(k) == inputs.get(k)
+        and k not in cast(dict[str, Any], merged_source.get("from_facts") or {})
+    }
+    if unchanged_balance:
+        preserved = dcf_assume.resolve_carried_provenance(
+            store, ticker, unchanged_balance, prev_source, on
+        )
+        if preserved:
+            existing_ff = dict(cast(dict[str, str], merged_source.get("from_facts") or {}))
+            merged_source["from_facts"] = preserved | existing_ff
     engine = str(detail["engine"])
     if engine == "fcff" or engine in dcf_drivers.ENGINES:
         from kernel import dcf_assume, dcf_diagnostics
@@ -2926,6 +3091,10 @@ def refresh(store: KernelStore, ticker: str, *, on: str) -> sqlite3.Row:
     detail = json.loads(base["detail_json"])
     price, cite, made_from = float(quote[0]["value"]), f"[s:{quote[0]['id']}]", f"[s:{base['id']}]"
     inputs = {**detail["inputs"], "price": price}
+    prev_source = cast(dict[str, Any], detail.get("source") or {})
+    from kernel import dcf_assume
+
+    preserved_ff = dcf_assume.resolve_carried_provenance(store, ticker, inputs, prev_source, on)
     return save(
         store,
         ticker,
@@ -2937,10 +3106,11 @@ def refresh(store: KernelStore, ticker: str, *, on: str) -> sqlite3.Row:
             "kind": "price_refresh",
             "from_run": made_from,
             "inputs_from": detail.get("source"),
+            **({"from_facts": preserved_ff} if preserved_ff else {}),
             "inputs_as_of": inputs_as_of(base),
-            **_kept_basis(detail.get("source") or {}),
+            **_kept_basis(prev_source),
             **_checks(store, ticker, detail["engine"], inputs, on),
-            **_missing_facts(detail.get("source") or {}),
+            **_missing_facts(prev_source),
             **_shared_from(detail),
             **_priced(_overrides(base, inputs, on=on), price, cite, on, made_from),
         },
