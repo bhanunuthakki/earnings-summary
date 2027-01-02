@@ -354,3 +354,16 @@ def test_a_route_change_is_logged_once(tmp_path: Path, monkeypatch: pytest.Monke
         ("ask", llm.MODEL, llm.FALLBACK_MODEL, "code")
     ]
     store.close()
+
+
+def test_decision_clarity_routes_to_local_qwen3_8b_private_lane(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    try:
+        dc = harness.route(store, "decision_clarity")
+        assert dc.lane == harness.PRIVATE
+        assert dc.model == "ollama:qwen3:8b"
+        pf = harness.route(store, "portfolio")
+        assert pf.lane == harness.PRIVATE
+        assert pf.model == f"{llm.OLLAMA_PREFIX}{llm.OLLAMA_DEFAULT_MODEL}"
+    finally:
+        store.close()

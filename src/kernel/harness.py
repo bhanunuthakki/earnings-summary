@@ -43,12 +43,13 @@ class Route(NamedTuple):
 
 
 _LOCAL_MODEL = f"{llm.OLLAMA_PREFIX}{llm.OLLAMA_DEFAULT_MODEL}"
+_LOCAL_FAST_MODEL = f"{llm.OLLAMA_PREFIX}qwen3:8b"
 OWNER, READING, WRITING, DCF, JUDGE = "owner", "reading", "writing", "dcf", "judge"
 COMPANY_WORK = {READING, WRITING, DCF}  # only for a company whose list gets it (``roster``)
 
 
-def _private(why: str) -> Route:
-    return Route(OWNER, PRIVATE, _LOCAL_MODEL, "2026-12-31", why)
+def _private(why: str, *, model: str = _LOCAL_MODEL, since: str = "2026-12-31") -> Route:
+    return Route(OWNER, PRIVATE, model, since, why)
 
 
 def _cloud(group: str, why: str, model: str = llm.MODEL) -> Route:
@@ -59,7 +60,11 @@ _DEFAULT = "the default model of 2026-12-28"
 _PICKED = "picked for each grade: never the family that wrote the work"
 _UNLISTED = _cloud("retired", "not named in ROUTES: no call can use it")
 ROUTES: dict[str, Route] = {
-    "decision_clarity": _private("the owner's decision notes; 8 of 8 agreed"),
+    "decision_clarity": _private(
+        "the owner's decision notes; 8 of 8 agreed on qwen3:8b (1.5x faster, ~14 GB less RAM)",
+        model=_LOCAL_FAST_MODEL,
+        since="2027-01-01",
+    ),
     "portfolio": _private("the owner's holdings"),
     "tenet_distill": _private("the owner's journal"),
     "call_kpis": _cloud(READING, _DEFAULT),
