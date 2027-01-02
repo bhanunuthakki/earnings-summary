@@ -2700,6 +2700,47 @@ def _has_verified_share_cite(
     return False
 
 
+_STALE_CASH_DAYS = 180
+_PASSAGE_CITE_INLINE = re.compile(r"\[p:(\d+)\]")
+
+
+def _run_balance_date(
+    inputs: Mapping[str, Any], source: Mapping[str, Any], as_of: str
+) -> dt.date | None:
+    raw_bal = inputs.get("balance_date")
+    if is_number(raw_bal):
+        with contextlib.suppress(ValueError, OverflowError):
+            return dt.date.fromordinal(int(raw_bal))
+    elif isinstance(raw_bal, str) and raw_bal:
+        with contextlib.suppress(ValueError):
+            return dt.date.fromisoformat(raw_bal[:10])
+    if isinstance(source.get("balance_as_of"), str) and source["balance_as_of"]:
+        with contextlib.suppress(ValueError):
+            return dt.date.fromisoformat(str(source["balance_as_of"])[:10])
+    if as_of:
+        with contextlib.suppress(ValueError):
+            return dt.date.fromisoformat(as_of[:10])
+    return None
+
+
+def _cash_why_primary_cites(source: Mapping[str, Any]) -> list[str]:
+    """Primary ``[p:id]`` / ``[f:id]`` citations attached to ``cash_m`` in ``why`` (plus
+    carried ``[p:id]`` passage provenance, never counting stale ``from_facts`` ``[f:id]`` seeds)."""
+    ap = cast(Mapping[str, Any], source.get("assumption_pass") or {})
+    cites: list[str] = []
+    for text, named in _note_text([source.get("why"), ap.get("why")], target_key="cash_m"):
+        if named:
+            cites.extend(m.group(0) for m in _PRIMARY_CITE.finditer(text))
+    for bucket in (
+        cast(Mapping[str, Any], source.get("from_facts") or {}),
+        cast(Mapping[str, Any], source.get("reasons") or {}),
+    ):
+        raw = bucket.get("cash_m")
+        if isinstance(raw, str):
+            cites.extend(m.group(0) for m in _PASSAGE_CITE_INLINE.finditer(raw))
+    return list(dict.fromkeys(cites))
+
+
 def _has_documented_override(source: Mapping[str, Any], key: str) -> bool:
     for entry in cast(list[dict[str, Any]], source.get("overrides") or []):
         if str(entry.get("key") or "") == key and str(entry.get("reason") or "").strip():
@@ -2899,15 +2940,36 @@ def _check_capital_pillar(
         and not _has_documented_override(source, "cash_m")
         and float(inputs["cash_m"]) > 1.05 * float(liq_ceiling)
     ):
-        findings.append(
-            Finding(
-                "K4",
-                "escalate",
-                ("run:inputs:cash_m",),
-                f"cash_m ({float(inputs['cash_m']):,.1f}m) exceeds 105% of filing liquid cash & "
-                f"marketable securities ({float(liq_ceiling):,.1f}m)",
+        ref_date = _run_balance_date(inputs, source, as_of)
+        cash_end = str(bridge.get("period_end") or "")[:10]
+        cash_lag_days: int | None = None
+        if ref_date is not None and cash_end:
+            with contextlib.suppress(ValueError):
+                cash_lag_days = (ref_date - dt.date.fromisoformat(cash_end)).days
+        why_cites = _cash_why_primary_cites(source)
+        if cash_lag_days is not None and cash_lag_days > _STALE_CASH_DAYS and why_cites:
+            assert ref_date is not None
+            findings.append(
+                Finding(
+                    "K4",
+                    "flag",
+                    ("run:inputs:cash_m",),
+                    f"cash_m ({float(inputs['cash_m']):,.1f}m) exceeds 105% of stale filing liquid "
+                    f"cash & marketable securities ({float(liq_ceiling):,.1f}m as of {cash_end}, "
+                    f"{cash_lag_days} days older than balance_date {ref_date.isoformat()}); "
+                    f"verified against cited passage ({', '.join(why_cites)})",
+                )
             )
-        )
+        else:
+            findings.append(
+                Finding(
+                    "K4",
+                    "escalate",
+                    ("run:inputs:cash_m",),
+                    f"cash_m ({float(inputs['cash_m']):,.1f}m) exceeds 105% of filing liquid cash & "
+                    f"marketable securities ({float(liq_ceiling):,.1f}m)",
+                )
+            )
 
     # K2: SBC economic expense consistency
     with contextlib.suppress(KeyError, ValueError, TypeError, dcf.DcfError):

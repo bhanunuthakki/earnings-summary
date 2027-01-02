@@ -203,10 +203,13 @@ def _view_faults(root: _Node) -> Iterator[str]:
         yield "view: a cell and its header do not hide together"
     if held.get("LTM") is False:
         yield "view: the last twelve months are hidden"
-    for name, pattern, usual in (("fiscal", _ACTUAL, 2), ("forecast", _FORECAST, 4)):
+    for name, pattern, usual, require_any in (
+        ("fiscal", _ACTUAL, 2, False),
+        ("forecast", _FORECAST, 4, True),
+    ):
         years = [shown for label, shown in held.items() if pattern.fullmatch(label)]
         want = min(usual, len(years))
-        if sum(years) != want or not want:
+        if sum(years) != want or (require_any and not want):
             yield f"view: {sum(years)} {name} years show by default, not {want or usual}"
 
 

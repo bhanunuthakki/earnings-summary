@@ -408,6 +408,11 @@ def _command(argv: list[str] | None) -> int:
     )
     feed.add_argument("--limit", type=int, help="bytes, deck-notes: at most this many documents")
     feed.add_argument("--since", default="2025-01-01", help="first period end or filing date")
+    feed.add_argument(
+        "--metric",
+        action="append",
+        help="releases: only add these metric keys (repeatable)",
+    )
     feed.add_argument("--links", type=Path, help="deck-links: a JSON list (- for stdin), each "
                       '{"ticker", "quarter": "Q3 2026", "label", "url" or null}')  # fmt: skip
     feed.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
@@ -1093,7 +1098,16 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
                 if issuer_id is not None
                 else []
             )
-            out[ticker] = sum(extract.reread_release(store, int(doc["id"])) for doc in kept)
+            if args.since:
+                kept = [
+                    doc
+                    for doc in kept
+                    if str(doc["period_end"] or doc["filed_at"] or "")[:10] >= args.since
+                ]
+            metrics = args.metric or None
+            out[ticker] = sum(
+                extract.reread_release(store, int(doc["id"]), metrics=metrics) for doc in kept
+            )
         else:
             issuer_id = store.issuer_id(ticker)
             out[ticker] = (
