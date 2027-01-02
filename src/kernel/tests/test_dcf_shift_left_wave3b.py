@@ -587,7 +587,7 @@ def test_fix5_pass2_driver_guardrails_and_prompt_instructions() -> None:
     p1_drv = dcf_assume.driver_prompt("SPCX", "evidence", "driver:capacity_capex", spec)
     for text in (p1_fcff, p1_drv, p2):
         assert "25/50/25" in text
-        assert "probability-weighted expected value" in text
+        assert "scenario weights" in text
         assert "curated peers lacking multiples on file" in text
         assert "own multiple history is too short to test" in text
         assert "balance_date" in text and "cash_m" in text and "open:ppe_m" in text

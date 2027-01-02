@@ -1838,8 +1838,9 @@ def _check_terminal_pillar(
 def _intangible_amort_ratio(
     store: KernelStore | None, ticker: str, rep_ccy: str, as_of: str | None
 ) -> float:
-    """Latest recent FY (<= 550 days old) ratio of admitted intangible-asset amortization to
-    revenue (0.0 when absent or stale)."""
+    """Latest recent (<= 550 days old) same-period ratio of admitted intangible-asset
+    amortization to revenue (preferring FY, then cumulative 9M/6M, then quarterly when FY is
+    not on file; 0.0 when absent or stale)."""
     if store is None or not ticker:
         return 0.0
     day = as_of or dt.date.today().isoformat()
@@ -1851,25 +1852,28 @@ def _intangible_amort_ratio(
         ).facts
         if f.dims == "{}"
         and f.value is not None
-        and f.period_type == "FY"
+        and f.period_type in {"FY", "9M", "6M", "Q4", "Q3", "Q2", "Q1"}
         and f.period_end <= day
         and (not f.currency or f.currency.upper() == ccy)
     ]
-    by_end: dict[str, dict[str, float]] = {}
+    by_slot: dict[tuple[str, str], dict[str, float]] = {}
     for f in got:
         val = dcf_history.scale_millions(f)
-        by_end.setdefault(f.period_end, {})[f.metric_key] = (
+        by_slot.setdefault((f.period_end, str(f.period_type)), {})[f.metric_key] = (
             abs(val) if f.metric_key == "fin:amortization_of_intangible_assets" else val
         )
-    pairs: list[tuple[str, float]] = []
-    for end, d in by_end.items():
+    rank = {"FY": 3, "9M": 2, "6M": 1}
+    pairs: list[tuple[int, str, float]] = []
+    for (end, ptype), d in by_slot.items():
         if "fin:amortization_of_intangible_assets" not in d or d.get("fin:revenue", 0.0) <= 0:
             continue
         with contextlib.suppress(ValueError):
             if (dt.date.fromisoformat(day[:10]) - dt.date.fromisoformat(end[:10])).days > 550:
                 continue
-        pairs.append((end, d["fin:amortization_of_intangible_assets"] / d["fin:revenue"]))
-    return max(pairs, key=lambda p: p[0])[1] if pairs else 0.0
+        pairs.append(
+            (rank.get(ptype, 0), end, d["fin:amortization_of_intangible_assets"] / d["fin:revenue"])
+        )
+    return max(pairs, key=lambda p: (p[0], p[1]))[2] if pairs else 0.0
 
 
 def _check_reinvestment_pillar(
@@ -2615,17 +2619,6 @@ def _has_primary_cite(source: Mapping[str, Any], key: str) -> bool:
 _SHARE_CITE_TERMS = re.compile(r"\b(?:shares?|diluted|outstanding|class\s+[ab])\b", re.I)
 
 
-def _shares_to_millions(val: float, unit: str) -> float:
-    u = unit.lower().strip()
-    if u in {"shares_b", "billions", "billion", "b", "bn"}:
-        return val * 1_000.0
-    if u in {"shares_m", "millions", "million", "m", "mn"} or u.endswith("_m"):
-        return val
-    if u in {"shares_k", "thousands", "thousand", "k"} or u.endswith("_k"):
-        return val / 1_000.0
-    return val / 1e6 if abs(val) > 1e5 else val
-
-
 def _is_loss_making_high_sbc(store: KernelStore, ticker: str, rep_ccy: str, as_of: str) -> bool:
     """Whether the issuer's latest admitted recent period (FY or interim, never mixing Q3 and 9M)
     has negative GAAP net income with SBC exceeding 2% of revenue (anti-dilution trap)."""
@@ -2750,7 +2743,7 @@ def _has_verified_share_cite(
                     continue
             except ValueError:
                 continue
-            r_m = _shares_to_millions(float(row["value"]), str(row["unit"] or ""))
+            r_m = dcf.scale_shares_millions(float(row["value"]), str(row["unit"] or ""))
             if dil_val > 0 and abs(r_m / dil_val - 1.0) <= 0.05:
                 return True
     return False
