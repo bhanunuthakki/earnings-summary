@@ -85,7 +85,7 @@ _ADMIN = DriverLever("general_admin", "pct", "down", 0.0, 2.0, "operating_expens
 _SUPPORT = DriverLever("operations", "pct", "down", 0.0, 2.0, "operating_expenses", SUPPORT)
 _END = (
     DriverLever("sbc", "pct", "down", 0.0, 1.0, "stock_compensation"),
-    DriverLever("capex", "pct", "down", 0.0, 2.0, "capital_expenditure"),
+    DriverLever("capex", "pct", "down", 0.0, 3.0, "capital_expenditure"),
     DriverLever(
         "exit_multiple_y5", "turns", "up", 0.1, 100.0, "exit_multiple", EXIT_Y5, anchors=()
     ),
@@ -119,7 +119,7 @@ def _segment_levers(count: int, *more: tuple[str, str, float, float, str]) -> li
     """For each slot its volume path, an optional price path, and what else the kind sets."""
     out: list[DriverLever] = []
     for slot in SLOTS[:count]:
-        out.append(DriverLever(f"{slot}_volume", "pct", "up", -1.0, 5.0, "segment_growth", slot))
+        out.append(DriverLever(f"{slot}_volume", "pct", "up", -1.0, 10.0, "segment_growth", slot))
         price = f"{slot}_price"
         out.append(DriverLever(price, "pct", "up", -0.9, 5.0, "segment_growth", price))
         out += [

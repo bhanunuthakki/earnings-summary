@@ -1,0 +1,160 @@
+{
+  "ticker": "SPCX",
+  "schema": 1,
+  "archetype": "capacity_capex",
+  "margin_basis": "gaap",
+  "overlay": {
+    "enabled": false,
+    "label": null
+  },
+  "segments": [
+    {
+      "key": "seg_a",
+      "label": "Super Intelligence",
+      "units": null,
+      "price": null
+    },
+    {
+      "key": "seg_b",
+      "label": "Connectivity",
+      "units": null,
+      "price": null
+    },
+    {
+      "key": "seg_c",
+      "label": "Space",
+      "units": null,
+      "price": null
+    }
+  ],
+  "levers": [
+    {
+      "key": "seg_a_volume",
+      "label": "Super Intelligence: revenue, growth",
+      "unit": "pct",
+      "better": "up",
+      "disclosed": true
+    },
+    {
+      "key": "seg_b_volume",
+      "label": "Connectivity: revenue, growth",
+      "unit": "pct",
+      "better": "up",
+      "disclosed": true
+    },
+    {
+      "key": "seg_c_volume",
+      "label": "Space: revenue, growth",
+      "unit": "pct",
+      "better": "up",
+      "disclosed": true
+    },
+    {
+      "key": "gross_margin",
+      "label": "Gross margin, before SBC and depreciation",
+      "unit": "pct",
+      "better": "up",
+      "disclosed": false
+    },
+    {
+      "key": "sales_marketing",
+      "label": "Sales and marketing, share of revenue, before SBC and depreciation",
+      "unit": "pct",
+      "better": "down",
+      "disclosed": false
+    },
+    {
+      "key": "research_development",
+      "label": "Research and development, share of revenue, before SBC and depreciation",
+      "unit": "pct",
+      "better": "down",
+      "disclosed": false
+    },
+    {
+      "key": "general_admin",
+      "label": "General and administrative, share of revenue, before SBC and depreciation",
+      "unit": "pct",
+      "better": "down",
+      "disclosed": false
+    },
+    {
+      "key": "sbc",
+      "label": "Stock compensation, share of revenue",
+      "unit": "pct",
+      "better": "down",
+      "disclosed": true
+    },
+    {
+      "key": "capex",
+      "label": "Capital expenditure, share of revenue",
+      "unit": "pct",
+      "better": "down",
+      "disclosed": true
+    },
+    {
+      "key": "exit_multiple_y5",
+      "label": "Mid-horizon EV/EBITDA after stock compensation",
+      "unit": "turns",
+      "better": "up",
+      "disclosed": false
+    },
+    {
+      "key": "exit_multiple",
+      "label": "Terminal EV/EBITDA after stock compensation",
+      "unit": "turns",
+      "better": "up",
+      "disclosed": false
+    }
+  ],
+  "cross_checks": [
+    {
+      "label": "Nameplate compute installed",
+      "metric": "kpi:SPCX:nameplate_compute_gw",
+      "feeds_value": false
+    },
+    {
+      "label": "Super Intelligence adjusted EBITDA",
+      "metric": "kpi:SPCX:si_adjusted_ebitda",
+      "feeds_value": false
+    },
+    {
+      "label": "Starlink consumer subscribers",
+      "metric": "kpi:SPCX:starlink_consumer_subscribers",
+      "feeds_value": false
+    },
+    {
+      "label": "Connectivity adjusted EBITDA",
+      "metric": "kpi:SPCX:connectivity_adjusted_ebitda",
+      "feeds_value": false
+    },
+    {
+      "label": "Total launches",
+      "metric": "kpi:SPCX:total_launches",
+      "feeds_value": false
+    },
+    {
+      "label": "Capital expenditure, as reported",
+      "metric": "fin:capital_expenditure",
+      "feeds_value": false
+    }
+  ],
+  "guidance_tests": [
+    {
+      "line": "revenue"
+    },
+    {
+      "line": "capital_expenditure"
+    },
+    {
+      "line": "adjusted_ebitda_margin"
+    }
+  ],
+  "not_modeled": [
+    "Operating margin of each segment",
+    "Customer-funded data center leases and off-balance-sheet commitments",
+    "Satellite constellation launch cadence and orbital replenishment schedule",
+    "New acquisitions and equity stakes",
+    "Future equity issuance to fund compute buildout",
+    "Exchange rates"
+  ]
+}
