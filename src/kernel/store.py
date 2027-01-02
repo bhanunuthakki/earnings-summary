@@ -607,8 +607,9 @@ class KernelStore:
             params.extend([day, day])
         where = " AND ".join(clauses)
         return self.conn.execute(
-            "SELECT g.*, doc.kind AS doc_kind, doc.source AS doc_source "
+            "SELECT g.*, doc.kind AS doc_kind, doc.source AS doc_source, fact.status AS fact_status "
             "FROM guidance AS g LEFT JOIN documents AS doc ON doc.id = g.document_id "
+            "LEFT JOIN facts AS fact ON fact.id = g.fact_id "
             f"WHERE {where} ORDER BY g.made_period_end DESC, g.id DESC",  # nosec B608
             params,
         ).fetchall()

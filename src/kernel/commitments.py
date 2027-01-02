@@ -1243,12 +1243,15 @@ def standing_guidance(
     as_of: str | None = None,
     *,
     include_segments: bool = True,
+    max_made_period: str | None = None,
 ) -> list[dict[str, Any]]:
     """Standing management guidance from the dedicated ``guidance`` table as of ``as_of``.
 
     Keeps the newest active row per ``(metric_key, segment_dim, target_period_end, target_span,
     accounting_basis, fx_basis, currency)``, preferring written releases/decks over call
-    transcripts within the same ``made_period_end``.
+    transcripts within the same ``made_period_end``. ``max_made_period`` caps ``made_period_end``
+    (allowing 52/53-week same-quarter drift) *before* slot deduplication so an undated future
+    release cannot evict the prior quarter's guidance.
     """
     issuer_id = store.issuer_id(ticker)
     if issuer_id is None:
@@ -1256,6 +1259,14 @@ def standing_guidance(
     rows = store.guidance_rows(issuer_id, status="active", as_of=as_of)
     if not include_segments:
         rows = [r for r in rows if not str(r["segment_dim"] or "").strip()]
+    if max_made_period is not None:
+        cap = max_made_period[:10]
+        rows = [
+            r
+            for r in rows
+            if str(r["made_period_end"] or "")[:10] <= cap
+            or facts.same_quarter(str(r["made_period_end"] or "")[:10], cap)
+        ]
     ordered = sorted(
         rows,
         key=lambda r: (
@@ -1281,7 +1292,13 @@ def standing_guidance(
         {
             "guidance_id": int(r["id"]),
             "fact_id": r["fact_id"],
-            "cite": f"[f:{r['fact_id']}]" if r["fact_id"] is not None else f"[g:{r['id']}]",
+            "cite": (
+                f"[f:{r['fact_id']}]"
+                if r["fact_id"] is not None and r["fact_status"] == "admitted"
+                else f"[p:{r['passage_id']}]"
+                if r["passage_id"] is not None
+                else None
+            ),
             "metric_key": str(r["metric_key"]),
             "segment_dim": str(r["segment_dim"] or ""),
             "made_period_end": str(r["made_period_end"]),

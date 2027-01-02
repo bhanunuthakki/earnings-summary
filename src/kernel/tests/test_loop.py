@@ -1156,7 +1156,7 @@ def test_shared_compact_json_used_across_prompt_builders_and_modeleval_task_char
 
     pre = prebrief.prompt(
         {
-            "guidance_passages": [{"cite": "[p:1]", "text": "x" * 500}],
+            "standing_guidance": [{"cite": "[f:1]", "quote": "x" * 500}],
             "call_tone": [{"period_end": "2026-09-30", "passages": []}],
             "valuation": {"price": {"value": 100.0}},
             "consensus": [{"measure": "eps", "value": 2.0}],
@@ -1165,7 +1165,7 @@ def test_shared_compact_json_used_across_prompt_builders_and_modeleval_task_char
     )
     pre_json = pre.split("<evidence>\n", 1)[1].split("\n</evidence>", 1)[0]
     assert "\n" not in pre_json
-    assert pre_json.index('"valuation":') < pre_json.index('"guidance_passages":')
+    assert pre_json.index('"valuation":') < pre_json.index('"standing_guidance":')
     assert pre_json.index('"consensus":') < pre_json.index('"call_tone":')
 
     res = research.prompt(

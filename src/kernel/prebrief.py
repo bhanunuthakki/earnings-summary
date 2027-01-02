@@ -3,11 +3,10 @@
 evidence, and only the day before the print).
 
 The expected print is last year's same-quarter SEC acceptance + 364 days (the same weekday a
-year on). The brief is due 3 days before it. Evidence is the last readout's bundle without its
-full passages: the facts and code verdicts the next quarter must clear, the last readout's
-"What to verify next quarter" and "What management said", guidance passages, six quarters of
-KPI history and the owner's open watch items and questions. The kernel has no consensus or
-valuation yet (K7), and the brief says so. The body goes through the same gate as a readout,
+year on). The brief is due 3 days before it. Evidence combines ``loop.evidence`` (without full
+passages) with the deterministic ``snapshot.build`` issuer state (standing guidance from the
+``guidance`` table, open loops, calendar, and annual consensus), quarterly consensus, six
+quarters of KPI history, and recent call tone. The body goes through the same gate as a readout,
 with the rule verdicts of the last judged quarter.
 """
 
@@ -15,7 +14,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, cast
 
@@ -24,9 +22,11 @@ from kernel import (
     ask,
     commitments,
     extract,
+    facts,
     issuers,
     loop,
     passages,
+    snapshot,
     thesis,
     valuation,
 )
@@ -39,9 +39,6 @@ MAX_RELEASE_LAG_DAYS = 150  # ignore late backfilled fetch timestamps as proxy f
 DUE_DAYS = 3  # the brief exists this many days before the print
 WINDOW_DAYS = 7  # it is first written this many days before (legacy BRIEF_WINDOW_DAYS)
 REFRESH_DAYS = 1  # changed evidence rewrites it only this close (legacy REFRESH_WINDOW_DAYS)
-GUIDANCE_LIMIT = 12
-DECK_SOURCE = "slide deck"
-GUIDANCE_TERMS = "guidance outlook expect expects expected forecast target"
 NO_TONE = (
     "call tone: the kernel holds fewer than two call transcripts, so the brief draws no tone change"
 )
@@ -50,8 +47,10 @@ NO_CONSENSUS = (
     "beat or miss bar from consensus"
 )
 TONE_CALLS, TONE_PER_CALL = 5, 6  # the last call and up to four before it, as legacy compared
-TONE_TERMS = "confident demand pressure headwind tailwind uncertain expect momentum cautious"
-_SECTIONS = ("What to verify next quarter", "What management said")
+TONE_TERMS = (
+    "guidance outlook expect expects expected forecast target "
+    "confident demand pressure headwind tailwind uncertain momentum cautious"
+)
 RELEASE_KINDS = (
     "sec_earnings_filing",
     "ir_press_release",
@@ -182,11 +181,6 @@ def schedule(store: KernelStore, ticker: str) -> Schedule | None:
     return None
 
 
-def _section(body: str, title: str) -> str:
-    found = re.search(rf"(?ms)^## {re.escape(title)}\s*$(.*?)(?=^## |\Z)", body)
-    return found.group(1).strip() if found else ""
-
-
 def _release_cutoff(store: KernelStore, issuer_id: int, period_end: str) -> dt.date | None:
     """Earliest plausible release date for ``period_end`` (so a pre-earnings brief can never
     retrieve post-release evidence rows even if run or backfilled after the release)."""
@@ -212,51 +206,32 @@ def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]
     assert issuer_id is not None
     thesis.require_if_checked(store, plan.ticker, thesis.get(plan.ticker))
     capped_as_of, priced_day = _pricing_days(store, issuer_id, plan.period_end, as_of)
-    evidence = ask.bundle(store, plan.ticker, GUIDANCE_TERMS, plan.last_period, as_of=priced_day)
-    evidence.pop("passages")  # the full last-quarter text: only its guidance passages stay
-    evidence.pop("question_passages")
-    recent = {int(doc["id"]) for doc in store.period_documents(issuer_id, plan.last_period)}
-
-    def guidance(decks: bool) -> list[dict[str, Any]]:
-        found = passages.search(
-            store, GUIDANCE_TERMS, ticker=plan.ticker, limit=200, any_term=True, decks=decks
-        )
-        found.sort(key=lambda p: p.kind != "deck_note")  # checked notes before raw page text
-        return [
-            {"cite": p.cite, "speaker": p.speaker, "kind": p.kind, "text": p.text}
-            for p in found
-            if p.document_id in recent  # the last quarter's guidance, not an older outlook
-        ][:GUIDANCE_LIMIT]
-
-    slides = [p | {"source": DECK_SOURCE} for p in guidance(decks=True)]
-    evidence["guidance_passages"] = guidance(decks=False) + slides
-    readouts = [
-        row
-        for row in store.artifacts_for(issuer_id, loop.KIND)
-        if str(row["period_end"])[:10] == plan.last_period
-    ]
-    last = store.artifact_by_id(max(int(r["id"]) for r in readouts)) if readouts else None
-    evidence["last_readout"] = (
-        {"artifact_id": int(last["id"])}
-        | {title: _section(str(last["body_md"]), title) for title in _SECTIONS}
-        if last is not None
-        else None
+    snap = snapshot.build(
+        store, plan.ticker, as_of=capped_as_of.isoformat(), max_made_period=plan.last_period
     )
+    evidence = loop.evidence(
+        store, plan.ticker, plan.last_period, as_of=priced_day, include_passages=False
+    )
+    evidence.pop("passages", None)
+    evidence["history"] = ask.metric_history(
+        store, plan.ticker, issuer_id, plan.last_period, {row["cite"] for row in evidence["facts"]}
+    )
+    evidence["calendar"] = asdict(snap.calendar)
+    evidence["standing_guidance"] = [
+        g
+        for g in snap.standing_guidance
+        if g["target_period_end"] >= plan.period_end
+        or facts.same_quarter(g["target_period_end"], plan.period_end)
+    ]
     from kernel import lenses
 
-    open_questions = [
-        row
-        for row in store.journal(issuer_id=issuer_id, status="open")
-        if row["kind"] == "question"
-    ]
-    stale_rt = [
-        row for row in open_questions if lenses.is_earlier_quarter(dict(row), plan.last_period)
-    ]
-    stale_ids = {int(row["id"]) for row in stale_rt}
+    open_questions = list(snap.open_loops.red_team_questions)
+    stale_rt = [row for row in open_questions if lenses.is_earlier_quarter(row, plan.last_period)]
+    stale_ids = {int(row["journal_id"]) for row in stale_rt}
     evidence["owner_open_items"] = [
-        {"kind": row["kind"], "body": row["body"], "created_at": row["created_at"]}
+        {"kind": "question", "body": row["body"], "created_at": row["created_at"]}
         for row in open_questions
-        if int(row["id"]) not in stale_ids
+        if int(row["journal_id"]) not in stale_ids
     ] + [
         {
             "kind": "decision",
@@ -291,11 +266,9 @@ def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]
         for row in found
         if row["value"] is not None
     ]
+    if snap.consensus.estimates:
+        evidence["annual_consensus"] = asdict(snap.consensus)
     evidence["call_tone"] = call_tone(store, plan.ticker, issuer_id, through=plan.last_period)
-    from kernel import drivers as _drivers
-
-    if model := _drivers.owner_model(store, plan.ticker, priced_day.isoformat()):
-        evidence["owner_dcf"] = _drivers.owner_dcf_evidence(model)
     evidence["gaps"] = ([] if evidence["consensus"] else [NO_CONSENSUS]) + (
         [] if len(evidence["call_tone"]) >= 2 else [NO_TONE]
     )
@@ -318,7 +291,7 @@ def call_tone(
     period = {int(d["id"]): str(d["period_end"])[:10] for d in calls}
     found = passages.search(
         store,
-        f"{GUIDANCE_TERMS} {TONE_TERMS}",
+        TONE_TERMS,
         ticker=ticker,
         limit=500,
         any_term=True,
@@ -348,25 +321,26 @@ _PROMPT_ORDER = (
     "ticker",
     "period_end",
     "print",
+    "calendar",
     "valuation",
     "valuation_gaps",
+    "owner_dcf",
     "consensus",
+    "annual_consensus",
     "case",
     "rules",
     "facts",
+    "standing_guidance",
     "open_claims",
     "owner_open_items",
     "gaps",
     "history",
-    "last_readout",
     "sources",
 )
 
 
 def prompt(evidence: dict[str, Any]) -> str:
-    shown = loop.compact_json(
-        evidence, priority=_PROMPT_ORDER, tail=("guidance_passages", "call_tone")
-    )
+    shown = loop.compact_json(evidence, priority=_PROMPT_ORDER, tail=("call_tone",))
     return (
         "You write one pre-earnings brief. Follow the skill below, but you cannot run "
         "commands: the evidence is already gathered in the JSON that follows it. Cite only the "
@@ -410,13 +384,17 @@ def write(
     stable = {
         k: v
         for k, v in evidence.items()
-        if k not in {"print", "consensus", "valuation", "valuation_gaps", "owner_dcf"}
+        if k
+        not in {
+            "print",
+            "consensus",
+            "annual_consensus",
+            "valuation",
+            "valuation_gaps",
+            "owner_dcf",
+        }
     } | {
         "plan": asdict(plan),
-        # a deck is read late and on its own schedule: it informs a brief and never causes one
-        "guidance_passages": [
-            p for p in evidence["guidance_passages"] if p.get("source") != DECK_SOURCE
-        ],
         "consensus": [(c["measure"], c["value"], c["currency"]) for c in evidence["consensus"]],
     }
     key = artifacts.input_hash([json.dumps(stable, sort_keys=True, default=str)])
@@ -489,6 +467,7 @@ def write(
     blocking_prose: list[artifacts.GateFailure] = []
     failed_targeted_sig: tuple[tuple[str, str, str], ...] | None = None
     fallback: str | None = None
+    tone_passages = [p for call in evidence["call_tone"] for p in call["passages"]]
     for attempt in range(2):
         prose_fails = artifacts.prose_checks(
             body,
@@ -518,7 +497,7 @@ def write(
                     body,
                     [*prose_fails, *gate_fails],
                     asked,
-                    evidence["guidance_passages"],
+                    tone_passages,
                     store=store,
                 )
             )
@@ -554,7 +533,7 @@ def write(
                 comb,
                 writer,
                 ticker,
-                evidence["guidance_passages"],
+                tone_passages,
                 store=store,
                 extra_hints=list(present_topics.values()),
             )
@@ -568,7 +547,7 @@ def write(
                         body,
                         comb,
                         asked,
-                        evidence["guidance_passages"],
+                        tone_passages,
                         store=store,
                     ),
                     ticker,
@@ -588,7 +567,7 @@ def write(
             result.failures,
             writer,
             ticker,
-            evidence["guidance_passages"],
+            tone_passages,
             store=store,
             extra_hints=list(present_topics.values()),
             max_paragraphs=4,
