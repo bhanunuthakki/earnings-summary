@@ -60,6 +60,7 @@
   "INTC": "Intel",
   "INTR": "Inter & Co",
   "INTU": "Intuit",
+  "IRDM": "Iridium",
   "ITUB": "Itaú",
   "JD": "JD.com",
   "JNJ": "Johnson & Johnson",
@@ -73,6 +74,7 @@
   "MMYT": "MakeMyTrip",
   "MNDY": "monday.com",
   "MSFT": "Microsoft",
+  "NBIS": "Nebius",
   "NET": "Cloudflare",
   "NKE": "Nike",
   "NOW": "ServiceNow",
@@ -89,6 +91,7 @@
   "PINS": "Pinterest",
   "RDDT": "Reddit",
   "RHHBY": "Roche",
+  "RKLB": "Rocket Lab",
   "ROP": "Roper",
   "RPD": "Rapid7",
   "SE": "Sea Limited",
@@ -100,6 +103,7 @@
   "SSNLF": "Samsung",
   "TCOM": "Trip.com",
   "TEAM": "Atlassian",
+  "TMUS": "T-Mobile",
   "TRIP": "Tripadvisor",
   "TSEM": "Tower Semiconductor",
   "TTD": "The Trade Desk",
@@ -1009,6 +1013,30 @@
   "MQ",
   "NRDS"
  ],
+ "SPCX": {
+  "basis": "AI cloud infrastructure, scaled connectivity networks and orbital launch platforms",
+  "median": [
+   "AMZN",
+   "ORCL",
+   "TMUS",
+   "IRDM"
+  ],
+  "shown": [
+   {
+    "ticker": "CRWV",
+    "reason": "pure-play AI neocloud with GAAP losses and high debt; tested beside median"
+   },
+   {
+    "ticker": "NBIS",
+    "reason": "smaller AI infrastructure buildout with early losses; tested beside median"
+   },
+   {
+    "ticker": "RKLB",
+    "reason": "small-cap launch and space systems peer without scaled earnings; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "STNE": [
   "DLO",
   "MELI",

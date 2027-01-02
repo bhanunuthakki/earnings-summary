@@ -83,15 +83,22 @@ _RESEARCH = DriverLever("research_development", "pct", "down", 0.0, 2.0, "operat
 _ADMIN = DriverLever("general_admin", "pct", "down", 0.0, 2.0, "operating_expenses")
 # A cost line some companies report between gross profit and marketing: fulfilment, support.
 _SUPPORT = DriverLever("operations", "pct", "down", 0.0, 2.0, "operating_expenses", SUPPORT)
-_END = (
-    DriverLever("sbc", "pct", "down", 0.0, 1.0, "stock_compensation"),
-    DriverLever("capex", "pct", "down", 0.0, 2.0, "capital_expenditure"),
-    DriverLever(
-        "exit_multiple_y5", "turns", "up", 0.1, 100.0, "exit_multiple", EXIT_Y5, anchors=()
-    ),
-    DriverLever("exit_multiple", "turns", "up", 0.1, 100.0, "exit_multiple", anchors=()),
-)
+
+
+def _end_levers(capex_high: float = 2.0) -> tuple[DriverLever, ...]:
+    return (
+        DriverLever("sbc", "pct", "down", 0.0, 1.0, "stock_compensation"),
+        DriverLever("capex", "pct", "down", 0.0, capex_high, "capital_expenditure"),
+        DriverLever(
+            "exit_multiple_y5", "turns", "up", 0.1, 100.0, "exit_multiple", EXIT_Y5, anchors=()
+        ),
+        DriverLever("exit_multiple", "turns", "up", 0.1, 100.0, "exit_multiple", anchors=()),
+    )
+
+
+_END = _end_levers()
 _COSTS = (_SUPPORT, _SALES, _RESEARCH, _ADMIN, *_END)
+_CAPACITY_COSTS = (_SUPPORT, _SALES, _RESEARCH, _ADMIN, *_end_levers(capex_high=3.0))
 _MARGIN = DriverLever("gross_margin", "pct", "up", -1.0, 1.0, "gross_margin")
 _ACV = (
     DriverLever("lost_customers", "pct", "down", 0.0, 1.0, "core_growth"),
@@ -115,11 +122,15 @@ _SLEEVE = (
 )
 
 
-def _segment_levers(count: int, *more: tuple[str, str, float, float, str]) -> list[DriverLever]:
+def _segment_levers(
+    count: int, *more: tuple[str, str, float, float, str], volume_high: float = 5.0
+) -> list[DriverLever]:
     """For each slot its volume path, an optional price path, and what else the kind sets."""
     out: list[DriverLever] = []
     for slot in SLOTS[:count]:
-        out.append(DriverLever(f"{slot}_volume", "pct", "up", -1.0, 5.0, "segment_growth", slot))
+        out.append(
+            DriverLever(f"{slot}_volume", "pct", "up", -1.0, volume_high, "segment_growth", slot)
+        )
         price = f"{slot}_price"
         out.append(DriverLever(price, "pct", "up", -0.9, 5.0, "segment_growth", price))
         out += [
@@ -335,7 +346,7 @@ ARCHETYPES: dict[str, Archetype] = {
         ),
     ),
     "capacity_capex": Archetype(
-        levers=(*_segment_levers(4), _MARGIN, *_COSTS),
+        levers=(*_segment_levers(4, volume_high=10.0), _MARGIN, *_CAPACITY_COSTS),
         opening=_SHEET,
         lines=_capacity_lines,
         growth=_volumes(4),
