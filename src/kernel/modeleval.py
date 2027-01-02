@@ -453,13 +453,36 @@ def capture(
                 spec = None if engine == "fcff" else dcf_assume._spec(ticker, engine, inputs)  # pyright: ignore[reportPrivateUsage]
                 end = dcf_assume.dcf_history.first_forecast_end(inputs, on)
                 ev = dcf_assume._evidence(store, ticker, end, on, inputs)  # pyright: ignore[reportPrivateUsage]
+                cash_changes, cash_reasons, cash_ff = dcf_assume.refresh_cash_changes(
+                    store, ticker, inputs, source, dcf.owned(source), on, engine=engine
+                )
+                ctx_inputs = (
+                    {**inputs, "cash_m": float(cash_changes["cash_m"])}
+                    if "cash_m" in cash_changes
+                    else inputs
+                )
+                ctx_source: dict[str, Any] = (
+                    {
+                        **source,
+                        "from_facts": {
+                            **cast(dict[str, Any], source.get("from_facts") or {}),
+                            **cash_ff,
+                        },
+                        "reasons": {
+                            **cast(dict[str, Any], source.get("reasons") or {}),
+                            **cash_reasons,
+                        },
+                    }
+                    if cash_changes
+                    else source
+                )
                 text = dcf_assume.context(
                     store,
                     ticker,
-                    inputs,
+                    ctx_inputs,
                     on=on,
                     spec=spec,
-                    source=source,
+                    source=ctx_source,
                     engine=engine,
                     evidence=ev,
                     equity_m=dcf_assume._number(detail["outputs"].get("equity_value_m")),  # pyright: ignore[reportPrivateUsage]

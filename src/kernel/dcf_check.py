@@ -2760,9 +2760,7 @@ def _cash_why_primary_cites(
             for p in passages:
                 doc = docs.get(int(p["document_id"])) if p["document_id"] is not None else None
                 doc_date = (
-                    max(str(doc["period_end"] or "")[:10], str(doc["filed_at"] or "")[:10])
-                    if doc is not None
-                    else ""
+                    str(doc["period_end"] or doc["filed_at"] or "")[:10] if doc is not None else ""
                 )
                 if cash_end and (not doc_date or doc_date <= cash_end):
                     continue
