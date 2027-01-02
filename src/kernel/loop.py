@@ -1365,6 +1365,7 @@ def run_once(
     tone_writer: Writer | None = None,
     kpi_writer: Writer | None = None,
     deck_writer: PdfWriter | None = None,
+    decision_grader: Writer | None = None,
     root: Path = thesis.DEFAULT_ROOT,
     risk_source: market.Source | None = None,
     cma_out: Path | None = None,
@@ -1422,6 +1423,25 @@ def run_once(
                 root=root,
             )
         )
+        if not only and decision_grader is not None and not protected(now()):
+            from kernel import decisions
+
+            with _timed(detail["seconds"], "decisions_grade"):
+                try:
+                    detail["decisions_graded"] = decisions.grade(
+                        store, decision_grader, limit=3, only_with_notes=True
+                    )
+                except llm.LLMError as error:
+                    if store.in_transaction:
+                        store.rollback()
+                    detail["decisions_graded"] = {
+                        "status": "skipped_protected"
+                        if error.reason == "protected_window"
+                        else "deferred"
+                        if llm.deferrable(error)
+                        else "failed",
+                        "reason": error.reason,
+                    }
     except BaseException as error:  # never leave the run row at "running"
         if store.in_transaction:
             store.rollback()

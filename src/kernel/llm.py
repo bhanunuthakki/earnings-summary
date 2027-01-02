@@ -118,6 +118,9 @@ _AGY_UNAVAILABLE = re.compile(
     r"model\b[^.\n]{0,40}\b(not (available|found|supported)|unavailable)|unknown model|invalid model"
 )
 _DROID_QUOTA = re.compile(r"insufficient credits?|out of credits?")
+_CLI_TIMEOUT = re.compile(
+    r"\b(?:timed?\s*out|timeout|deadline[\s_-]+exceeded|etimedout|504\b|gateway\s+timeout)\b"
+)
 
 
 class LLMError(Exception):
@@ -525,7 +528,7 @@ def _gemini_complete(
             ),
         )
     except LLMError as failed:
-        if not (deferrable(failed) or failed.reason == "model_unavailable"):
+        if not (deferrable(failed) or failed.reason in {"model_unavailable", "timeout"}):
             raise
         if droid_binary() is None:
             raise
@@ -844,7 +847,9 @@ def _droid_reason(text: str, default: str) -> str:
         return "prompt_too_long"
     if _MODEL_UNAVAILABLE.search(low) or _AGY_UNAVAILABLE.search(low):
         return "model_unavailable"
-    return "quota" if (_AGY_QUOTA.search(low) or _DROID_QUOTA.search(low)) else default
+    if _AGY_QUOTA.search(low) or _DROID_QUOTA.search(low):
+        return "quota"
+    return "timeout" if _CLI_TIMEOUT.search(low) else default
 
 
 def _droid_model_and_effort(model: str) -> tuple[str, str | None]:
@@ -1021,7 +1026,9 @@ def _agy_reason(text: str, default: str) -> str:
         return "prompt_too_long"
     if _MODEL_UNAVAILABLE.search(low) or _AGY_UNAVAILABLE.search(low):
         return "model_unavailable"
-    return "quota" if _AGY_QUOTA.search(low) else default
+    if _AGY_QUOTA.search(low):
+        return "quota"
+    return "timeout" if _CLI_TIMEOUT.search(low) else default
 
 
 def _agy_error_text(body: Mapping[str, Any], stdout: str, stderr: str) -> str:

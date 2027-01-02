@@ -240,8 +240,15 @@ def test_false_quote_retries_once_then_holds_and_failed_call_holds(own: KernelSt
     hold = _grade(own, _reply(bad), _reply(bad))
     assert hold["result"] == "hold" and hold["reason_code"] == "judge_degraded"
 
-    failed = _grade(own, llm.LLMError("timeout"))
-    assert failed["result"] == "hold" and failed["reason_code"] == "judge_failed"
+    recovered = _grade(own, llm.LLMError("timeout"), _reply())
+    assert recovered["result"] == "cleared" and recovered["retried"] == ["timeout"]
+
+    failed = _grade(own, llm.LLMError("timeout"), llm.LLMError("timeout"))
+    assert (
+        failed["result"] == "hold"
+        and failed["reason_code"] == "judge_failed"
+        and failed["retried"] == ["timeout"]
+    )
 
 
 def test_packet_too_long_or_not_blind_holds_without_calling(
@@ -316,12 +323,12 @@ def test_reader_hub_and_trust_show_grade_and_hold_preserves_earlier(
     panel = reader.dcf_panel(own, "NOW")
     assert "Not cleared" in panel and p1["defect"] in panel and "Minor wording." not in panel
 
-    _grade(own, llm.LLMError("timeout"))
+    _grade(own, llm.LLMError("timeout"), llm.LLMError("timeout"))
     head = reader_v4.dcf_summary(own, own.issuer_id("NOW") or 0, "NOW")
     assert "Grade: on hold (earlier grade: not cleared)" in head and "k-pill-bad" in head
 
     _grade(own, _reply())
-    _grade(own, llm.LLMError("timeout"))
+    _grade(own, llm.LLMError("timeout"), llm.LLMError("timeout"))
     held = _standing(own)
     assert held.result == "hold" and held.earlier is not None and held.earlier.result == "cleared"
     head2 = reader_v4.dcf_summary(own, own.issuer_id("NOW") or 0, "NOW")
@@ -617,7 +624,7 @@ def test_grade_run_accepts_completion_and_emits_source_reasons_and_missing_facts
     )
     assert review_note["result"] == "review_note"
     assert dcf_judge.is_run_cleared(own, "NOW", run_id)
-    transient_hold = _grade(own, llm.LLMError("timeout"))
+    transient_hold = _grade(own, llm.LLMError("timeout"), llm.LLMError("timeout"))
     assert transient_hold["result"] == "hold"
     assert dcf_judge.is_run_cleared(own, "NOW", run_id)
     # A controlling independent not_cleared DOES revoke is_run_cleared

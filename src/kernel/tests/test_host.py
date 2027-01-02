@@ -412,6 +412,43 @@ def test_a_failure_followed_by_a_good_run_needs_no_action(
     assert "2 earlier failures were followed by a good run" in said["quiet"]
 
 
+def test_a_good_job_run_clears_earlier_llm_call_failure_for_that_job_and_ticker(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    machine.ran(
+        "llm_call",
+        "failed",
+        "exit_1",
+        ticker="NU",
+        purpose="owner_bar_grade",
+        transport="antigravity_cli",
+    )
+    machine.ran(
+        "llm_call",
+        "failed",
+        "exit_1",
+        ticker="NU",
+        purpose="decision_clarity",
+        transport="subscription_cli",
+    )
+    machine.ran(
+        "llm_call",
+        "failed",
+        "exit_1",
+        ticker="MELI",
+        purpose="owner_bar_grade",
+        transport="antigravity_cli",
+    )
+    machine.ran("owner_bar_grade", "graded", ticker="NU", purpose="research")
+    code, said = machine.check(capsys)
+    assert code == 1 and "Action needed (2)" in said["action"]
+    # NU's owner_bar_grade llm_call failure was cleared, while NU (decision_clarity,
+    # subscription_cli) and MELI (owner_bar_grade, antigravity_cli) remain open.
+    assert "1 earlier failures were followed by a good run" in said["quiet"]
+    assert "llm call failed for NU (exit_1) 1 time" in said["action"]
+    assert "llm call failed for MELI (exit_1) 1 time" in said["action"]
+
+
 @pytest.mark.parametrize("job", list(host.REPORTS))
 def test_a_refused_report_is_over_when_a_newer_one_is_saved(
     machine: Machine, capsys: pytest.CaptureFixture[str], job: str

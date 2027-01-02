@@ -370,6 +370,9 @@ def run_blind_judge(
             if llm.deferrable(error) and store is not None and job is not None:
                 queued = queue(store, job, error, queue_detail or {})
                 return BlindJudgeRun(ok=False, retried=earlier, queued=queued)
+            if error.reason == "timeout" and attempt == 1:
+                earlier.append("timeout")
+                continue
             return BlindJudgeRun(
                 ok=False,
                 hold_reason=("judge_failed", f"the judge call failed: {error.reason}"),
