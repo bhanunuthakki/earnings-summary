@@ -451,7 +451,7 @@ def capture(
                 engine = str(detail["engine"])
                 spec = None if engine == "fcff" else dcf_assume._spec(ticker, engine, inputs)  # pyright: ignore[reportPrivateUsage]
                 end = dcf_assume.dcf_history.first_forecast_end(inputs, on)
-                ev = dcf_assume._evidence(store, ticker, end, on)  # pyright: ignore[reportPrivateUsage]
+                ev = dcf_assume._evidence(store, ticker, end, on, inputs)  # pyright: ignore[reportPrivateUsage]
                 text = dcf_assume.context(
                     store,
                     ticker,
@@ -461,9 +461,15 @@ def capture(
                     source=source,
                     engine=engine,
                     evidence=ev,
+                    equity_m=dcf_assume._number(detail["outputs"].get("equity_value_m")),  # pyright: ignore[reportPrivateUsage]
                 )
                 asked = (
-                    dcf_assume.prompt(ticker, text, dcf.segments(inputs))
+                    dcf_assume.prompt(
+                        ticker,
+                        text,
+                        dcf.segments(inputs),
+                        gaap=inputs.get("margin_basis") == "gaap",
+                    )
                     if spec is None
                     else dcf_assume.driver_prompt(ticker, text, engine, spec)
                 )

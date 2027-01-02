@@ -59,7 +59,7 @@ them in the ratio again.
 - Growth company: the final-year exit multiple sets the whole terminal value. Implied long-run
   growth and the fade range are tests of that multiple. They never replace it.
 - Mature company: perpetual growth is the primary method. The exit multiple is the cross-check.
-- When the spec includes a mid-horizon exit multiple, pick both the mid-horizon and final-year
+- When the task asks for a mid-horizon exit multiple, pick both the mid-horizon and final-year
   exit multiples deliberately from the full curated peer set (including the lowest multiple peer,
   or state why it is omitted), the company's current and historical multiples, and your assessment
   of the business's growth, margin, and competitive state at each exit horizon.

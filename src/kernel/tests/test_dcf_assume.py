@@ -1701,3 +1701,124 @@ def test_context_includes_margin_guidance_and_blind_safe_readout_context(tmp_pat
     assert "calc:operating_margin" in ctx and "31.5" in ctx
     assert "Enterprise AI seat expansion accelerated" in ctx
     assert "$999" not in ctx and "$800" not in ctx and "[s:123]" not in ctx
+
+
+def _fcff_store(tmp_path: Path, **more: Any) -> tuple[KernelStore, dict[str, Any]]:
+    """A saved FCFF run and an answer that gives each horizon its own multiple."""
+    store = kit.store_for(tmp_path, "ACME")
+    kit.evidence(store, "ACME")
+    kit.saved(store, "ACME", "fcff", FCFF | more)
+    cite = _cite(store, "ACME")
+    answer = assumption_answer(cite, narrative=f"Revenue was $950 million {cite}. Growth fades.")
+    for rec in answer["assumption_records"]:
+        rec["anchor_class"], rec["anchor"] = "judgment", "The company does not disclose it."
+        rec["confidence"] = "low"
+        if rec["field"] == "exit_multiple_y5":
+            rec["observable"] = "Revenue growth in the middle of the forecast."
+    return store, answer
+
+
+def test_an_fcff_proposal_keeps_a_year5_multiple_with_its_own_record(tmp_path: Path) -> None:
+    store, answer = _fcff_store(tmp_path)
+    got, asked = _propose(store, "ACME", answer)
+    task = asked.partition("</evidence>")[2]
+    assert '"exit_multiple_y5": 18.0' in task and '"exit_multiple": 15.0' in task
+    assert "Year-5 revenue and EBITDA growth" in task and "lifecycle stage" in task
+    assert (got["changes"]["exit_multiple_y5"], got["changes"]["exit_multiple"]) == ("18.0", "16.0")
+    assert (got["record_issues"], got["refused"], got["withheld"]) == ([], {}, {})
+    assert not any("Year 5" in note for note in got.get("advisories", []))
+    row = dcf_assume.save(store, "ACME", got, on=kit.ON)
+    detail = json.loads(row["detail_json"])
+    assert (
+        detail["inputs"]["exit_multiple_y5"] == 18.0 and detail["inputs"]["exit_multiple"] == 16.0
+    )
+    why = detail["source"]["assumption_pass"]["why"]
+    assert why["exit_multiple_y5"]["observable"] != why["exit_multiple"]["observable"]
+    exits = detail["outputs"]["exit"]
+    assert [exits[c]["5"]["exit_multiple"] for c in dcf_drivers.CASES] == [16.0, 18.0, 20.0]
+    assert exits["bear"]["5"]["irr"] < exits["base"]["5"]["irr"] < exits["bull"]["5"]["irr"]
+
+
+@pytest.mark.parametrize("value", [0.4, 75.1, "18x", "absent"])
+def test_a_year5_multiple_out_of_bounds_or_absent_is_refused(tmp_path: Path, value: Any) -> None:
+    store, answer = _fcff_store(tmp_path)
+    answer["exit_multiple_y5"] = value
+    if value == "absent":
+        del answer["exit_multiple_y5"]
+    got, _ = _propose(store, "ACME", answer)
+    assert "exit_multiple_y5" not in got["changes"] and "exit_multiple_y5" in got["refused"]
+
+
+def test_the_year5_record_is_required_only_where_the_model_reads_the_multiple(
+    tmp_path: Path,
+) -> None:
+    store, answer = _fcff_store(tmp_path)
+    full, _ = _propose(store, "ACME", answer)
+    records = answer["assumption_records"]
+    answer["assumption_records"] = [r for r in records if r["field"] != "exit_multiple_y5"]
+    got, _ = _propose(store, "ACME", answer)
+    assert got["record_issues"] == ["missing record for exit_multiple_y5"]
+    full["why"].pop("exit_multiple_y5")
+    with pytest.raises(dcf.DcfError, match="missing required records: exit_multiple_y5"):
+        dcf_assume.save(store, "ACME", full, on=kit.ON)
+
+    growth = {**records[-1], "field": "terminal_growth_g"}
+    answer["assumption_records"] = [
+        r for r in records if not r["field"].startswith("exit_multiple")
+    ] + [growth]
+    answer |= {"terminal_method": "Perpetuity", "exit_multiple": None, "exit_multiple_y5": None}
+    got, _ = _propose(store, "ACME", answer)
+    assert got["record_issues"] == [] and got["refused"] == {}
+    assert dcf_assume.save(store, "ACME", got, on=kit.ON)["id"]
+
+
+def test_a_year5_multiple_copied_from_year10_is_noted_while_growth_still_fades(
+    tmp_path: Path,
+) -> None:
+    store, answer = _fcff_store(tmp_path)
+    answer["exit_multiple_y5"] = answer["exit_multiple"]
+    got, _ = _propose(store, "ACME", answer)
+    (note,) = [n for n in got["advisories"] if n.startswith("Year 5 exits at")]
+    assert "Year-10 multiple (16x)" in note
+    assert got["record_issues"] == []  # advice, not a refusal
+    for part in answer["segments"].values():  # growth has settled: one multiple is consistent
+        part["near_term_growth"] = part["terminal_growth"]
+    settled, _ = _propose(store, "ACME", answer)
+    assert not any("Year 5" in n for n in settled.get("advisories", []))
+
+
+def test_year5_exit_notes_read_the_order_of_the_cases() -> None:
+    run = dcf.run("fcff", FCFF | {"exit_multiple_y5": 18.0})
+    assert dcf_assume._y5_exit_notes("fcff", run) == []  # pyright: ignore[reportPrivateUsage]
+    run = dcf.run("fcff", FCFF | {"exit_multiple_y5": 18.0, "bear:exit_multiple": 3.0})
+    (note,) = dcf_assume._y5_exit_notes("fcff", run)  # pyright: ignore[reportPrivateUsage]
+    assert note.endswith("bear to base to bull: 21x, 18x, 20x")
+
+
+@pytest.mark.parametrize("draft", ["far", "copied"])
+def test_pass_2_sees_the_year5_warning_of_an_fcff_draft_and_may_fix_it(
+    tmp_path: Path, draft: str
+) -> None:
+    store, answer = _fcff_store(tmp_path)
+    first = {**answer, "exit_multiple_y5": 60.0 if draft == "far" else answer["exit_multiple"]}
+    second = {
+        **answer,
+        "revision_reason": "The middle-year multiple now fits the growth of that year.",
+        "review_reasons": _EXPLAINED,
+    }
+    left, prompts = [first, second], list[str]()
+
+    def fake(prompt: str) -> llm.Completion:
+        prompts.append(prompt)
+        # a third call reconciles the prose, which did not change
+        return llm.Completion(text=json.dumps(left.pop(0) if left else second), model="test")
+
+    got = dcf_assume.propose(store, "ACME", on=kit.ON, complete=fake, review=True)
+    asked = prompts[1].partition("<pass1_proposal>")[0]
+    assert ("W7: " in asked) is (draft == "far")
+    assert ("Year 5 exits at the Year-10 multiple (16x)" in asked) is (draft == "copied")
+    diagnostics = prompts[1].partition("<computed_diagnostics>")[2]
+    assert f'"exit_multiple": {first["exit_multiple_y5"]}' in diagnostics
+    assert got["audit"]["revised_levers"] == ["exit_multiple_y5"]
+    assert got["changes"]["exit_multiple_y5"] == "18.0"
+    assert not any("without any open consistency flag" in i for i in got["record_issues"])

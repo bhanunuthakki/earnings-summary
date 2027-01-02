@@ -286,7 +286,8 @@ def _key_editable_inputs(engine: str, inputs: Mapping[str, Any]) -> list[tuple[s
         ("terminal_roe", "Terminal ROE"),
         ("g_term", "Terminal Growth g"),
         # fcff & shared CAPM levers
-        ("exit_multiple", "Exit Multiple (x)"),
+        ("exit_multiple_y5", "Y5 Exit Multiple (x)"),
+        ("exit_multiple", "Y10 Exit Multiple (x)"),
         ("near_op_margin", "Near Operating Margin"),
         ("terminal_op_margin", "Terminal Operating Margin"),
         ("terminal_growth_g", "Terminal Growth g"),
@@ -294,12 +295,13 @@ def _key_editable_inputs(engine: str, inputs: Mapping[str, Any]) -> list[tuple[s
         ("country_risk_premium", "Country Risk Premium"),
         ("risk_free_rate", "Risk-Free Rate"),
     ]
-    del engine
+    if engine == "fcff" and inputs.get("terminal_method") != "Perpetuity":
+        inputs = {"exit_multiple_y5": "", **inputs}  # blank until set: Year 5 then uses Year 10's
     return [
         (key, label, inputs[key])
         for key, label in wanted
         if key in inputs
-        and isinstance(inputs[key], (int, float))
+        and (isinstance(inputs[key], (int, float)) or inputs[key] == "")
         and not isinstance(inputs[key], bool)
     ][:10]
 

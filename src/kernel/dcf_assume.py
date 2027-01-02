@@ -83,8 +83,10 @@ BOUNDS = {  # a proposal outside these is refused, never clipped
     "capex_pct_revenue": (0.0, 0.6),
     "terminal_capex_da": (0.3, 3.0),
     "exit_multiple": (0.5, 75.0),
+    "exit_multiple_y5": (0.5, 75.0),
     "terminal_growth_g": (-0.02, 0.06),
 }
+Y5_GROWTH_GAP = 0.03  # Year-5 growth this far above Year-10 growth asks for its own exit multiple
 METHODS, BASES = ("Exit multiple", "Perpetuity"), ("EV/EBITDA", "EV/Sales", "EV/EBIT", "EV/FCF")
 CLASSES = ("reported_fact", "management_statement", "calculation", "external_estimate", "judgment")
 CONFIDENCE = ("high", "medium", "low")
@@ -101,6 +103,7 @@ _FIELD = {  # a record's field (the response key) -> the run input it explains
     "terminal_method": "terminal_method",
     "exit_basis": "terminal_basis",
     "exit_multiple": "exit_multiple",
+    "exit_multiple_y5": "exit_multiple_y5",
     "terminal_growth_g": "terminal_growth_g",
 }
 
@@ -932,17 +935,26 @@ margins are before stock compensation, but the saved model's margins are GAAP. I
 the records, call the model's margins GAAP, after stock compensation, and name the other basis \
 each time you discuss a margin before it."""
     shape = f"""Give one record in "assumption_records" for each of these fields: {needed}, \
-"near_term_op_margin", "terminal_op_margin", and "exit_multiple" (exit-multiple method) or \
-"terminal_growth_g" (perpetuity). You may add records for the other fields. The model has one \
-value for each field: propose the base case.
+"near_term_op_margin", "terminal_op_margin", and "exit_multiple_y5" and "exit_multiple" \
+(exit-multiple method) or "terminal_growth_g" (perpetuity). You may add records for the other \
+fields. The model has one value for each field: propose the base case.
+
+Set two exit multiples on the one exit_basis, each for the business a buyer would see in that \
+year. "exit_multiple_y5" prices a sale at the end of Year 5: tie it to Year-5 revenue and EBITDA \
+growth and to the lifecycle stage the company has reached by then. "exit_multiple" prices the \
+mature business at the end of Year 10: tie it to Year-10 growth. Never copy one to the other. \
+When growth still fades between the two years, the multiples normally differ; if yours are \
+equal, say why in the "exit_multiple_y5" record. The Year-5 multiple sets the Year-5 exit return \
+only, not the fair value. The bear and bull cases move both multiples by the same turns. Under \
+"Perpetuity" the model uses neither, so give null for "exit_multiple_y5".
 
 {_PROSE_TASK}
 
 Return ONLY a JSON object with these keys ("owner_conflicts" is [] without a conflict):
 {{"segments": {{{segs}}}, "near_term_op_margin": 0.20, "terminal_op_margin": 0.25,
 "tax_rate": 0.21, "capex_pct_revenue": 0.05, "terminal_capex_da": 1.05,
-"terminal_method": "Exit multiple", "exit_basis": "EV/EBITDA", "exit_multiple": 15.0,
-"terminal_growth_g": 0.03, "excluded_peers": {{}}, {_TEXTS},
+"terminal_method": "Exit multiple", "exit_basis": "EV/EBITDA", "exit_multiple_y5": 18.0,
+"exit_multiple": 15.0, "terminal_growth_g": 0.03, "excluded_peers": {{}}, {_TEXTS},
 "assumption_records": [{record}]}}
 terminal_method is "Exit multiple" or "Perpetuity"; exit_basis is one of {", ".join(BASES)}."""
     title = f"You are a valuation analyst setting a 10-year FCFF DCF for {ticker} in the style of "
@@ -1262,6 +1274,15 @@ class _Read:
 _ABSENT = "no value given"
 
 
+def _terminal_fields(method: str) -> list[str]:
+    """The terminal inputs an FCFF answer must explain under its terminal method."""
+    return (
+        ["exit_multiple_y5", "exit_multiple"]
+        if method == "Exit multiple"
+        else ["terminal_growth_g"]
+    )
+
+
 def _read_fcff(got: Mapping[str, Any], inputs: Mapping[str, Any], year1: float) -> _Read:
     out = _Read()
     segs = cast(dict[str, dict[str, object]], got.get("segments") or {})
@@ -1273,6 +1294,7 @@ def _read_fcff(got: Mapping[str, Any], inputs: Mapping[str, Any], year1: float) 
         "terminal_op_margin",
         "tax_rate",
         "terminal_capex_da",
+        "exit_multiple_y5",
         "exit_multiple",
         "terminal_growth_g",
     ):
@@ -1604,6 +1626,40 @@ def _summarize(
     return build_factual_summary(preview, prior_run=prior)
 
 
+def _y5_exit_notes(engine: str, preview: Mapping[str, Any]) -> list[str]:
+    """What looks wrong in an FCFF preview's Year-5 exit multiples: the base one equals Year 10's
+    while growth still fades, or the cases run out of order. Advice, never a reason to refuse."""
+    if engine != "fcff" or not preview:
+        return []
+    exits = _mapping(_mapping(preview.get("outputs")).get("exit"))
+    at5, at10 = (_mapping(_mapping(exits.get("base")).get(str(year))) for year in (5, 10))
+    notes: list[str] = []
+    multiple = _number(at5.get("exit_multiple"))
+    early, late = (_number(at.get("revenue_growth")) for at in (at5, at10))
+    if (
+        multiple is not None
+        and multiple == _number(at10.get("exit_multiple"))
+        and early is not None
+        and late is not None
+        and early - late > Y5_GROWTH_GAP
+    ):
+        notes.append(
+            f"Year 5 exits at the Year-10 multiple ({multiple:g}x), yet revenue still grows "
+            f"{early:.1%} in Year 5 against {late:.1%} in Year 10"
+        )
+    cases = [
+        _number(_mapping(_mapping(exits.get(case)).get("5")).get("exit_multiple"))
+        for case in ("bear", "base", "bull")
+    ]
+    held = [x for x in cases if x is not None]
+    if held != sorted(held):
+        notes.append(
+            "the Year-5 exit multiples do not rise from bear to base to bull: "
+            + ", ".join(f"{x:g}x" for x in held)
+        )
+    return notes
+
+
 def _review_prompt(
     ticker: str,
     first_prompt: str,
@@ -1612,6 +1668,7 @@ def _review_prompt(
     review_flags: Sequence[str],
     evidence: _Evidence,
     check_flags: Sequence[dcf_check.Finding] = (),
+    exit_notes: Sequence[str] = (),
 ) -> str:
     """Pass 2 prompt: inspect computed preview diagnostics, optionally apply ONE consistency
     revision (never solving backward to market price), and write final prose, records, and
@@ -1637,6 +1694,10 @@ def _review_prompt(
             '  For W8, state the amount and the words "strategic investments" in one sentence, '
             f"with the cite of the prior run that holds it, {diagnostics.get('prior_run_cite')}.\n"
         )
+    notes += [
+        f"- Advisory: {note}. Fix the multiple, or justify it in its assumption record.\n"
+        for note in exit_notes
+    ]
     return (
         f"You are completing Pass 2 (post-preview audit and final narrative) of the DCF assumption "
         f"pass for {ticker}.\n\n"
@@ -1903,9 +1964,8 @@ def _gate_text(
     if spec is None:
         names = dcf.segments(inputs)
         method = str(changes.get("terminal_method", inputs.get("terminal_method")))
-        terminal = "exit_multiple" if method == "Exit multiple" else "terminal_growth_g"
         needed = [f"segments.{s}.near_term_growth" for s in names]
-        needed += ["near_term_op_margin", "terminal_op_margin", terminal]
+        needed += ["near_term_op_margin", "terminal_op_margin", *_terminal_fields(method)]
         why, wrong = _records(
             store,
             got,
@@ -2137,8 +2197,9 @@ def propose(
                 },
             }
             check_flags = dcf_check.preview_flags(ticker, engine, {**preview, "source": drafted})
+            exit_notes = _y5_exit_notes(engine, preview)
             pass2_prompt = _review_prompt(
-                ticker, asked, got, diagnostics, review_flags, evidence, check_flags
+                ticker, asked, got, diagnostics, review_flags, evidence, check_flags, exit_notes
             )
             outcome2 = _ask(store, ticker, f"{PURPOSE}_review", pass2_prompt, complete)
             if isinstance(outcome2, llm.LLMError):
@@ -2151,7 +2212,11 @@ def propose(
             before_valued = dict(valued)
             before_changes = dict(changes)
             # no lever discloses an amount, so W8 alone is no reason to revise one
-            before_flags = [*review_flags, *(f.id for f in check_flags if f.id != "W8")]
+            before_flags = [
+                *review_flags,
+                *(f.id for f in check_flags if f.id != "W8"),
+                *exit_notes,
+            ]
             read, changes, conflicts, issues, preview, valued, checks = _evaluate(got2)
             revised_keys = sorted(
                 k
@@ -2435,6 +2500,7 @@ def propose(
     excluded_peers, advisories = _exclusions(store, got, issuer_id, evidence.guidance)
     if missing := _missing_peers(got, evidence.peers):
         advisories.append(f"peers with a multiple on file not discussed: {', '.join(missing)}")
+    advisories += _y5_exit_notes(engine, preview)
     out: dict[str, Any] = {
         "from_run": f"[s:{base['id']}]",
         "changes": changes,
@@ -2519,12 +2585,11 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
             if engine == "fcff":
                 names = dcf.segments(base_inputs)
                 method = str(changes.get("terminal_method", base_inputs.get("terminal_method")))
-                terminal = "exit_multiple" if method == "Exit multiple" else "terminal_growth_g"
                 needed_keys = [
                     *(f"seg:{s}:near" for s in names),
                     "near_op_margin",
                     "terminal_op_margin",
-                    terminal,
+                    *_terminal_fields(method),
                 ]
             elif engine in dcf_drivers.ENGINES:
                 spec = dcf_drivers.load_spec(issuers.kernel_ticker(ticker))

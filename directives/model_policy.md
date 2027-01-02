@@ -31,8 +31,9 @@ judge, and `src/kernel/schedule/registry.json` the scheduled times and protected
   `DROP_ENV` stripping provider keys (including `FACTORY_API_KEY`) and disables all allowed
   built-in and user MCP tools discovered dynamically via `--list-tools` (failing closed as
   `tools_unverified` if discovery fails, times out, or returns an unverified/empty tool schema)
-  plus `--disable-builtin-skills`. It serves both text Claude calls and same-family Gemini
-  transport fallback when `agy` is unavailable or hits quota.
+  plus `--disable-builtin-skills`. It serves as secondary subscription fallback for both Gemini
+  (`agy` -> `droid`) and text Claude calls (`claude -p` -> `droid`) when the primary CLI is
+  unavailable or hits quota.
 - Known gap: `agy_complete` in `src/kernel/llm.py` meets this rule only in part. It passes `--sandbox`
   (terminal restrictions) and `--print-timeout`, and runs in an empty directory with no provider
   keys. But `agy` 1.6.4 has no equivalent of `claude --tools ""`: its other tools, such as file

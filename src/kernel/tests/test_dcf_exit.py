@@ -11,7 +11,7 @@ from typing import Any, cast
 
 import pytest
 
-from kernel import dcf, dcf_check, dcf_drivers, dcf_exit, dcf_judge, valuation
+from kernel import artifacts, dcf, dcf_check, dcf_drivers, dcf_exit, dcf_judge, valuation
 from kernel.tests import dcf_sheet_kit as kit
 from kernel.tests import dcf_synthetic as synthetic
 
@@ -650,3 +650,54 @@ def test_paid_out_fcff_exact_irr_fx_stub_sbc_and_perpetuity() -> None:
     ]
     neg = dcf_exit.paid_out_fcff(base_f, neg_rows, wacc=0.10)
     assert neg["5"]["irr"] is None and neg["5"]["irr_reason"] == "non_positive_exit_ev"
+
+
+def test_fcff_cases_shift_a_discrete_year5_multiple_and_keep_the_irrs_in_order() -> None:
+    inputs = synthetic.FCFF | {"exit_multiple_y5": 18.0}
+    run = dcf.run("fcff", inputs)
+    exits = run["outputs"]["exit"]
+    multiples = {c: [exits[c][h]["exit_multiple"] for h in ("5", "10")] for c in exits}
+    assert multiples == {"bear": [16.0, 12.0], "base": [18.0, 14.0], "bull": [20.0, 16.0]}
+    for horizon in ("5", "10"):
+        for name in ("irr", "moic", "implied_exit_pe"):
+            bear, base, bull = (exits[c][horizon][name] for c in ("bear", "base", "bull"))
+            assert bear < base < bull, (horizon, name)
+    for case, moved in (("bear", dcf.BEAR_SEED), ("base", {}), ("bull", dcf.BULL_SEED)):
+        # each horizon reads its own multiple, on that year's EBITDA after stock compensation
+        shifted = dcf.shift("fcff", run["inputs"], case, moved)
+        rows = dcf.fcff(shifted)["rows"]
+        near, term = shifted["near_sbc_pct"], shifted["terminal_sbc_pct"]
+        for horizon, key in ((5, "exit_multiple_y5"), (10, "exit_multiple")):
+            row = rows[horizon - 1]
+            sbc = near + (term - near) * (horizon - 1) / 9
+            ebitda = row["ebit"] + row["da"] - sbc * row["revenue"]
+            assert exits[case][str(horizon)]["exit_ev_m"] == pytest.approx(shifted[key] * ebitda)
+
+    plain = dcf.run("fcff", synthetic.FCFF)["outputs"]
+    assert run["outputs"]["value_per_share"] == plain["value_per_share"]  # no fair value moves
+    for case in exits:
+        assert exits[case]["10"] == plain["exit"][case]["10"]
+        assert exits[case]["5"]["irr"] > plain["exit"][case]["5"]["irr"]  # 14x before, 18x now
+
+
+def test_dcf_edit_adds_and_drops_the_year5_multiple_of_an_fcff_run(tmp_path: Path) -> None:
+    store = kit.store_for(tmp_path, "ACME")
+    kit.saved(store, "ACME", "fcff", synthetic.FCFF)
+    for text, held, shown in (("18", 18.0, 18.0), ("", None, 14.0)):
+        row = dcf.edit(store, "ACME", {"exit_multiple_y5": text}, on=kit.ON, preview=False)
+        assert isinstance(row, sqlite3.Row)
+        detail = json.loads(row["detail_json"])
+        assert detail["inputs"].get("exit_multiple_y5") == held
+        assert detail["outputs"]["exit"]["base"]["5"]["exit_multiple"] == shown
+    with pytest.raises(dcf.DcfError, match="unknown input 'base:exit_multiple_y5'"):
+        dcf.edit(store, "ACME", {"base:exit_multiple_y5": "18"}, on=kit.ON, preview=True)
+    store.close()
+
+
+@pytest.mark.parametrize(("method", "read"), [("Exit multiple", True), ("Perpetuity", False)])
+def test_an_fcff_run_holds_its_exit_multiples_only_when_the_model_reads_them(
+    method: str, read: bool
+) -> None:
+    inputs = synthetic.FCFF | {"exit_multiple_y5": 18.0, "terminal_method": method}
+    held = artifacts.dcf_held({"engine": "fcff", "inputs": inputs, "outputs": {}})
+    assert ("exit_multiple" in held, "exit_multiple_y5" in held) == (read, read)
