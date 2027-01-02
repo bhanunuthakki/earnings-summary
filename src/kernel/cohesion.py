@@ -4,10 +4,11 @@ post-earnings readout, and research memo for one ticker without altering brief f
 Tier-1 (``check_cohesion``) runs purely deterministic code checks (``C1``–``C6``, ``C10``)
 with zero LLM calls and zero raw SQL (all reads/writes go through ``KernelStore``).
 Tier-2 (``grade_cohesion``) builds a compact, blind cross-artifact packet (``packet_cohesion``),
-fails fast on Tier-1 blocks without calling the LLM, grades ``X1``–``X6`` against
-``evals/rubrics/cohesion.md`` via ``judge.run_blind_judge`` (verifying verbatim quotes from both
-cited artifacts and downgrading same-family judges so they never emit ``coherent``), and stores
-a ``runs`` row (``job = "cohesion_grade"``).
+fails fast on Tier-1 blocks without calling the LLM, grades the 5 weighted facets (0.00–1.00,
+0.85 pass threshold, 0.50 facet floor) against ``evals/rubrics/cohesion.md`` via
+``judge.run_blind_judge`` (verifying verbatim quotes from both cited artifacts and downgrading
+same-family judges so they never emit ``coherent``), and stores a ``runs`` row
+(``job = "cohesion_grade"``).
 """
 
 from __future__ import annotations
@@ -88,9 +89,9 @@ _COMPARISON_VERB = re.compile(
 _SENTENCE_SPLIT = re.compile(r"(?<!\bvs\.)(?<=[.!?])\s+|\n+", re.IGNORECASE)
 
 
-def rubric() -> tuple[str, tuple[str, ...]]:
-    """The cohesion rubric text and its dimensions (``X1``–``X6``)."""
-    return judge.rubric_dimensions(RUBRIC)
+def rubric() -> tuple[str, float, dict[str, float]]:
+    """The cohesion rubric text, pass threshold, and facet weights."""
+    return judge.weighted_rubric(RUBRIC)
 
 
 def _norm_ws(text: str) -> str:
@@ -1258,10 +1259,10 @@ def _quote_in_text(text: str, quote: str) -> bool:
 def parse_cohesion(
     p: CohesionPacket, text: str, dimensions: Sequence[str]
 ) -> tuple[dict[str, Any], list[str]]:
-    """Parse and verify judge JSON reply (half-point scores + verbatim-quoted contradictions)."""
+    """Parse and verify judge JSON reply (0-1 weighted facets + verbatim-quoted contradictions)."""
     if (reply := judge.parse_json(text)) is None:
         return {}, ["The reply is not one JSON object"]
-    scores, faults = judge.validate_scores(reply.get("scores"), dimensions, half_points=True)
+    scores, faults = judge.validate_facets(reply.get("scores"), dimensions)
     raw_contras = reply.get("contradictions")
     if not isinstance(raw_contras, list):
         return {}, [*faults, "contradictions is not a list"]
@@ -1337,21 +1338,43 @@ def compute_verdict(
     scores: Mapping[str, float],
     contradictions: Sequence[Mapping[str, Any]],
     blocks: Sequence[Mapping[str, Any]],
+    *,
+    weights: Mapping[str, float] | None = None,
+    pass_threshold: float | None = None,
 ) -> tuple[str, str]:
-    """Return ``('coherent' | 'contradictions_found', reason)``."""
+    """Return ``('coherent' | 'contradictions_found', reason)``.
+
+    When ``weights`` is provided, enforces the weighted 0-1 scale (``weighted_score >= pass_threshold``
+    and every facet ``>= 0.50``); otherwise preserves legacy 1-5 ``X1``–``X6`` thresholds.
+    """
+    detail: dict[str, Any] = {
+        "scores": dict(scores),
+        "contradictions": list(contradictions),
+        "tier1": {"blocks": list(blocks)},
+    }
+    if weights is not None:
+        detail |= {
+            "rubric_version": judge.WEIGHTED_RUBRIC,
+            "weighted_score": judge.weighted_score(scores, weights),
+            "pass_threshold": pass_threshold if pass_threshold is not None else 0.85,
+        }
+    return verdict(detail)
+
+
+def verdict(detail: Mapping[str, Any]) -> tuple[str, str]:
+    """Evaluate a stored cohesion grade dict (weighted 0-1 or legacy 1-5) into a verdict."""
+    tier1 = cast(Mapping[str, Any], detail.get("tier1") or {})
+    blocks = cast(Sequence[Mapping[str, Any]], tier1.get("blocks") or ())
+    contradictions = cast(Sequence[Mapping[str, Any]], detail.get("contradictions") or ())
     why: list[str] = [f"{len(blocks)} Tier-1 block(s)"] if blocks else []
     sevs = [
         str(c.get("severity") or "") for c in contradictions if c.get("severity") in ("P0", "P1")
     ]
     why += [f"{n} {s} contradiction(s)" for s in ("P0", "P1") if (n := sevs.count(s))]
-    why += [
-        f"{dim} scored {val:g}, below {PASS_MARK:g}"
-        for dim, val in scores.items()
-        if val < PASS_MARK
-    ]
+    why += judge.score_faults(detail)
     if why:
         return "contradictions_found", "; ".join(why)
-    return "coherent", "all Tier-1 checks, quote-verified contradictions, and X1-X6 scores pass"
+    return "coherent", "all Tier-1 checks, quote-verified contradictions, and facet scores pass"
 
 
 def _record_cohesion(store: KernelStore, started: str, detail: dict[str, Any]) -> dict[str, Any]:
@@ -1388,13 +1411,17 @@ def grade_cohesion(
     as_of = _iso_date(on) or dt.date.today().isoformat()
     started = judge.utc_now()
     p = packet_cohesion(store, ticker, on=as_of, gate=gate, judge_model=judge_model)
-    rubric_text, dimensions = rubric()
+    rubric_text, threshold, weights = rubric()
+    facets = tuple(weights)
     wrote, has_unknown_author = _artifact_authorship(store, ticker, on=as_of)
     same_fam = judge.same_family(judge_model, wrote)
     tier1_blocks = [f.as_dict() for f in p.report.blocks] if p.report is not None else []
     detail: dict[str, Any] = {
         "ticker": ticker,
         "judged_on": as_of,
+        "rubric_version": judge.WEIGHTED_RUBRIC,
+        "pass_threshold": threshold,
+        "weights": dict(weights),
         "judge_model": judge_model,
         "judge_independence": "same_family"
         if same_fam
@@ -1410,6 +1437,7 @@ def grade_cohesion(
             "flags": [f.as_dict() for f in p.report.flags] if p.report is not None else [],
         },
         "scores": {},
+        "weighted_score": None,
         "contradictions": [],
         "summary": "",
         "retried": [],
@@ -1428,7 +1456,7 @@ def grade_cohesion(
         models=(judge_model, *wrote),
         prompt_text=prompt_cohesion(p),
         ask=ask,
-        parse_reply=lambda reply: parse_cohesion(p, reply, dimensions),
+        parse_reply=lambda reply: parse_cohesion(p, reply, facets),
         retry_prompt=_again,
         tier1_blocks=tier1_blocks,
         store=store,
@@ -1465,11 +1493,10 @@ def grade_cohesion(
         return _record_cohesion(store, started, detail)
 
     detail |= run.parsed
-    v, reason = compute_verdict(
-        cast(dict[str, float], run.parsed["scores"]),
-        cast(list[dict[str, Any]], run.parsed["contradictions"]),
-        tier1_blocks,
+    detail["weighted_score"] = judge.weighted_score(
+        cast(dict[str, float], run.parsed["scores"]), weights
     )
+    v, reason = verdict(detail)
     if (effective_same_fam or unproven_independence) and v == "coherent":
         note_code = "same_family_override" if effective_same_fam else judge.UNKNOWN_AUTHOR
         note_why = (

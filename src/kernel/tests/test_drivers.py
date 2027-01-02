@@ -842,11 +842,10 @@ def _clear_driver(store: KernelStore, run: sqlite3.Row) -> None:
     from kernel import dcf_judge
 
     ticker = str(run["ticker"])
-    _, dims = dcf_judge.rubric()
-    has_hist = isinstance(json.loads(run["detail_json"] or "{}").get("history"), dict)
+    _, _, weights = dcf_judge.rubric()
     reply = json.dumps(
         {
-            "scores": {d: 4.5 for d in dims if d != "historicals" or has_hist},
+            "scores": dict.fromkeys(weights, 1.0),
             "questions": {k: "checked" for k in dcf_judge.QUESTIONS},
             "findings": [],
         }

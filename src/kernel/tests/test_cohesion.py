@@ -55,10 +55,10 @@ def _save_brief(
 
 
 def _clear_dcf(store: KernelStore, ticker: str, *, on: str = "2026-11-18") -> None:
-    _, dims = dcf_judge.rubric()
+    _, _, weights = dcf_judge.rubric()
     good = json.dumps(
         {
-            "scores": dict.fromkeys(dims, 4.5),
+            "scores": dict.fromkeys(weights, 1.0),
             "questions": dict.fromkeys(dcf_judge.QUESTIONS, "Answered cleanly."),
             "findings": [],
         }
@@ -218,10 +218,10 @@ def test_c1_blocks_ungraded_dcf_and_passes_once_cleared(tmp_path: Path) -> None:
     assert "C1" in {f.id for f in rep_ungraded.blocks}
 
     # Same-family review_note is NOT cleared -> still blocked by C1
-    _, dims = dcf_judge.rubric()
+    _, _, weights = dcf_judge.rubric()
     good = json.dumps(
         {
-            "scores": dict.fromkeys(dims, 4.5),
+            "scores": dict.fromkeys(weights, 1.0),
             "questions": dict.fromkeys(dcf_judge.QUESTIONS, "Answered."),
             "findings": [],
         }
@@ -1066,13 +1066,21 @@ def test_tier2_packet_blindness_quote_verification_retry_and_hold(tmp_path: Path
     assert "claude-sonnet-5-6" not in pkt.text.lower()
     assert "Tier-1 deterministic findings" in pkt.text
 
-    _, dims = cohesion.rubric()
-    assert dims == ("X1", "X2", "X3", "X4", "X5", "X6")
+    _, threshold, weights = cohesion.rubric()
+    dims = tuple(weights)
+    assert threshold == 0.85
+    assert dims == (
+        "narrative_to_dcf_mapping",
+        "basis_valid_valuation_alignment",
+        "near_term_bar_and_trigger_continuity",
+        "open_loop_and_red_team_closure",
+        "management_credibility_and_epistemic_parity",
+    )
 
     # 1. Clean coherent reply -> verdict "coherent", stored in runs(job="cohesion_grade")
     coherent_json = json.dumps(
         {
-            "scores": dict.fromkeys(dims, 4.5),
+            "scores": dict.fromkeys(dims, 1.0),
             "contradictions": [],
             "summary": "All four artifacts align.",
         }
@@ -1081,17 +1089,18 @@ def test_tier2_packet_blindness_quote_verification_retry_and_hold(tmp_path: Path
         store, "NOW", "gemini-4-neon-high", lambda _p: coherent_json, on="2026-11-18"
     )
     assert res_ok["verdict"] == "coherent"
+    assert res_ok["weighted_score"] == 1.0
     assert res_ok["judge_independence"] == "cross_family"
     assert len(store.runs(cohesion.JOB)) == 1
 
     # 2. Hallucinated quote triggers 1 retry -> fixed verbatim quote succeeds as contradictions_found
     bad_quote_reply = json.dumps(
         {
-            "scores": {**dict.fromkeys(dims, 4.5), "X3": 3.0},
+            "scores": {**dict.fromkeys(dims, 1.0), "narrative_to_dcf_mapping": 0.5},
             "contradictions": [
                 {
                     "severity": "P1",
-                    "dimension": "X3",
+                    "dimension": "narrative_to_dcf_mapping",
                     "artifacts": ["post_earnings_readout", "research_memo"],
                     "quote_a": "This quote was totally hallucinated by the judge",
                     "quote_b": "Balance sheet liquidity covers five years of maturities.",
@@ -1104,11 +1113,11 @@ def test_tier2_packet_blindness_quote_verification_retry_and_hold(tmp_path: Path
     )
     fixed_quote_reply = json.dumps(
         {
-            "scores": {**dict.fromkeys(dims, 4.5), "X3": 3.0},
+            "scores": {**dict.fromkeys(dims, 1.0), "narrative_to_dcf_mapping": 0.5},
             "contradictions": [
                 {
                     "severity": "P1",
-                    "dimension": "X3",
+                    "dimension": "narrative_to_dcf_mapping",
                     "artifacts": ["post_earnings_readout", "research_memo"],
                     "quote_a": "Net debt rose sharply",
                     "quote_b": "Balance sheet liquidity covers five years of maturities.",
@@ -1190,9 +1199,9 @@ def test_grade_cohesion_fail_fast_blindness_same_family_downgrade_and_completion
     assert "claude-fable-5-1" not in pkt.text.lower()
 
     # 4. Same-family judge can NEVER clear "coherent" -> downgraded to "review_note"
-    _, dims = cohesion.rubric()
+    _, _, weights = cohesion.rubric()
     coherent_json = json.dumps(
-        {"scores": dict.fromkeys(dims, 4.5), "contradictions": [], "summary": "Aligned."}
+        {"scores": dict.fromkeys(weights, 1.0), "contradictions": [], "summary": "Aligned."}
     )
     same_fam = cohesion.grade_cohesion(
         store, "NOW", "claude-opus-5-6", lambda _p: coherent_json, on="2026-11-18"
@@ -1261,9 +1270,9 @@ def test_grade_cohesion_downgrades_when_any_artifact_has_unknown_author(tmp_path
         model="purpose:post_earnings_readout",
         sha_salt="unk-1",
     )
-    _, dims = cohesion.rubric()
+    _, _, weights = cohesion.rubric()
     coherent_json = json.dumps(
-        {"scores": dict.fromkeys(dims, 4.5), "contradictions": [], "summary": "Aligned."}
+        {"scores": dict.fromkeys(weights, 1.0), "contradictions": [], "summary": "Aligned."}
     )
     res = cohesion.grade_cohesion(
         store, "NOW", "gemini-4-neon-high", lambda _p: coherent_json, on="2026-11-18"
@@ -1341,9 +1350,9 @@ def test_cli_cohesion_deterministic_only_and_full_judge_mode(
     assert out_ok["ok"] is True
 
     # Full judge mode: uses cross-family judge_model_for() and returns 0 when coherent
-    _, dims = cohesion.rubric()
+    _, _, weights = cohesion.rubric()
     good_reply = json.dumps(
-        {"scores": dict.fromkeys(dims, 4.5), "contradictions": [], "summary": "Coherent."}
+        {"scores": dict.fromkeys(weights, 1.0), "contradictions": [], "summary": "Coherent."}
     )
     seen_models: list[str] = []
 

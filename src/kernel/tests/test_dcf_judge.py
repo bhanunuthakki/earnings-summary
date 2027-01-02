@@ -25,11 +25,12 @@ JUDGE = "gemini-9-judge-high"
 WRITER = "claude-writer-7"
 BUILD_LOG = "The first draft failed the gate and a second pass repaired it"
 INPUTS = {k: v for k, v in synthetic.ACV.items() if k not in ("adr_ratio", "fx_to_usd")}
-TEXT, DIMENSIONS = dcf_judge.rubric()
+TEXT, THRESHOLD, WEIGHTS = dcf_judge.rubric()
+DIMENSIONS = tuple(WEIGHTS)
 
 
 def _reply(*findings: dict[str, Any], scores: Any = None, **more: Any) -> str:
-    held: dict[str, Any] = {**dict.fromkeys(DIMENSIONS, 4.5), **(scores or {})}
+    held: dict[str, Any] = {**dict.fromkeys(DIMENSIONS, 1.0), **(scores or {})}
     questions = dict.fromkeys(dcf_judge.QUESTIONS, "Answered.")
     return json.dumps({"scores": held, "questions": questions, "findings": findings} | more)
 
@@ -40,7 +41,7 @@ def _p1(packet: dcf_judge.Packet) -> dict[str, Any]:
         "quote": packet.run_fields["run:inputs:cash_m"],
         "evidence": ["run:outputs:value_per_share"],
         "severity": "P1",
-        "dimension": "honesty",
+        "dimension": "driver_and_operating_trajectory",
         "defect": "Cash balance lacks debt footnote detail.",
         "effect": "Owner cannot verify restricted cash.",
     }
@@ -389,16 +390,20 @@ def test_public_boundary_and_rubric_dimensions() -> None:
     named = cast(Callable[[str], str | None], tree["forbidden_path_category"])
     files = (
         "src/kernel/dcf_judge.py",
+        "src/kernel/dcf_view_check.py",
         "src/kernel/evals/rubrics/dcf_workbook.md",
+        "src/kernel/evals/rubrics/dcf_presentation.md",
         "src/kernel/skills/dcf-judge/SKILL.md",
         "src/kernel/tests/test_dcf_judge.py",
     )
     for name in files:
         assert named(name) is None and content(name, (ROOT / name).read_bytes()) == set(), name
     expected = (
-        "structure calculation terminal_value citations peers calibration honesty "
-        "returns historicals"
+        "driver_and_operating_trajectory terminal_value_and_lifecycle_returns "
+        "scenario_asymmetry_and_risk_calibration peer_and_market_triangulation"
     )
+    assert THRESHOLD == 0.85
+    assert sum(WEIGHTS.values()) == pytest.approx(1.0)
     assert " ".join(DIMENSIONS) == expected
     skill = loop.skill("dcf-judge")
     for name in (*DIMENSIONS, *dcf_judge.QUESTIONS):
@@ -474,7 +479,7 @@ def test_verified_ref_line_cell_is_accepted_and_review_reasons_emitted(own: Kern
         "quote": p.ref_lines[ref][:20],
         "evidence": ["run:outputs:value_per_share"],
         "severity": "P2",
-        "dimension": "peers",
+        "dimension": "peer_and_market_triangulation",
         "defect": "Context note checked.",
         "effect": "Informational.",
     }
@@ -603,8 +608,12 @@ def test_grade_run_accepts_completion_and_emits_source_reasons_and_missing_facts
     assert downgraded["result"] == "review_note"
     assert downgraded["reason_code"] == "same_family_override"
 
-    # Non-half-point score is rejected
-    bad_score = _grade(own, _reply(scores={"structure": 3.99}), _reply(scores={"structure": 3.99}))
+    # Non-0.25-increment score is rejected
+    bad_score = _grade(
+        own,
+        _reply(scores={"driver_and_operating_trajectory": 0.99}),
+        _reply(scores={"driver_and_operating_trajectory": 0.99}),
+    )
     assert bad_score["result"] == "hold" and bad_score["reason_code"] == "judge_degraded"
 
     # A deferrable quota pause queues cleanly without clobbering an existing cleared grade

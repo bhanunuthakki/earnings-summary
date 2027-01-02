@@ -1839,11 +1839,20 @@ def _grade_body(held: dcf_judge.Standing) -> str:
     head = f"{lead}: {held.words}. Reason: {grade['reason']}. Judge: {grade['judge_model']}."
     parts = [f"<div class='prose'>{markdown(head)}</div>"]
     if scores := cast(dict[str, float], grade["scores"]):
+        from kernel import judge as _judge
+
+        weighted = _judge.is_weighted(grade)
         rows = [
             f"<tr><td>{escape(k.replace('_', ' ').capitalize())}</td><td>{v:g}</td></tr>"
             for k, v in scores.items()
         ]
-        parts.append(_table(["Dimension", "Score of 5"], rows))
+        if weighted and _judge.is_number(grade.get("weighted_score")):
+            rows.append(
+                f"<tr><td><strong>Weighted score</strong></td>"
+                f"<td><strong>{float(grade['weighted_score']):.2f}</strong></td></tr>"
+            )
+        headers = ["Facet", "Score of 1"] if weighted else ["Dimension", "Score of 5"]
+        parts.append(_table(headers, rows))
     accepted = {int(a["finding"]): a for a in cast(list[dict[str, Any]], grade["accepted"])}
     still_open = {n for n, _ in dcf_judge.open_findings(grade)}
     listed: list[str] = []

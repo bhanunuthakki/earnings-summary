@@ -24,6 +24,7 @@ from kernel import (
     dcf_check,
     dcf_exit,
     dcf_readiness,
+    dcf_view_check,
     judge,
     loop,
     modeleval,
@@ -36,8 +37,11 @@ from kernel.store import KernelStore
 
 JOB = "dcf_workbook_grade"  # legacy read-only job name kept for historical DB rows
 RUN_JOB = "dcf_run_grade"
+PRESENTATION_JOB = "dcf_presentation_grade"
 LAYOUT_VERSION = 3  # 3: include review_reasons/diagnostics, allow verified packet ref_lines in cell
 RUBRIC = Path(__file__).resolve().parent / "evals" / "rubrics" / "dcf_workbook.md"
+PRESENTATION_RUBRIC = Path(__file__).resolve().parent / "evals" / "rubrics" / "dcf_presentation.md"
+STATIC_CSS = Path(__file__).resolve().parent / "static" / "app.css"
 PASS_MARK = judge.PASS_MARK
 PACKET_CHARS = 600_000  # a longer packet is a hold: it is never cut
 FACT_ROWS = (
@@ -50,15 +54,19 @@ MEASURED = ("trend", "method", "as_of", "months", "low", "median", "high", "low_
 MEASURED += ("first_month", "last_month", "used", "missing")
 SEVERITIES = judge.SEVERITIES
 QUESTIONS = ("largest_judgment", "missing_peer", "notes_match")
-_DIMENSION = judge.DIMENSION_RE
 _CITE = judge.CITE_RE
 _RUN = re.compile(r"\[s:(\d+)\]")
 NO_AUTHOR = "the author of the assumptions is not recorded"
 
 
-def rubric() -> tuple[str, tuple[str, ...]]:
-    """The rubric's text and the dimensions it scores."""
-    return judge.rubric_dimensions(RUBRIC)
+def rubric() -> tuple[str, float, dict[str, float]]:
+    """The valuation logic rubric text, pass threshold, and facet weights."""
+    return judge.weighted_rubric(RUBRIC)
+
+
+def presentation_rubric() -> tuple[str, float, dict[str, float]]:
+    """The DCF presentation rubric text, pass threshold, and facet weights."""
+    return judge.weighted_rubric(PRESENTATION_RUBRIC)
 
 
 def _sha(text: str) -> str:
@@ -76,6 +84,7 @@ class Packet:
     blocks: tuple[str, ...]
     run_fields: Mapping[str, str] = field(default_factory=lambda: dict[str, str]())
     ref_lines: Mapping[str, str] = field(default_factory=lambda: dict[str, str]())
+    escalations: tuple[str, ...] = ()
 
 
 @dataclass
@@ -469,9 +478,13 @@ def packet_run(store: KernelStore, row: sqlite3.Row, *, on: str, gate: bool = Tr
             p.row(cite, rows.observed(series_row) or {})
 
     blocks: tuple[str, ...] = ()
+    escalations: tuple[str, ...] = ()
     if gate:
         report = dcf_check.check_run(store, row, on=on)
         blocks = tuple(str(f) for f in report.blocks)
+        escalations = tuple(
+            str(f) for f in cast(Sequence[Any], getattr(report, "escalations", None) or ())
+        )
         # W2/W3 are cross-artifact brief-to-DCF checks owned by cohesion (C1/C3), never
         # single-run DCF defects.
         shown_findings = [f for f in report.findings if f.id not in {"W2", "W3"}]
@@ -482,7 +495,175 @@ def packet_run(store: KernelStore, row: sqlite3.Row, *, on: str, gate: bool = Tr
         else:
             p.say("Gate ran: no findings.")
     return Packet(
-        "\n".join(p.lines), frozenset(p.refs), tuple(missing), blocks, fields, p.ref_lines
+        "\n".join(p.lines),
+        frozenset(p.refs),
+        tuple(missing),
+        blocks,
+        fields,
+        p.ref_lines,
+        escalations,
+    )
+
+
+def _call_turns(store: KernelStore, ticker: str) -> list[str]:
+    """Recent earnings-call speaker turns used to verify verbatim side-panel quotes."""
+    iid = store.issuer_id(ticker)
+    if iid is None:
+        return []
+    calls = sorted(
+        store.documents(issuer_id=iid, kinds=["ir_transcript", "earnings_call_transcript"]),
+        key=lambda d: (str(d["period_end"] or ""), int(d["id"])),
+        reverse=True,
+    )
+    out: list[str] = []
+    for doc in calls[:2]:
+        for passage in store.passages(document_id=int(doc["id"])):
+            speaker = str(passage["speaker"] or "").strip()
+            text = " ".join(str(passage["text"] or "").split())
+            if (
+                speaker
+                and len(text) >= 70
+                and speaker.lower() not in ("operator", "conference operator")
+            ):
+                out.append(text)
+    return out
+
+
+_ROW_TOPICS: dict[str, str] = {
+    "customers_m": "customers",
+    "arpac": "customers",
+    "credit_book": "credit",
+    "revenue": "revenue",
+    "revenue_growth": "revenue",
+    "seg_a": "commerce",
+    "gross_profit": "gross_profit",
+    "gross_margin": "gross_profit",
+    "sales_marketing": "sales_marketing",
+    "research_dev": "research_development",
+    "general_admin": "ebit",
+    "credit_losses": "credit",
+    "ebit": "ebit",
+    "ebit_margin": "ebit",
+    "da": "capex",
+    "capex": "capex",
+    "sbc": "ebit",
+    "net_income": "net_income",
+    "net_margin": "net_income",
+    "fcfe": "exit",
+    "owner_fcf": "exit",
+}
+
+
+def packet_presentation(
+    store: KernelStore,
+    row: sqlite3.Row,
+    *,
+    on: str,
+    gate: bool = True,
+    judge_model: str | None = None,
+) -> Packet:
+    """Blind judge packet for DCF page presentation and UX (rendered workspace + notes + checks)."""
+    from kernel import dcf_workspace
+
+    ticker = kernel_ticker(str(row["ticker"]))
+    detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
+    strip_list = [*authors(store, row), *([judge_model] if judge_model else [])]
+    html = dcf_workspace.workspace_html(store, ticker, row, detail)
+    css = STATIC_CSS.read_text("utf-8") if STATIC_CSS.is_file() else ""
+    raw_view = dcf_view_check.read(html)
+    turns = _call_turns(store, ticker) if gate else []
+    rendered_topics = {
+        _ROW_TOPICS[k.removeprefix("view:row:")]
+        for k in raw_view
+        if k.startswith("view:row:") and k.removeprefix("view:row:") in _ROW_TOPICS
+    }
+    topic_keywords = {
+        kw
+        for topic in rendered_topics
+        for kw in dcf_workspace._TOPIC_KEYWORDS.get(topic, ())  # pyright: ignore[reportPrivateUsage]
+    }
+    expect_quotes = bool(
+        turns
+        and topic_keywords
+        and any(
+            re.search(rf"\b{re.escape(kw)}\b", turn, re.IGNORECASE)
+            for turn in turns
+            for kw in topic_keywords
+        )
+    )
+    inputs = cast(dict[str, Any], detail.get("inputs") or {})
+    outputs = cast(dict[str, Any], detail.get("outputs") or {})
+    exit_base = dcf_workspace._ensure_exit_base(  # pyright: ignore[reportPrivateUsage]
+        str(detail.get("engine") or ""), inputs, outputs
+    )
+    optional_kpis: list[str] = []
+    for horizon, label in (("5", "Year-5 Exit IRR"), ("10", "Year-10 Exit IRR")):
+        entry = cast(dict[str, Any], exit_base.get(horizon) or exit_base.get(int(horizon)) or {})
+        if (horizon == "5" and not entry) or entry.get("irr_reason"):
+            optional_kpis.append(label)
+    blocks = (
+        dcf_view_check.faults(
+            html,
+            css,
+            run_id=int(row["id"]),
+            turns=turns,
+            expect_quotes=expect_quotes,
+            optional_kpis=optional_kpis,
+        )
+        if gate
+        else ()
+    )
+
+    fields: dict[str, str] = {}
+    p = _Paper()
+    p.say(f"Company: {ticker}. Date of this review: {on}. Engine: {detail.get('engine')}.")
+
+    def emit(addr: str, val: str) -> None:
+        cleaned = judge.strip_models(val, strip_list)
+        fields[addr] = cleaned
+        p.say(f"{addr}: {cleaned}")
+
+    page_items = [(k, v) for k, v in raw_view.items() if not k.startswith("view:panel:")]
+    panel_items = [(k, v) for k, v in raw_view.items() if k.startswith("view:panel:")]
+    if page_items:
+        p.head("Default page view")
+        for addr, val in page_items:
+            emit(addr, val)
+    if panel_items:
+        p.head("Side panels")
+        for addr, val in panel_items:
+            emit(addr, val)
+
+    source = cast(dict[str, Any], detail.get("source") or {})
+    ap = cast(dict[str, Any], source.get("assumption_pass") or {})
+    prose = cast(dict[str, Any], ap.get("prose") or {})
+    notes: list[tuple[str, str]] = []
+    for k in ("narrative", "reasoning", "consensus_comparison", "main_risks"):
+        val = prose.get(k) or ap.get(k)
+        if isinstance(val, str) and val.strip():
+            notes.append((f"view:note:{k}", _text(val)))
+    if isinstance(ap.get("review_reasons"), dict) and ap["review_reasons"]:
+        notes.append(("view:note:review_reasons", _json(ap["review_reasons"])))
+    if notes:
+        p.head("Assumption notes")
+        for addr, val in notes:
+            emit(addr, val)
+
+    if gate:
+        p.head("Automated page checks (facts from code)")
+        if blocks:
+            for fault in blocks:
+                p.fact(fault)
+        else:
+            p.say("Page checks passed: no faults.")
+
+    return Packet(
+        "\n".join(p.lines),
+        frozenset(p.refs | set(fields)),
+        (),
+        blocks,
+        fields,
+        p.ref_lines,
     )
 
 
@@ -498,7 +679,7 @@ def _quoted_text(text: str, quote: str) -> bool:
     return len(said) >= 3 and bool(re.search(edge + re.escape(said) + tail, text))
 
 
-def _fault(p: Packet, found: Any, dimensions: Sequence[str]) -> str | None:
+def _fault(p: Packet, found: Any, dimensions: Sequence[str], *, prefix: str = "run:") -> str | None:
     """Why a finding cannot stand, or None when code can prove what it points to."""
     if not isinstance(found, dict):
         return "is not an object"
@@ -519,8 +700,8 @@ def _fault(p: Packet, found: Any, dimensions: Sequence[str]) -> str | None:
         is_ref_line = True
     else:
         return (
-            f"names {x['cell']!r}, which is not a run:... field or cite line in the packet "
-            "(prefer a run:... key in cell and put cites in evidence)"
+            f"names {x['cell']!r}, which is not a {prefix}... field or cite line in the packet "
+            f"(prefer a {prefix}... key in cell and put cites in evidence)"
         )
     if not _quoted_text(target_text, str(x["quote"])):
         return f"quotes {str(x['quote'])!r}, which {addr} does not contain"
@@ -547,7 +728,7 @@ def parse(p: Packet, text: str, dimensions: Sequence[str]) -> tuple[dict[str, An
     reply = judge.parse_json(text)
     if reply is None:
         return {}, ["The reply is not one JSON object"]
-    scores, faults = judge.validate_scores(reply.get("scores"), dimensions, half_points=True)
+    scores, faults = judge.validate_facets(reply.get("scores"), dimensions)
     said: Any = reply.get("questions")
     answers = cast(dict[str, Any], said) if isinstance(said, dict) else {}
     for name in QUESTIONS:
@@ -573,8 +754,39 @@ def parse(p: Packet, text: str, dimensions: Sequence[str]) -> tuple[dict[str, An
     }, []
 
 
+def parse_presentation(
+    p: Packet, text: str, facets: Sequence[str]
+) -> tuple[dict[str, Any], list[str]]:
+    """Parse and verify a DCF presentation judge reply (0-1 weighted facets + view:... findings)."""
+    reply = judge.parse_json(text)
+    if reply is None:
+        return {}, ["The reply is not one JSON object"]
+    scores, faults = judge.validate_facets(reply.get("scores"), facets)
+    listed: Any = reply.get("findings")
+    if not isinstance(listed, list):
+        return {}, [*faults, "findings is not a list"]
+    findings = cast(list[Any], listed)
+    for n, found in enumerate(findings, 1):
+        if why := _fault(p, found, facets, prefix="view:"):
+            faults.append(f"Finding {n} {why}")
+    if faults:
+        return {}, faults
+    kept = ("cell", "quote", "severity", "dimension", "defect", "effect")
+    return {
+        "scores": scores,
+        "findings": [
+            {k: str(x[k]).strip() for k in kept} | {"evidence": [str(e) for e in x["evidence"]]}
+            for x in cast(list[dict[str, Any]], findings)
+        ],
+    }, []
+
+
 def prompt(p: Packet) -> str:
     return f"{loop.skill('dcf-judge')}\n\n{rubric()[0]}\n\n# Packet\n\n{p.text}\n"
+
+
+def prompt_presentation(p: Packet) -> str:
+    return f"{presentation_rubric()[0]}\n\n# Packet\n\n{p.text}\n"
 
 
 def _again(first: str, reply: str, faults: Sequence[str]) -> str:
@@ -599,15 +811,16 @@ def open_findings(detail: Mapping[str, Any]) -> list[tuple[int, dict[str, Any]]]
 
 
 def verdict(detail: Mapping[str, Any]) -> tuple[str, str]:
-    """``cleared`` or ``not_cleared``, from the scores and findings alone, with the reason. The
-    reason also says when no stored author proves that the judge is another model."""
+    """``cleared`` or ``not_cleared``, from the scores, findings, blocks, and escalations alone.
+    Supports both weighted 0-1 grades and legacy 1-5 grades stored prior to the weighted rubric."""
     why: list[str] = []
     if blocks := detail.get("blocks"):
         why.append(f"the gate has {len(blocks)} block(s)")
+    if escalations := detail.get("escalations"):
+        why.append(f"the gate has {len(escalations)} unresolved escalation(s)")
     found = [f["severity"] for _, f in open_findings(detail)]
     why += [f"{found.count(s)} open {s}" for s in SEVERITIES if s in found]
-    scores = cast(dict[str, float], detail["scores"])
-    why += [f"{k} scored {v:g}, below {PASS_MARK:g}" for k, v in scores.items() if v < PASS_MARK]
+    why += judge.score_faults(detail)
     result = "not_cleared" if why else "cleared"
     if detail.get("author_known") is False:
         why = [*(why or ["no score, finding or block is against it"]), NO_AUTHOR]
@@ -731,6 +944,11 @@ def run_standing(store: KernelStore, ticker: str) -> Standing | None:
     return standing(store, ticker, job=RUN_JOB)
 
 
+def presentation_standing(store: KernelStore, ticker: str) -> Standing | None:
+    """The latest stored DCF presentation/UX grade (separate from logic grades)."""
+    return standing(store, ticker, job=PRESENTATION_JOB)
+
+
 def is_cleared(store: KernelStore, ticker: str) -> bool:
     """Whether the latest DCF has a valid independent ``cleared`` grade."""
     held = standing(store, ticker)
@@ -842,13 +1060,15 @@ def grade_run(
             "so it cannot judge the run; name another family with --judge"
         )
     p = packet_run(store, row, on=on, gate=gate)
-    text, all_dims = rubric()
-    has_history = isinstance(json.loads(row["detail_json"] or "{}").get("history"), dict)
-    dimensions = tuple(d for d in all_dims if d != "historicals" or has_history)
+    text, threshold, weights = rubric()
+    facets = tuple(weights)
     detail: dict[str, Any] = {
         "ticker": ticker,
         "run_id": int(row["id"]),
         "run_native": True,
+        "rubric_version": judge.WEIGHTED_RUBRIC,
+        "pass_threshold": threshold,
+        "weights": dict(weights),
         "workbook_sha256": None,
         "run_sha256": _sha(str(row["detail_json"] or "")),
         "as_stored": True,
@@ -861,20 +1081,29 @@ def grade_run(
         "skill_sha256": _sha(loop.skill("dcf-judge")),
         "judged_on": on,
         "blocks": list(p.blocks) if gate else None,
+        "escalations": list(p.escalations) if gate else None,
         "scores": {},
+        "weighted_score": None,
         "questions": {},
         "findings": [],
         "accepted": [],
         "retried": [],
     }
     started = judge.utc_now()
+    if p.escalations and not p.blocks:
+        detail |= {
+            "result": "not_cleared",
+            "reason_code": "gate_escalated",
+            "reason": f"the gate has {len(p.escalations)} unresolved escalation(s)",
+        }
+        return _record_grade(store, RUN_JOB, started, detail)
     run = judge.run_blind_judge(
         packet_text=p.text,
         packet_limit=PACKET_CHARS,
         models=(judge_model, *wrote),
         prompt_text=prompt(p),
         ask=ask,
-        parse_reply=lambda reply: parse(p, reply, dimensions),
+        parse_reply=lambda reply: parse(p, reply, facets),
         retry_prompt=_again,
         tier1_blocks=p.blocks,
         unresolved=p.unresolved,
@@ -903,6 +1132,9 @@ def grade_run(
             detail |= {"result": "hold", "reason_code": code, "reason": words}
         return _record_grade(store, RUN_JOB, started, detail)
     detail |= run.parsed
+    detail["weighted_score"] = judge.weighted_score(
+        cast(dict[str, float], run.parsed["scores"]), weights
+    )
     if effective_same_fam:
         _, words = verdict(detail)
         detail |= {
@@ -914,6 +1146,115 @@ def grade_run(
         result, words = verdict(detail)
         detail |= {"result": result, "reason_code": None, "reason": words}
     return _record_grade(store, RUN_JOB, started, detail)
+
+
+def grade_presentation(
+    store: KernelStore,
+    ticker: str,
+    judge_model: str,
+    ask: Ask,
+    *,
+    on: str,
+    gate: bool = True,
+    allow_same_family: bool = False,
+) -> dict[str, Any]:
+    """Judge the rendered DCF workspace page on presentation/UX separately from valuation logic.
+
+    Stored under ``PRESENTATION_JOB`` (``dcf_presentation_grade``) so presentation scores never
+    conflate with or clear ``dcf_run_grade``.
+    """
+    if not judge.full_model_id(judge_model):
+        raise ValueError(
+            f"{judge_model!r} is not a full model ID, so code cannot prove that the judge is not the "
+            "author; name the version with --judge, for example claude-<family>-<version>"
+        )
+    ticker = kernel_ticker(ticker)
+    row = dcf.latest(store, ticker)
+    if row is None:
+        raise dcf.DcfError(f"no DCF stored for {ticker}")
+    wrote = authors(store, row)
+    same_fam = judge.same_family(judge_model, wrote)
+    if same_fam and not allow_same_family:
+        raise ValueError(
+            f"{judge_model} shares a model family with the author of this run ({', '.join(wrote)}), "
+            "so it cannot judge the run; name another family with --judge"
+        )
+    p = packet_presentation(store, row, on=on, gate=gate, judge_model=judge_model)
+    text, threshold, weights = presentation_rubric()
+    facets = tuple(weights)
+    detail: dict[str, Any] = {
+        "ticker": ticker,
+        "run_id": int(row["id"]),
+        "run_native": True,
+        "rubric_version": judge.WEIGHTED_RUBRIC,
+        "pass_threshold": threshold,
+        "weights": dict(weights),
+        "workbook_sha256": None,
+        "run_sha256": _sha(str(row["detail_json"] or "")),
+        "as_stored": True,
+        "builder_sha256": _builder(ticker),
+        "judge_model": judge_model,
+        "judge_independence": _independence(same_fam, wrote),
+        "author_models": wrote,
+        "author_known": bool(wrote),
+        "rubric_sha256": _sha(text),
+        "judged_on": on,
+        "blocks": list(p.blocks) if gate else None,
+        "scores": {},
+        "weighted_score": None,
+        "findings": [],
+        "accepted": [],
+        "retried": [],
+    }
+    started = judge.utc_now()
+    run = judge.run_blind_judge(
+        packet_text=p.text,
+        packet_limit=PACKET_CHARS,
+        models=(judge_model, *wrote),
+        prompt_text=prompt_presentation(p),
+        ask=ask,
+        parse_reply=lambda reply: parse_presentation(p, reply, facets),
+        retry_prompt=_again,
+        tier1_blocks=p.blocks,
+        scan_any_model=False,
+        store=store,
+        job=PRESENTATION_JOB,
+        queue_detail=detail | {"result": "hold"},
+    )
+    if run.queued is not None:
+        return run.queued
+    detail["retried"] = run.retried
+    if run.answered_model:
+        detail["judge_model"] = run.answered_model
+        if run.fallback_from or run.answered_model != judge_model:
+            detail["judge_fallback_from"] = run.fallback_from or judge_model
+    effective_model = str(detail["judge_model"])
+    effective_same_fam = same_fam or (
+        run.answered_model is not None and judge.same_family(run.answered_model, wrote)
+    )
+    detail["judge_independence"] = _independence(effective_same_fam, wrote)
+    if run.hold_reason is not None:
+        code, words = run.hold_reason
+        if code == "tier1_blocked":
+            detail |= {"result": "not_cleared", "reason_code": "gate_blocked", "reason": words}
+        else:
+            detail |= {"result": "hold", "reason_code": code, "reason": words}
+        return _record_grade(store, PRESENTATION_JOB, started, detail)
+    detail |= run.parsed
+    detail["weighted_score"] = judge.weighted_score(
+        cast(dict[str, float], run.parsed["scores"]), weights
+    )
+    if effective_same_fam:
+        _, words = verdict(detail)
+        detail |= {
+            "result": "review_note",
+            "reason_code": "same_family_override",
+            "reason": f"Reviewed by {effective_model} (not independently graded); {words}",
+        }
+    else:
+        result, words = verdict(detail)
+        detail |= {"result": result, "reason_code": None, "reason": words}
+    return _record_grade(store, PRESENTATION_JOB, started, detail)
 
 
 def accept_p1(

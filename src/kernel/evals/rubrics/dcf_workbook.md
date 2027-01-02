@@ -1,57 +1,43 @@
 # Rubric: dcf_workbook
 
-One stored DCF run, judged alone against this standard. `directives/dcf_valuation.md` owns the
+Pass threshold: 0.85
+
+One stored DCF run, judged alone on its economic logic. `directives/dcf_valuation.md` owns the
 policy behind it. The stored run, its cited rows, and the peer/market context it does not use
 are the whole record.
 
-Score each dimension from 1 to 5 in 0.5-point increments. 5 is the standard in full, 4 has a
-minor weakness that changes no decision, and 3 or lower is the stated failure. Do not raise one
-dimension because another is strong.
+Code has already checked structure, arithmetic, cites, units, and historical definitions, and the
+page that shows the run has its own rubric. Do not score either of them here. If the packet proves
+that a value is wrong, report it as a finding.
 
-## Dimension: structure — Structure and hygiene
-5: All hard rules of the gate pass, and the stored run and its assumption notes read well alone.
-3 or lower: A hard rule fails, or a note needs context from outside the run to be understood.
+Score each facet from 0.00 to 1.00 in 0.25 increments. 1.00 is the standard in full, 0.75 has a
+minor weakness that changes no decision, 0.50 has a real weakness that an owner must know, 0.25 has
+little support, and 0.00 is the stated failure. Do not raise one facet because another is strong.
 
-## Dimension: calculation — Calculation integrity
-5: An independent calculation from the inputs agrees with the outputs and Exit IRRs, with no
-hidden constants or unit/FX errors.
-3 or lower: A valuation output or Exit IRR cannot be reproduced from the stated inputs.
+## Facet: driver_and_operating_trajectory [weight: 0.40] — Load-bearing drivers and operating path
+1.00: The run isolates the 2-3 variables that move intrinsic value. Unit economics, margins, and
+capital intensity follow from business causality, competitive position, guidance, and consensus, and
+each gap to guidance or consensus has a business reason. The largest judgment leads. Key
+uncertainties, accounting caveats, and the triggers that would break the thesis are plain.
+0.00: The main driver of value is not disclosed, or the path needs a jump that the run does not
+explain.
 
-## Dimension: terminal_value — Terminal value discipline
-5: The method is correct for the company class. The implied long-run growth, the fade range, and
-their own assumptions are visible.
-3 or lower: The support test depends on a judgment that the run does not state.
+## Facet: terminal_value_and_lifecycle_returns [weight: 0.30] — Terminal value and exit returns
+1.00: The Year-5 and Year-10 exit multiples fit the growth, margins, return on new invested capital
+(RONIC), and lifecycle state expected at each horizon. Gordon-growth cross-checks support them.
+Fair value, exit IRRs, and the cost of equity (`Ke`) tell one consistent story.
+0.00: An exit multiple has no link to the business at that horizon, or an exit return contradicts
+the valuation without an explanation.
 
-## Dimension: citations — Citations and data accuracy
-5: Each cite resolves and its stored row supports the claim: metric, period, unit, and basis.
-3 or lower: A cited value, period, unit, or basis is wrong.
+## Facet: scenario_asymmetry_and_risk_calibration [weight: 0.20] — Real scenarios and honest odds
+1.00: Bear and Bull are different operating outcomes with named mechanisms: a true break of the
+thesis and real upside optionality. The probability weights are realistic and have a reason.
+0.00: Bear and Bull only shift the Base inputs by a percentage, or the weights hide the downside.
 
-## Dimension: peers — Peer evidence quality
-5: The peers fit by business model and scale. Omissions are named and tested.
-3 or lower: A relevant peer is missing without a note.
-
-## Dimension: calibration — Growth and multiple calibration
-5: Growth fades smoothly. The exits fit growth, margins, and history. Gaps to guidance and to
-consensus have business reasons.
-3 or lower: The case needs a jump that the run does not explain.
-
-## Dimension: honesty — Honesty and readout alignment
-5: The largest judgment leads. Thesis breaks and open questions are plain. The assumption notes
-agree with the model inputs and outputs.
-3 or lower: The main driver of value is not disclosed.
-
-## Dimension: returns — Exit returns and lifecycle multiples
-5: Year-5 and Year-10 exit multiples are grounded in market comps, current multiples, and the
-business's expected growth, margins, and competitive state at each exit horizon. Exit IRR,
-exit multiples, and intrinsic value tell one consistent story.
-3 or lower: An exit multiple has no link to comps or business prospects at that horizon, or the
-return contradicts the valuation.
-
-## Dimension: historicals — Historical record and definitions
-5: Every figure shows its epistemic tier, period basis, and definition. Tie-outs hold, accounting
-breaks are visible rather than smoothed, and missing figures state why. (Scored only when the
-run includes a `history` block.)
-3 or lower: Two definitions share a row, growth crosses a break, or an estimate reads as reported.
+## Facet: peer_and_market_triangulation [weight: 0.10] — Peers and market evidence
+1.00: The peers fit by business model, growth, margin, and scale. The run tests its multiples
+against the company's own history, and it states each material peer omission and why.
+0.00: The peers do not fit, or a relevant peer is missing without a note.
 
 ## Severity of a finding
 
@@ -65,17 +51,22 @@ run includes a `history` block.)
 
 ## Promotion
 
-Code decides the result. A judge gives scores and findings only.
+Code decides the result. A judge gives scores and findings only. The weighted score is the sum of
+each facet score times its weight.
 
-- `cleared`: the gate has no block, the judge is cross-family, no P0 and no open P1 is found,
-  each scored dimension is 4.0 or more, and every cite resolves.
-- `not_cleared`: one of these is not true (runs with gate blocks fail fast before the judge LLM
-  is called).
+- `cleared`: the gate has no block and no unresolved escalation, the judge is cross-family, no P0
+  and no open P1 is found, the weighted score is 0.85 or more, every facet is 0.50 or more, and
+  every cite resolves.
+- `not_cleared`: one of these is not true (runs with gate blocks or unresolved escalations fail
+  fast before the judge LLM is called).
 - `review_note`: a same-family override review (`allow_same_family=True` or same-family fallback);
   never replaces an independent `cleared` grade and cannot have P1 findings accepted.
 - `hold`: the call failed, the reply was not valid after one retry, or the packet was not blind
   or complete. A hold is never a pass.
 
 The owner can accept a P1 with a reason. The finding and the reason stay visible. Nobody can
-accept a P0. `cleared` does not replace the owner's sign-off. One call has noise: a change of 0.5
-is not an improvement without repeats.
+accept a P0. `cleared` does not replace the owner's sign-off. One call has noise: a change of one
+0.25 step in one facet is not an improvement without repeats.
+
+A grade made before this rubric has 1-5 dimensions. It keeps the rule it was made with: each
+dimension 4.0 or more.
